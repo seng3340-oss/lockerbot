@@ -39,11 +39,11 @@ case "${1:-status}" in
       'test ! -e /opt/lockerbot || { echo "/opt/lockerbot already exists; preserve it and use the image directly." >&2; exit 2; }'
     TASK_COPY_CONTAINER="$(docker create --network none "$TASK_IMAGE")"
     docker cp "$TASK_COPY_CONTAINER:/opt/lockerbot" - | docker exec -i "$TASK_CONTAINER" tar -xf - -C /opt
-    docker exec "$TASK_CONTAINER" bash -c \
+    docker exec -w /opt/lockerbot/return_selection_dev "$TASK_CONTAINER" bash -c \
       'source /opt/lockerbot/setup.bash; python3 -c "import pymodbus; from onrobot_rg_control.OnRobotRGControllerServer import OnRobotRGNode; assert pymodbus.__version__ == \"3.16.2\"; print(\"rs_dev project overlay ready; no hardware node started\")"'
     ;;
   shell)
-    docker exec -it "$TASK_CONTAINER" /bin/bash /opt/lockerbot/return_selection_dev/docker/entrypoint.sh bash --noprofile --norc
+    docker exec -it -w /opt/lockerbot/return_selection_dev "$TASK_CONTAINER" /bin/bash /opt/lockerbot/return_selection_dev/docker/entrypoint.sh bash --noprofile --norc
     ;;
   status)
     docker image inspect "$TASK_IMAGE" --format 'image={{.Id}} size={{.Size}}'

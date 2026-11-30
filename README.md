@@ -181,6 +181,7 @@ bash return_selection_dev/docker_project.sh shell
 
 ```bash
 source /opt/lockerbot/setup.bash
+cd /opt/lockerbot/return_selection_dev
 ```
 
 이 이미지는 소지품 실행부, 공용 ROS 타입과 수정한 OnRobot 그리퍼 드라이버를 포함합니다. 로봇팔의 실제 bringup은 기존 장비 워크스페이스를 사용합니다. 실행 중인 드라이버는 빌드/복사만으로 교체되지 않으므로 현장 재실행 시 수정본 환경을 불러와야 합니다.

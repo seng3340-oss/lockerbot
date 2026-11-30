@@ -85,6 +85,7 @@ bash docker_project.sh shell
 
 ```bash
 source /opt/lockerbot/setup.bash
+cd /opt/lockerbot/return_selection_dev
 ```
 
 이미지 자체에서 셸을 열려면 `docker run --rm -it lockerbot-return-selection:jazzy-rs bash`를 사용한다. 실제 장비용 `/dev`, DISPLAY, 작업 폴더 마운트는 기존 `rs_dev` 설정을 사용하며 테스트 컨테이너에는 넣지 않는다.

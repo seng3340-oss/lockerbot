@@ -21,16 +21,20 @@ from lockerbot_return_selection.robot_connection import ConnectionPolicy, Worksp
 from lockerbot_return_selection.session_trial import POINTS, VIEW_POINTS, TrialSession, atomic_json, commands_for, command_rows, teaching_for
 from lockerbot_return_selection.session_cv import CVProvider, CVTrialSession, target_pose
 from lockerbot_return_selection.teaching_conversion import teaching_entry_from_dsr
+from lockerbot_return_selection.controller_checks import ControllerChecks, SERVICES
+from lockerbot_return_selection.workcell_setup import apply_inputs, input_issues, readiness
 
 ROOT = Path(__file__).resolve().parent
 
 
 def confirm(kind, details):
     labels = {'REVIEW_SESSION_PATH': '표시된 전체 직선 경로·자세·여유높이를 펜던트에서 검토한 후 실행',
-              'DRAWER_OPEN_DONE': '서랍을 완전히 열고 손을 뺐는지 확인',
+              'DRAWER_OPEN_DONE': '서랍을 원본 +155mm 명령 위치까지 열고 손을 뺐는지 확인',
               'DRAWER_CLOSED_DONE': '서랍을 닫고 손을 뺐는지 확인',
               'ITEM_AT_DESTINATION': '목적지에 같은 물품이 있는지 확인',
-              'SETTINGS': '현장 설정 확인'}
+              'SETTINGS': '현장 설정 확인',
+              'REVIEW_RECORDED_DRAWER':'원본 서랍 동작과 CV 연결 경로 전체 확인',
+              'DRAWER_INITIAL_CLOSED':'서랍 초기 닫힘·빈 그리퍼 상태 확인'}
     print('\n' + labels.get(kind, kind), flush=True)
     print(json.dumps(details, ensure_ascii=False, indent=2), flush=True)
     return input('완료했으면 확인, 중단하려면 아니오: ').strip() == '확인'
@@ -40,7 +44,9 @@ def default_config():
     return dict(mode='cv', label='car_key', execution_enabled=False, namespace='/dsr01/dsr_controller2', robot_ip='192.168.1.100',
                 compute_box_ip='192.168.1.1', points={key: None for key in VIEW_POINTS},
                 workspace_mm=None, clearance_mm=None, speed_mm_s=30., acceleration_mm_s2=60.,
-                command_timeout_seconds=60., fingertip_offset_mm=0., finger_axis_tool_deg=None, profile_confirmed=False)
+                command_timeout_seconds=60., fingertip_offset_mm=0., finger_axis_tool_deg=None, profile_confirmed=False,
+                car_key_tcp_above_bottom_mm=None, drawer_mode='manual', drawer_level=1,
+                joint_speed_deg_s=10.,joint_acceleration_deg_s2=20.)
 
 
 def build_settings(config):
@@ -71,6 +77,11 @@ def validate_config(config):
     settings, policy = build_settings(config), build_policy(config)
     settings.require_ready(teaching, policy, gripper=True)
     if config.get('mode') == 'cv':
+        issues = input_issues(config)
+        if issues:
+            raise ValueError('현장 입력 미완료: '+str(issues))
+        if config.get('drawer_level',1) != 1:
+            raise ValueError('현재 단일 물품 CV 시험은 1층 서랍만 사용합니다. 2층은 별도 관측 영역 연결이 필요합니다.')
         axis = config.get('finger_axis_tool_deg')
         if type(axis) not in (int,float) or not math.isfinite(axis) or not -180 <= axis <= 180:
             raise ValueError('실제 그리퍼 개폐 방향을 grip 툴 좌표 기준 각도로 확인하세요. X=0도, Y=90도입니다.')
@@ -148,9 +159,15 @@ def robot(config):
         transport.types['get_flange_pose'] = GetCurrentToolFlangePosx
         transport.clients['get_flange_pose'] = node.create_client(GetCurrentToolFlangePosx,
             settings.namespace + '/aux_control/get_current_tool_flange_posx', callback_group=ReentrantCallbackGroup())
+        from dsr_msgs2 import srv
+        for key, (typename, suffix) in SERVICES.items():
+            transport.types[key] = getattr(srv,typename)
+            transport.clients[key] = node.create_client(transport.types[key], settings.namespace+'/'+suffix,
+                                                       callback_group=ReentrantCallbackGroup())
         # ROS 그리퍼 명령 서버를 중복 실행하지 않는다. DO가 유일한 명령 경로다.
         transport.gripper_status = reader.read
         driver = DoosanRG2Backend(teaching_for(config), build_policy(config), settings, transport=transport)
+        driver.controller_checks = ControllerChecks(driver)
         executor = create_draining_executor(num_threads=4, context=context)
         executor.add_node(node)
         errors = []
@@ -189,14 +206,17 @@ def current_status(driver, *, gripper=False):
     return result
 
 
-def configure(config):
+def configure(config, supplied=None):
     def numbers(prompt, count, default=None):
         raw = input(prompt).strip()
         values = default if not raw and default is not None else [float(v) for v in raw.replace(',', ' ').split()]
         if len(values) != count or not all(math.isfinite(v) for v in values):
             raise ValueError(f'유한한 숫자 {count}개를 입력하세요.')
         return values
-    config['clearance_mm'] = numbers('물품 위쪽 접근·퇴각 여유높이 (mm): ', 1)[0]
+    if supplied is not None:
+        config.update(apply_inputs(config,supplied))
+    else:
+        config['clearance_mm'] = numbers('물품 위쪽 접근·퇴각 여유높이 (mm): ', 1)[0]
     suggested = None
     if config.get('mode') == 'cv':
         path = ROOT / 'cv_realsense_test/output/window/cv_surfaces.json'
@@ -212,16 +232,21 @@ def configure(config):
                          [math.ceil((max(p[i] for p in points)+10)/10)*10 for i in range(3)]]
             print('실제 관측 영역·관측 자세에서 계산한 허용 범위 후보(mm):', suggested)
             print('이는 장애물·로봇 자체 충돌 검사가 아닙니다. 현장에서 검토한 뒤 Enter로 사용하거나 다른 세 값을 입력하세요.')
-    config['workspace_mm'] = [numbers('확인한 BASE 작업 범위 최소 X Y Z (mm): ', 3, suggested[0] if suggested else None),
-                              numbers('확인한 BASE 작업 범위 최대 X Y Z (mm): ', 3, suggested[1] if suggested else None)]
-    if config.get('mode') == 'cv':
+    if supplied is None:
+        config['workspace_mm'] = [numbers('확인한 BASE 작업 범위 최소 X Y Z (mm): ', 3, suggested[0] if suggested else None),
+                                  numbers('확인한 BASE 작업 범위 최대 X Y Z (mm): ', 3, suggested[1] if suggested else None)]
+    if config.get('mode') == 'cv' and supplied is None:
         config['finger_axis_tool_deg'] = numbers('그리퍼 개폐 방향의 grip 툴 XY 각도 (X방향=0, Y방향=90도): ', 1)[0]
+        config['car_key_tcp_above_bottom_mm'] = numbers('수직으로 차 키를 정상 파지했을 때 grip TCP가 물품 최저점보다 높은 거리 (mm, 3~35): ',1)[0]
+        config.setdefault('joint_speed_deg_s',10.)
+        config.setdefault('joint_acceleration_deg_s2',20.)
     if not confirm('SETTINGS', {'TCP': 'grip, [0,0,250,0,0,0]', '명령': 'DO1 닫기 / DO2 열기',
             'Compute Box 프리셋': '닫힘 15mm·40N / 열림 80mm·40N',
             '주의': '파지력은 프리셋 목표값입니다. 위 값이 현재 장비 설정과 일치하는지 확인하세요.',
             '속도': '30mm/s, 회전 20deg/s', '좌표': config['points'], '작업범위': config['workspace_mm'],
             '그리퍼 개폐 축 각도': config.get('finger_axis_tool_deg'),
-            '여유높이_mm': config['clearance_mm']}):
+            '여유높이_mm': config['clearance_mm'], '차키_TCP와물품바닥차이_mm':config.get('car_key_tcp_above_bottom_mm'),
+            '서랍모드':config.get('drawer_mode','manual'), '원본서랍이동_mm':155}):
         raise ValueError('현장 설정 확인을 완료하지 않았습니다.')
     config['profile_confirmed'] = config['execution_enabled'] = True
     validate_config(config)
@@ -236,11 +261,14 @@ def parse_pendant_pose(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('init', 'check', 'inspect', 'watch', 'capture', 'teach', 'configure',
-                                           'prepare', 'plan', 'store', 'return', 'finish'))
+                                           'prepare', 'plan', 'store', 'return', 'finish', 'ready', 'commission'))
     parser.add_argument('point', nargs='?', choices=tuple(POINTS) + ('drawer_view',))
     parser.add_argument('--run-dir', type=Path, default=ROOT / 'transfer_runs/staged-cv-trial')
     parser.add_argument('--profile', type=Path, help='init 전용: 교시·장비 설정을 읽되 실행 허용은 초기화')
+    parser.add_argument('--inputs',type=Path,help='configure 전용: station_profiles/workcell_inputs.example.json 형식')
     args = parser.parse_args()
+    if args.inputs is not None and args.command != 'configure':
+        raise ValueError('--inputs는 configure에서만 사용하세요.')
     folder = args.run_dir.resolve()
     config_path, state_path = folder / 'session_config.json', folder / 'session_state.json'
     if args.command == 'init':
@@ -261,10 +289,19 @@ def main():
         return 0
     if not config_path.is_file() or not state_path.is_file():
         raise ValueError('먼저 init으로 시험 폴더를 생성하세요.')
-    config = json.loads(config_path.read_text())
+    config = {**default_config(), **json.loads(config_path.read_text())}
     state = json.loads(state_path.read_text())
     cv = CVProvider(ROOT / 'cv_realsense_test/output/window', ROOT / 'cv_realsense_test/camera_robot_geometry.json')
     cv_mode = config.get('mode') == 'cv'
+    if args.command == 'ready':
+        report = readiness(config,state,cv)
+        try:
+            validate_config(config)
+        except (ValueError,RuntimeError) as exc:
+            report['누락항목'].append(dict(항목='실행 설정 종합 검사',필요한값=str(exc)))
+            report['파일준비완료']=False
+        print(json.dumps(report,ensure_ascii=False,indent=2))
+        return 0 if report['파일준비완료'] else 1
     if args.command in ('prepare', 'store', 'return') and not cv_mode:
         raise ValueError('이전 고정 좌표 시험은 사용하지 않습니다. 새 CV 시험 폴더에서 init부터 진행하세요.')
     if args.command == 'check':
@@ -292,6 +329,9 @@ def main():
         if cv_mode:
             print('CV 모드: 물품 집기·빈 적치 위치는 실행 시 최신 영상으로 계산합니다. 고정 물품 좌표는 없습니다.')
             print(json.dumps(config['points'], ensure_ascii=False, indent=2))
+            if config.get('drawer_mode')=='recorded':
+                from lockerbot_return_selection.recorded_drawer_runtime import program
+                print(json.dumps({'서랍열기':program(config,True),'서랍닫기':program(config,False)},ensure_ascii=False,indent=2))
             print('CV 작업 영역·기준점 확인:', cv.readiness())
             return 0
         for operation in ('store', 'return'):
@@ -320,7 +360,7 @@ def main():
                       point=args.point, pose_mm_zyz_deg=values, source='operator_pendant_BASE_grip')
             return 0
         if args.command == 'configure':
-            configure(config)
+            configure(config,json.loads(args.inputs.read_text()) if args.inputs else None)
             atomic_json(config_path, config)
             print('설정 저장 완료. 대기 위치에서 PC 제어로 연결한 뒤 prepare를 실행하세요.')
             return 0
@@ -331,7 +371,19 @@ def main():
             raise ValueError('준비 이후 시험 설정이 변경됐습니다. 자동 재실행하지 않습니다.')
         with robot(config) as driver:
             trial = CVTrialSession(folder, config, driver, confirm, cv=cv) if cv_mode else TrialSession(folder, config, driver, confirm)
-            if args.command == 'watch':
+            if args.command == 'commission':
+                q,tcp = driver.controller_checks.snapshot()
+                from lockerbot_return_selection.recorded_drawer_runtime import recording
+                rows = []
+                for step in recording():
+                    if step['kind']=='MOVE_JOINT_ABSOLUTE':
+                        rows.append(dict(원본단계=step['number'],관절각=step['joint_deg'],
+                                         실제제어기_BASE_grip=driver.controller_checks.fk(step['joint_deg'])))
+                report = dict(로봇이동=False,DO출력=False,현재관절각=q,현재BASE_grip=tcp,
+                              FK기준=driver.controller_checks.frame,원본관절FK=rows)
+                atomic_json(folder/'commission_report.json',report)
+                print(json.dumps(report,ensure_ascii=False,indent=2))
+            elif args.command == 'watch':
                 print('실제 자세 조회 서비스 발견을 기다립니다. 이동·그리퍼 요청은 보내지 않습니다.', flush=True)
                 driver.transport.wait_for_services(('get_current_tcp', 'get_robot_state', 'check_motion',
                                                      'get_current_pose', 'get_flange_pose'), timeout=8.)
@@ -384,6 +436,9 @@ def main():
                     candidate_pose = target_pose(candidate)
                     driver.policy.workspace.validate(driver.teaching,
                         (candidate_pose, trial.high(candidate_pose, 'tray')))
+                    from lockerbot_return_selection.doosan_driver import DriverCommand
+                    driver.controller_checks.commands((DriverCommand('MOVE_LINE',trial.high(candidate_pose,'tray')),
+                                                       DriverCommand('MOVE_LINE',candidate_pose)))
                 trial.state['config_sha256'] = digest
                 trial.save('prepared')
                 trial.log('PREPARED', '1단계 연결·기록 준비 완료. 다음은 store 명령입니다.', status=current_status(driver, gripper=True))

@@ -31,6 +31,7 @@ class Driver:
         self.holding = False
         self.fail_holding = False
         self.transport = SimpleNamespace(call=self.stop)
+        self.controller_checks = SimpleNamespace(commands=lambda commands: {'fixture':True})
 
     def stop(self, *args):
         self.stops.append(args)

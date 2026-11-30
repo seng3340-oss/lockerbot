@@ -124,10 +124,19 @@ class TrialSession:
             self.sleep(max(0, end - (remaining - 1) - self.clock()))
         # 시간 경과를 완료 증거로 간주하지 않는다. 손을 뺀 뒤 작업자가 완료를 알린다.
         if not self.confirm('DRAWER_OPEN_DONE' if opening else 'DRAWER_CLOSED_DONE',
-                            {'안내': f'서랍을 {"완전히 열고" if opening else "닫고"} 손을 뺐으면 확인'}):
+                            {'안내': f'서랍을 {"원본 +155mm 명령에 해당하는 위치까지 열고" if opening else "닫고"} 손을 뺐으면 확인'}):
             raise ValueError('서랍 수동 조작이 완료되지 않았습니다.')
         self.verify_park()
         self.log('MANUAL_DRAWER_DONE', '작업자가 서랍 개방 완료를 확인했습니다.' if opening else '작업자가 서랍 폐쇄 완료를 확인했습니다.')
+
+    def operate_drawer(self, opening):
+        mode = self.config.get('drawer_mode', 'manual')
+        if mode == 'manual':
+            return self.manual_drawer(opening)
+        if mode != 'recorded':
+            raise ValueError('서랍 모드는 manual 또는 recorded여야 합니다.')
+        from .recorded_drawer_runtime import RecordedDrawer
+        return RecordedDrawer(self).execute(opening)
 
     def execute(self, operation):
         expected = 'prepared' if operation == 'store' else 'stored'

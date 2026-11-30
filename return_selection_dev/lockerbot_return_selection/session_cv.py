@@ -48,13 +48,18 @@ class CVProvider:
                 raise ValueError('작업 영역·기준점·현재 카메라 보정값이 일치하지 않습니다.')
         return hashlib.sha256(json.dumps([surfaces, checks, geometry['T_flange_color_optical']], sort_keys=True).encode()).hexdigest()
 
-    def ask(self, kind, surface, label, *, above_bottom=None, held_shape=None, finger_axis_tool_deg=None, check_state=None):
+    def ask(self, kind, surface, label, *, above_bottom=None, held_shape=None, finger_axis_tool_deg=None,
+            pick_tcp_above_bottom_mm=None, check_state=None):
         if type(finger_axis_tool_deg) not in (int,float) or not math.isfinite(finger_axis_tool_deg) or not -180 <= finger_axis_tool_deg <= 180:
             raise ValueError('실제 grip 툴 기준 그리퍼 개폐 축이 필요합니다.')
         expected_digest = self.readiness()
         requested_at = self.clock()
         request = dict(request_id=uuid.uuid4().hex, requested_at=requested_at, kind=kind, surface=surface, label=label)
         request['finger_axis_tool_deg'] = finger_axis_tool_deg
+        if kind == 'pick':
+            if type(pick_tcp_above_bottom_mm) not in (int,float) or not math.isfinite(pick_tcp_above_bottom_mm) or not 3<=pick_tcp_above_bottom_mm<=35:
+                raise ValueError('실측한 차 키 파지 시 TCP와 물품 바닥의 높이 차이 3~35mm가 필요합니다.')
+            request['pick_tcp_above_bottom_mm'] = pick_tcp_above_bottom_mm
         if above_bottom is not None:
             request['tcp_above_item_bottom_m'] = above_bottom
         if held_shape is not None:
@@ -110,6 +115,7 @@ class CVTrialSession(TrialSession):
             raise ValueError('준비 이후 CV 작업 영역·보정 자료가 바뀌었습니다.')
         answer = self.cv.ask(kind, surface, self.config['label'], above_bottom=above_bottom, held_shape=held_shape,
                              finger_axis_tool_deg=self.config['finger_axis_tool_deg'],
+                             pick_tcp_above_bottom_mm=self.config.get('car_key_tcp_above_bottom_mm'),
                              check_state=lambda: self.holding_check(holding))
         actual = self.driver._call('get_current_pose', {'space_type': 1}, self.driver.clock() + 3).pos
         def rotation(values):
@@ -129,6 +135,8 @@ class CVTrialSession(TrialSession):
 
     def run_commands(self, commands):
         self.driver.policy.workspace.validate(self.driver.teaching, tuple(c.pose for c in commands if c.pose))
+        report = self.driver.controller_checks.commands(commands)
+        self.log('CONTROLLER_PATH_CHECK', '명령 전 제어기 FK·IK 경로 검사 완료', report=report)
         for command in commands:
             self.log('COMMAND_BEGIN', 'CV 단계: ' + command_rows((command,))[0]['action'], command=command_rows((command,))[0])
             self.mutation_attempted = True
@@ -146,7 +154,8 @@ class CVTrialSession(TrialSession):
 
     def review(self, commands, **evidence):
         self.driver.policy.workspace.validate(self.driver.teaching, tuple(c.pose for c in commands if c.pose))
-        if not self.confirm('REVIEW_SESSION_PATH', {'현재 CV 경로': command_rows(commands), **evidence}):
+        report = self.driver.controller_checks.commands(commands)
+        if not self.confirm('REVIEW_SESSION_PATH', {'현재 CV 경로': command_rows(commands), '제어기 검사':report, **evidence}):
             raise ValueError('표시된 CV·이동 경로 실행을 시작하지 않았습니다.')
 
     def execute(self, operation):
@@ -167,7 +176,7 @@ class CVTrialSession(TrialSession):
         self.review(static, 안내='정적 관측·중간 이동 경로입니다. 물품 위치는 이후 최신 CV로 구합니다.')
         self.save('in_progress_' + operation)
         try:
-            self.manual_drawer(True)
+            self.operate_drawer(True)
             self.run_commands((DriverCommand('GRIPPER_OPEN'),))
             if source_view != 'park':
                 self.run_commands((DriverCommand('MOVE_LINE', poses['transit']), DriverCommand('MOVE_LINE', poses[source_view])))
@@ -202,7 +211,7 @@ class CVTrialSession(TrialSession):
             if destination_view != 'park':
                 self.run_commands((DriverCommand('MOVE_LINE', poses['transit']), DriverCommand('MOVE_LINE', poses['park'])))
             self.verify_park()
-            self.manual_drawer(False)
+            self.operate_drawer(False)
             self.save('stored' if operation == 'store' else 'returned')
             self.log('SESSION_DONE', ('CV 수납' if operation == 'store' else 'CV 반환') + '·목적지 재인식 완료')
         except BaseException as exc:

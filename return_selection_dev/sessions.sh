@@ -73,14 +73,14 @@ case "$TASK_SESSION_MODE" in
       | docker run "${TASK_SESSION_COMMON[@]}" -i --network none "$TASK_SESSION_IMAGE" \
           -c 'exec python3 -u session_log_view.py'
     ;;
-  init|check|teach|configure|plan|inspect|capture|prepare|store|return|finish|watch)
+  init|check|ready|teach|configure|plan|inspect|capture|prepare|store|return|finish|watch|commission)
     if [[ "$TASK_SESSION_MODE" == teach ]] && [[ -n "$(docker ps -q --filter 'name=^lockerbot_staged_driver$')" ]]; then
       echo 'PC 드라이버가 실행 중입니다. 정지 상태에서 watch를 종료하고 stop-driver 후 펜던트로 교시하세요.' >&2
       exit 2
     fi
     TASK_SESSION_NETWORK=none
     TASK_SESSION_EXTRA=()
-    if [[ "$TASK_SESSION_MODE" =~ ^(inspect|capture|prepare|store|return|finish|watch)$ ]]; then
+    if [[ "$TASK_SESSION_MODE" =~ ^(inspect|capture|prepare|store|return|finish|watch|commission)$ ]]; then
       if [[ -z "$(docker ps -q --filter 'name=^lockerbot_staged_driver$')" ]]; then
         echo '터미널 A에서 bash sessions.sh driver를 먼저 실행하세요.' >&2; exit 2
       fi
@@ -106,6 +106,8 @@ case "$TASK_SESSION_MODE" in
     echo '단계별 시험: bash sessions.sh 명령'
     echo '다른 노트북 최초 준비: bash sessions.sh build'
     echo '읽기 전용 환경·기존 드라이버 진단: diagnose'
+    echo '누락 항목 전체 확인(장비 미연결 가능): ready'
+    echo '제어기 실제 TCP·FK·IK 조회(이동 없음): commission'
     echo '화면/드라이버/로그: camera | driver | watch | logs | stop-driver'
     echo '처음 교시(PC 드라이버 종료): init | teach park/transit/drawer_view'
     echo '연결 후 확인: inspect | configure | check | plan'

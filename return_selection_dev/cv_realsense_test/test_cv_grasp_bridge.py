@@ -30,11 +30,17 @@ def fixture(object_present=True):
     reference = [[-100, -100, 0], [100, -100, 0], [0, 100, 0]]
     checks = dict(serial='fixture', transform_id=transform_id(settings),
                   points=[dict(reference_base_mm=p, camera_base_m=[v/1000 for v in p]) for p in reference])
-    request = dict(request_id='test', kind='pick', surface='tray', label='car_key', finger_axis_tool_deg=0.)
+    request = dict(request_id='test', kind='pick', surface='tray', label='car_key', finger_axis_tool_deg=0.,pick_tcp_above_bottom_mm=6.)
     return packet, settings, dict(tray=surface, drawer=surface), checks, request
 
 
 class GeometryTests(unittest.TestCase):
+    def test_grasp_height_requires_measurement_and_is_not_guessed(self):
+        for value in (None,0.,float('nan'),40.):
+            data=fixture();data[4]['pick_tcp_above_bottom_mm']=value
+            with self.assertRaises(ValueError):estimate(*data,now=1000.)
+        data=fixture();data[4]['pick_tcp_above_bottom_mm']=8.
+        self.assertAlmostEqual(8.,estimate(*data,now=1000.)['target_mm_zyz_deg'][2])
     def test_actual_dense_mask_depth_generates_tcp_and_width(self):
         data = fixture()
         answer = estimate(*data, now=1000.)

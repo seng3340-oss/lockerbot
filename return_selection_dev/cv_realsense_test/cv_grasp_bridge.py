@@ -233,7 +233,12 @@ def estimate(packet, settings, workspace, checks, request, *, now=None):
         held_width, held_length = 2*np.quantile(np.abs(offsets), .99, axis=0)
         # 닫힌 끝점=grip을 최저점으로 사용한다. 임의로 바닥보다 낮추지 않는다.
         tip_clearance = max(.004, error + floor_noise + .002)
-        center[2] = floor_now + max(tip_clearance, height*.25)
+        measured_gap = request.get('pick_tcp_above_bottom_mm')
+        if type(measured_gap) not in (int,float) or not math.isfinite(measured_gap) or not 3<=measured_gap<=35:
+            raise ValueError('실측한 grip TCP와 파지한 물품 바닥의 높이 차이가 필요합니다.')
+        if measured_gap/1000 < tip_clearance:
+            raise ValueError('실측 파지 높이가 카메라 오차·바닥 여유보다 작습니다. 보정·파지 위치를 확인하세요.')
+        center[2] = floor_now + measured_gap/1000
         if not footprint(center, angle, held_width, held_length, surface):
             raise ValueError('현재 물품 위치에서 그리퍼·물품의 테두리 여유가 부족합니다.')
         floor_center = center.copy(); floor_center[2] = floor_now

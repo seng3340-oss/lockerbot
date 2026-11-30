@@ -21,6 +21,14 @@ case "$TASK_TERMINAL_MODE" in
       TASK_TERMINAL_IMAGE='lockerbot-pose-probe:jazzy-rs'
     else
       cp "$TASK_TERMINAL_ROOT/Dockerfile" "$TASK_TERMINAL_CONTEXT/Dockerfile"
+      cp "$TASK_TERMINAL_ROOT/guard_controller.py" "$TASK_TERMINAL_CONTEXT/guard_controller.py"
+      mkdir -p "$TASK_TERMINAL_CONTEXT/app_snapshot"
+      tar -C "$TASK_TERMINAL_DEV" --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' \
+        --exclude='transfer_runs' --exclude='recovery_runs' --exclude='cv_realsense_test/assets' \
+        --exclude='cv_realsense_test/output' --exclude='terminal_runtime/output' \
+        --exclude='drawer_teaching/output' --exclude='station_briefing' \
+        --exclude='reviews/safety_branch_comparison' -cf - . \
+        | tar -xf - -C "$TASK_TERMINAL_CONTEXT/app_snapshot"
       TASK_TERMINAL_BUILD_ARGS+=(--build-arg "BUILD_JOBS=${LOCKERBOT_BUILD_JOBS:-2}")
     fi
     mkdir -p "$TASK_TERMINAL_CONTEXT/robot_src"

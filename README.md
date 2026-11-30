@@ -1,3 +1,5 @@
+**현장 실행 준비:** `bash sessions.sh ready`로 누락 목록, `commission`으로 이동 없는 실제 TCP·FK/IK 조회를 제공합니다. [작업자 준비·터미널 순서](return_selection_dev/ORIGINAL_DRAWER_NEXT_STEPS.md)를 따라 현장 실측값을 입력하세요. 원본 서랍은 ±155mm이며 추가 5mm를 사용하지 않습니다. Docker 검증: 프로젝트 593개·CV 42개 통과. 실제 장비 성공은 미검증입니다.
+
 # ROKEY 협동2
 
 ## 소지품 CV 단계 실행과 다른 노트북 이관
@@ -6,7 +8,7 @@
 
 **서랍 기준 변경:** 원본의 열기 +155mm·닫기 −155mm와 관절값·재파지·UP·대기를 유지합니다. 추가 5mm 보정은 사용하지 않습니다. [지금 준비할 일](return_selection_dev/ORIGINAL_DRAWER_NEXT_STEPS.md)을 참고하세요.
 
-현재 PR 브랜치에는 **최신 CV로 물품 집기·수납 → 새로 인식해 반환 → 종료**하는 Docker 실행 경로가 있습니다. 서랍 개폐는 작업자가 하며 각 과정에 최소 10초 대기와 완료 확인을 둡니다. 펜던트 교시는 PC 드라이버를 종료한 상태에서 진행합니다.
+현재 PR 브랜치에는 **최신 CV로 물품 집기·수납 → 새로 인식해 반환 → 종료**하는 Docker 실행 경로가 있습니다. 기본 서랍 개폐는 작업자가 하며 각 과정에 최소 10초 대기와 완료 확인을 둡니다. 원본 자동 서랍은 선택 모드로 연결했습니다. 펜던트 교시는 PC 드라이버를 종료한 상태에서 진행합니다.
 
 - **새 노트북 준비:** [이관·Docker 빌드 안내](return_selection_dev/NEW_LAPTOP_GUIDE.md)
 - **터미널 A~E 실행 순서:** [단계별 안내](return_selection_dev/STAGED_ROBOT_TEST_GUIDE.md)

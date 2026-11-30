@@ -21,7 +21,7 @@ class CVSessionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.folder = Path(temporary.name)
         self.config = fixture()
-        self.config.update(mode='cv', finger_axis_tool_deg=0., points=dict(park=[300, 0, 250, 0, 180, 0],
+        self.config.update(mode='cv', finger_axis_tool_deg=0., car_key_tcp_above_bottom_mm=6., points=dict(park=[300, 0, 250, 0, 180, 0],
             transit=[300, -100, 250, 0, 180, 0], drawer_view=[300, -200, 250, 0, 180, 0]))
         self.driver = Driver(self.config)
         self.now = 0
@@ -89,6 +89,16 @@ class CVSessionTests(unittest.TestCase):
         with self.assertRaises(ValueError): trial.execute('store')
         self.assertEqual([], self.driver.calls)
 
+    def test_failed_controller_path_check_sends_no_actuator_command(self):
+        atomic_json(self.folder/'session_state.json',dict(session_id='fixture',stage='prepared',cv_workspace_sha256='fixture'))
+        def reject(commands):raise ValueError('제어기 IK 실패')
+        self.driver.controller_checks.commands=reject
+        provider=SimpleNamespace(readiness=lambda:'fixture')
+        trial=CVTrialSession(self.folder,self.config,self.driver,self.confirm,cv=provider)
+        with self.assertRaises(ValueError):trial.execute('store')
+        self.assertEqual([],self.driver.calls)
+        self.assertEqual('prepared',self.state())
+
 
 class CVFileProtocolTests(unittest.TestCase):
     def setUp(self):
@@ -117,13 +127,13 @@ class CVFileProtocolTests(unittest.TestCase):
 
     def test_current_request_waits_for_new_camera_response(self):
         atomic_json(self.folder/'cv_response.json', dict(request_id='old', error='이전 응답'))
-        answer = self.provider().ask('pick', 'tray', 'car_key', finger_axis_tool_deg=0.)
+        answer = self.provider().ask('pick', 'tray', 'car_key', finger_axis_tool_deg=0.,pick_tcp_above_bottom_mm=6.)
         request = json.loads((self.folder/'cv_request.json').read_text())
         self.assertEqual(request['request_id'], answer['request_id'])
         self.assertGreater(answer['camera_stamp'], request['requested_at'])
 
     def test_old_frame_is_never_used_even_with_matching_request_id(self):
-        with self.assertRaises(ValueError): self.provider(stale=True).ask('pick', 'tray', 'car_key', finger_axis_tool_deg=0.)
+        with self.assertRaises(ValueError): self.provider(stale=True).ask('pick', 'tray', 'car_key', finger_axis_tool_deg=0.,pick_tcp_above_bottom_mm=6.)
 
     def test_old_160mm_drawer_surface_blocks_before_request(self):
         p = self.folder/'cv_surfaces.json'
@@ -135,7 +145,7 @@ class CVFileProtocolTests(unittest.TestCase):
 
     def test_incomplete_camera_check_blocks_request(self):
         (self.folder/'camera_check_pending').write_text('pending')
-        with self.assertRaises(ValueError): self.provider().ask('pick', 'tray', 'car_key', finger_axis_tool_deg=0.)
+        with self.assertRaises(ValueError): self.provider().ask('pick', 'tray', 'car_key', finger_axis_tool_deg=0.,pick_tcp_above_bottom_mm=6.)
         self.assertFalse((self.folder/'cv_request.json').exists())
 
 

@@ -47,6 +47,8 @@ def plan_drawer_placement(config, *, level, item, depth_mm=None, lateral_mm=0.):
         raise ValueError('서랍 층은 1 또는 2입니다.')
     if config.get('schema_version') != 1 or type(config['schema_version']) is not int:
         raise ValueError('schema_version은 1이어야 합니다.')
+    if config.get('command_extension_mm') != 155 or config.get('recorded_command_extension_mm') != 155:
+        raise ValueError('서랍은 원본 ±155mm 명령을 사용하세요. 과거 160mm 설정은 다시 사용하지 않습니다.')
     drawer = config['drawers'][str(level)]
     dimensions = config['items'][item]
     width = _positive(drawer['interior_width_mm'], 'drawer width')

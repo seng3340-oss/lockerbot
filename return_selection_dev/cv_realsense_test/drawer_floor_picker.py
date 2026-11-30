@@ -11,9 +11,9 @@ import numpy as np
 from geometry_preview import multiply, pose_transform, rigid_matrix
 
 
-def floor_candidate(packet, pixels, settings, *, level, opening_mm=160.):
-    if type(level) is not int or level not in (1, 2) or opening_mm != 160.:
-        raise ValueError('현재 확인한 1/2층·160mm 완전 개방 상태를 사용하세요.')
+def floor_candidate(packet, pixels, settings, *, level, opening_mm=155.):
+    if type(level) is not int or level not in (1, 2) or opening_mm != 155.:
+        raise ValueError('1/2층 서랍은 원본 +155mm 명령에 해당하는 열림 상태를 사용하세요. 추가로 당기지 않습니다.')
     pixels = np.asarray(pixels, dtype=float)
     if pixels.shape != (4, 2) or not np.isfinite(pixels).all():
         raise ValueError('앞왼쪽→앞오른쪽→뒤오른쪽→뒤왼쪽 바닥 모서리 4개가 필요합니다.')

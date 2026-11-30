@@ -26,7 +26,7 @@ def fixture(object_present=True):
         report['detections'] = [dict(label='car_key', confidence=.98, depth_valid=True)]
     packet = dict(depth_m=depth, masks=masks, report_json=json.dumps(report), pose_json=json.dumps(pose), intrinsics_json=json.dumps(intr))
     surface = dict(origin_m=[-.125, -.125, 0], x_axis=[1, 0, 0], y_axis=[0, 1, 0], width_m=.25, depth_m=.25,
-                   floor_z_m=0., serial='fixture', transform_id=transform_id(settings))
+                   floor_z_m=0., opening_command_mm=155, serial='fixture', transform_id=transform_id(settings))
     reference = [[-100, -100, 0], [100, -100, 0], [0, 100, 0]]
     checks = dict(serial='fixture', transform_id=transform_id(settings),
                   points=[dict(reference_base_mm=p, camera_base_m=[v/1000 for v in p]) for p in reference])
@@ -96,6 +96,12 @@ class GeometryTests(unittest.TestCase):
         data = fixture()
         intr = json.loads(data[0]['intrinsics_json']); intr['coeffs'][0] = .1
         data[0]['intrinsics_json'] = json.dumps(intr)
+        with self.assertRaises(ValueError): estimate(*data, now=1000.)
+
+    def test_old_drawer_stroke_is_rejected_for_placement(self):
+        data = fixture(False)
+        data[2]['drawer']['opening_command_mm'] = 160
+        data[4].update(surface='drawer', kind='place', tcp_above_item_bottom_m=.006, held_width_m=.04, held_length_m=.083)
         with self.assertRaises(ValueError): estimate(*data, now=1000.)
 
     def test_confirmed_tool_axis_changes_orientation_without_changing_pick_position(self):

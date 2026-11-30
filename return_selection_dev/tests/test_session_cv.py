@@ -98,7 +98,7 @@ class CVFileProtocolTests(unittest.TestCase):
         matrix = [[float(i == j) for j in range(4)] for i in range(4)]
         atomic_json(self.folder/'geometry.json', dict(calibration_confirmed=True, T_flange_color_optical=matrix))
         digest = hashlib.sha256(json.dumps(matrix, sort_keys=True).encode()).hexdigest()
-        surface = dict(serial='fixture', transform_id=digest)
+        surface = dict(serial='fixture', transform_id=digest, opening_command_mm=155)
         atomic_json(self.folder/'cv_surfaces.json', dict(tray=surface, drawer=surface))
         reference = [[0, 0, 0], [100, 0, 0], [0, 100, 0]]
         atomic_json(self.folder/'camera_checks.json', dict(serial='fixture', transform_id=digest,
@@ -124,6 +124,14 @@ class CVFileProtocolTests(unittest.TestCase):
 
     def test_old_frame_is_never_used_even_with_matching_request_id(self):
         with self.assertRaises(ValueError): self.provider(stale=True).ask('pick', 'tray', 'car_key', finger_axis_tool_deg=0.)
+
+    def test_old_160mm_drawer_surface_blocks_before_request(self):
+        p = self.folder/'cv_surfaces.json'
+        surfaces = json.loads(p.read_text())
+        surfaces['drawer']['opening_command_mm'] = 160
+        atomic_json(p, surfaces)
+        with self.assertRaises(ValueError): self.provider().readiness()
+        self.assertFalse((self.folder/'cv_request.json').exists())
 
     def test_incomplete_camera_check_blocks_request(self):
         (self.folder/'camera_check_pending').write_text('pending')

@@ -78,6 +78,7 @@
       "height_mm": 22
     }
   },
-  "command_extension_mm": 160.0,
-  "extension_confirmed_by_user": true
+  "command_extension_mm": 155.0,
+  "extension_confirmed_by_user": true,
+  "motion_policy": "사용자 원본 47단계 기준. 개폐 ±155mm, 관절값·재파지·UP·DO·대기 변경 없음. 추가 5mm 보정 금지."
 }

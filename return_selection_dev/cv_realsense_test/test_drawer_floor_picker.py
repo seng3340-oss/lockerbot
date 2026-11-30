@@ -25,6 +25,7 @@ class FloorPickerTests(unittest.TestCase):
         self.assertAlmostEqual(80.5, result['open_front_floor_center_base_mm'][0])
         self.assertAlmostEqual(0, result['open_front_floor_center_base_mm'][2])
         self.assertAlmostEqual(259, result['width_mm']); self.assertAlmostEqual(161, result['depth_mm'])
+        self.assertEqual(155, result['opening_command_mm'])
         self.assertFalse(result['floor_anchor_confirmed']); self.assertFalse(result['execution_enabled'])
 
     def test_wrong_front_order_wrong_size_and_missing_depth_are_rejected(self):
@@ -41,9 +42,9 @@ class FloorPickerTests(unittest.TestCase):
         self.settings['calibration_confirmed'] = False
         with self.assertRaises(ValueError): floor_candidate(self.packet, self.corners, self.settings, level=1)
 
-    def test_only_confirmed_160mm_opening_is_supported(self):
+    def test_only_original_155mm_command_state_is_supported(self):
         with self.assertRaises(ValueError):
-            floor_candidate(self.packet, self.corners, self.settings, level=1, opening_mm=155)
+            floor_candidate(self.packet, self.corners, self.settings, level=1, opening_mm=160)
 
 
 if __name__ == '__main__':

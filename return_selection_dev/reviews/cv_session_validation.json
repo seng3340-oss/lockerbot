@@ -1,7 +1,7 @@
 {
   "hardware_commands_sent": false,
-  "cv_tests_passed": 37,
-  "session_tests_passed": 25,
+  "cv_tests_passed": 38,
+  "session_tests_passed": 26,
   "pendant_teaching": "PC 드라이버 종료 상태에서 펜던트 BASE·grip 표시값을 입력. ROS·제어권 요청 없음.",
   "ros_flange_service_type_smoke": "실제 타입·클라이언트 생성·종료 확인. 서비스 호출 없음.",
   "robot_environment": "soeun0127/ros2-robot-dev:jazzy-rs 기반 lockerbot-robot-terminal:jazzy-rs",
@@ -19,7 +19,7 @@
     "현장 경로·작업 범위·기존 DO 프리셋 확인",
     "실제 grip 툴 좌표 기준 그리퍼 개폐 축 확인"
   ],
-  "project_tests_passed": 567,
+  "project_tests_passed": 570,
   "project_tests_skipped": 0,
   "ros_shutdown_unhandled_exceptions": 0,
   "verification_scope": "이 검증 실행은 네트워크·장치 없이 수행. 이전 현장 작업의 전체 이력을 의미하지 않음.",
@@ -47,5 +47,17 @@
     "client_creation_and_shutdown": "passed"
   },
   "cv_window_module_imports": "tkinter, torch, cv2, pyrealsense2, native_viewer, cv_grasp_bridge, setup_cv_workspace: passed; 장치·화면 연결 없음",
-  "robot_image_build": "패키지 순차 빌드, C++ O1, 메시지·하드웨어/컨트롤러 단계 분리. 최종 실행 스크립트 재실행 종료 코드 0."
+  "robot_image_build": "패키지 순차 빌드, C++ O1, 메시지·하드웨어/컨트롤러 단계 분리. 최종 실행 스크립트 재실행 종료 코드 0.",
+  "drawer_motion_policy": {
+    "updated": "2026-12-01",
+    "source": "사용자 원본 47단계",
+    "open_base_x_mm": 155,
+    "close_base_x_mm": -155,
+    "additional_stroke_mm": 0,
+    "joint_regrasp_up_io_waits_preserved": true,
+    "old_160mm_requests_and_floor_evidence_rejected": true,
+    "automatic_drawer_runtime_connected": false
+  },
+  "latest_test_execution": "Docker에서 최신 소스 읽기 전용 마운트, 외부 네트워크·장치 없음. 코드 검사 종료 0.",
+  "image_build_verification_scope": "이미지 4종 빌드는 이전 코드에서 검증. 원본155 수정은 최신 소스 마운트로 검사·실행하며 이번 변경으로 이미지를 재빌드하지 않음."
 }

@@ -87,7 +87,8 @@ def surface_from_pixels(packet, pixels, settings, name):
         raise ValueError('열린 서랍 내부 실측 259×161mm와 맞지 않습니다. 넓은 변부터 안쪽 모서리를 선택하세요.')
     if name == 'tray' and not (.15 <= width <= .8 and .15 <= depth <= .8):
         raise ValueError('트레이의 실제 바닥 영역을 선택하세요. 각 변 150~800mm를 지원합니다.')
-    return dict(name=name, origin_m=origin.tolist(), x_axis=x.tolist(), y_axis=y.tolist(),
+    return dict(name=name, opening_command_mm=155. if name == 'drawer' else None,
+                origin_m=origin.tolist(), x_axis=x.tolist(), y_axis=y.tolist(),
                 width_m=float(width), depth_m=float(depth), floor_z_m=float(points[:, 2].mean()),
                 serial=report['serial'], transform_id=transform_id(settings),
                 observed_at=report['observed_at'], selected_pixels=pixels)
@@ -155,6 +156,8 @@ def estimate(packet, settings, workspace, checks, request, *, now=None):
     report, pose, intr, transform = packet_geometry(packet, settings, now=now)
     error = validate_camera_checks(checks, settings, report['serial'])
     surface = workspace[request['surface']]
+    if request['surface'] == 'drawer' and surface.get('opening_command_mm') != 155:
+        raise ValueError('원본 +155mm 열림 상태에서 서랍 작업 영역을 다시 지정하세요.')
     if surface['serial'] != report['serial'] or surface['transform_id'] != transform_id(settings):
         raise ValueError('저장된 작업 영역의 카메라·보정값이 현재와 다릅니다.')
     points, _, _ = cloud(packet['depth_m'], intr, transform)

@@ -109,7 +109,6 @@ def analyze_recording(recording, model):
         open_xyz = xyz(pulled)
         levels[str(level)] = dict(
             closed_handle_tcp_base_mm=xyz(closed), recorded_open_handle_tcp_base_mm=open_xyz,
-            full_extension_160mm_handle_estimate_base_mm=[xyz(closed)[0]+160, *xyz(closed)[1:]],
             close_regrasp_tcp_base_mm=xyz(regrasp), close_up_tcp_base_mm=xyz(up),
             close_end_tcp_base_mm=xyz(pushed),
             open_to_regrasp_difference_mm=math.dist(open_xyz, xyz(regrasp)),
@@ -119,37 +118,29 @@ def analyze_recording(recording, model):
             closing_source_steps=[s['number'] for s in recorded_program(recording, level, False)])
     return dict(coordinate_source='nominal_M0609_model_FK', controller_fk_verified=False,
         tcp_name=recording['recorded_tcp_name'], tcp_offset_mm_zyz_deg=recording['tcp_offset_mm_zyz_deg'],
-        recorded_pull_mm=155., reported_full_extension_mm=160., stroke_difference_mm=5.,
+        recorded_pull_mm=recording['recorded_command_extension_mm'],
+        reported_full_extension_mm=recording['reported_full_extension_mm'],
+        active_command_extension_mm=recording['recorded_command_extension_mm'], additional_stroke_mm=0.,
         floor_is_not_handle=True, executable=False, levels=levels, resolved_moves=resolved)
 
 
-def compensated_program(recording, model, *, level, opening, extension_mm=160.):
-    """Draft the explicitly requested 160mm path, including shifted close points.
+def compensated_program(recording, model, *, level, opening, extension_mm=None):
+    """기존 호출 이름을 유지하되 원본 프로그램만 반환한다. 추가 보정 금지.
 
-    A shifted recorded MoveJ remains a joint move, but needs controller IK using
-    the original joints as branch seed. Old joints are NOT sent unchanged.
+    사용자가 원본 ±155mm·관절각·UP·DO·대기를 그대로 사용하도록 변경했다.
+    과거 160mm 설정은 조용히 적용하지 않고 거절한다. 장비를 실행하지 않는다.
     """
-    extension_mm, = vector([extension_mm], 1)
-    if not 0 < extension_mm <= 160:
-        raise ValueError('확인한 최대 개방량 160mm를 넘길 수 없습니다.')
-    analysis = analyze_recording(recording, model)
-    delta = extension_mm - recording['recorded_command_extension_mm']
-    result = []
-    for source in recorded_program(recording, level, opening):
-        step = copy.deepcopy(source)
-        if step['kind'] == 'MOVE_LINE_RELATIVE_BASE':
-            step['delta_mm_zyz_deg'][0] = extension_mm if opening else -extension_mm
-        elif not opening and step['kind'] == 'MOVE_JOINT_ABSOLUTE' and abs(delta) > 1e-9:
-            matrix = copy.deepcopy(analysis['resolved_moves'][step['number']]['transform_base_tcp_m'])
-            matrix[0][3] += delta/1000
-            step['kind'] = 'MOVE_JOINT_TO_SHIFTED_TCP'
-            step['joint_seed_deg'] = step.pop('joint_deg')
-            step['target_transform_base_tcp_m'] = matrix
-            step['target_position_base_mm'] = position_mm(matrix)
-            step['controller_ik_required'] = True
-            step['base_shift_mm'] = [delta, 0., 0.]
-        result.append(step)
-    return tuple(result)
+    recorded, = vector([recording['recorded_command_extension_mm']], 1)
+    requested, = vector([recorded if extension_mm is None else extension_mm], 1)
+    if recorded != 155. or requested != recorded:
+        raise ValueError('사용자 원본의 열기 +155mm / 닫기 -155mm만 허용합니다. 추가 5mm 보정은 사용하지 않습니다.')
+    analyze_recording(recording, model)
+    steps = recorded_program(recording, level, opening)
+    expected_delta = (155. if opening else -155., 0., 0., 0., 0., 0.)
+    if any(vector(step['delta_mm_zyz_deg'], 6) != expected_delta
+           for step in steps if step['kind'] == 'MOVE_LINE_RELATIVE_BASE'):
+        raise ValueError('기록된 서랍 이동량이 원본 ±155mm와 다릅니다. 변경한 기록은 실행 계획에 사용하지 않습니다.')
+    return tuple(copy.deepcopy(step) for step in steps)
 
 
 def _rigid(matrix):
@@ -173,6 +164,8 @@ def _rigid(matrix):
 
 def resolve_shifted_joint_targets(program, *, active_tcp_name, controller_fk_tcp, controller_ik_tcp):
     """Read-only bridge for vendor FK/IK (BASE→active TCP, translation meters).
+
+    보존된 계산 도구이며 현재 원본 ±155mm 계획은 이 보정을 요청하지 않는다.
 
     FK(joints_deg, tcp_name) -> 4x4; IK(target, seed_deg, tcp_name) -> joints_deg.
     Callbacks must enforce bounded service timeouts and the original arm branch.
@@ -199,7 +192,7 @@ def resolve_shifted_joint_targets(program, *, active_tcp_name, controller_fk_tcp
             actual = _rigid(controller_fk_tcp(joints, active_tcp_name))
             if (math.dist(position_mm(actual), position_mm(target)) > 2
                     or rotation_difference(actual, target) > 1):
-                raise ValueError('보정한 관절 목표의 컨트롤러 FK가 5mm 이동 목표와 일치하지 않습니다.')
+                raise ValueError('보정한 관절 목표의 컨트롤러 FK가 요청 TCP 목표와 일치하지 않습니다.')
             step.update(kind='MOVE_JOINT_ABSOLUTE', joint_deg=list(joints),
                 target_transform_base_tcp_m=target, target_position_base_mm=position_mm(target),
                 controller_ik_required=False, controller_fk_checked=True,

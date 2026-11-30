@@ -26,6 +26,8 @@ class CVProvider:
         transform = hashlib.sha256(json.dumps(geometry['T_flange_color_optical'], sort_keys=True).encode()).hexdigest()
         if geometry.get('calibration_confirmed') is not True or set(surfaces) != {'tray', 'drawer'}:
             raise ValueError('확인한 hand-eye와 트레이·열린 서랍 작업 영역이 필요합니다.')
+        if surfaces['drawer'].get('opening_command_mm') != 155:
+            raise ValueError('서랍 작업 영역을 원본 +155mm 명령에 해당하는 열림 상태에서 다시 지정하세요.')
         references = checks.get('points', [])
         if len(references) < 3 or checks.get('transform_id') != transform:
             raise ValueError('현재 보정값에 대한 독립 기준점 3개 검증이 필요합니다.')

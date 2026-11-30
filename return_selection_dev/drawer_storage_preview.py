@@ -37,9 +37,9 @@ def main():
         placement=asdict(placement),
         closing_program=compensated_program(recording, model, level=args.level, opening=False,
                                            extension_mm=config['command_extension_mm']),
-        workflow=['OPEN_DRAWER_160MM', 'CURRENT_TRAY_CV_PICK', 'VERIFY_GRIP',
+        workflow=['OPEN_DRAWER_ORIGINAL_155MM', 'CURRENT_TRAY_CV_PICK', 'VERIFY_GRIP',
                   'LIFT_ABOVE_RIM', 'DESCEND_INSIDE_DRAWER', 'RELEASE', 'VERIFY_DESTINATION',
-                  'RETRACT_ABOVE_RIM', 'CLOSE_DRAWER_160MM_WITH_SHIFTED_REGRASP_AND_UP'],
+                  'RETRACT_ABOVE_RIM', 'CLOSE_DRAWER_ORIGINAL_REGRASP_UP_MINUS_155MM'],
         robot_motion_enabled=False, item_actually_stored=False,
         original_source_preserved=True)
     text = json.dumps(result, ensure_ascii=False, indent=2)+'\n'
@@ -47,10 +47,11 @@ def main():
         args.output.parent.mkdir(parents=True, exist_ok=True); args.output.write_text(text)
     if args.summary:
         print(json.dumps(dict(level=args.level, extension_mm=config['command_extension_mm'],
-            handle_model_estimate_base_mm=analysis['levels'][str(args.level)]['full_extension_160mm_handle_estimate_base_mm'],
+            handle_model_estimate_base_mm=analysis['levels'][str(args.level)]['recorded_open_handle_tcp_base_mm'],
             item_bottom_from_front_floor_mm=[v*1000 for v in placement.local_item_bottom_m],
             place_tcp_base_mm=None if placement.place_tcp_base_m is None else [v*1000 for v in placement.place_tcp_base_m],
-            close_regrasp_and_up_shift_base_mm=[5, 0, 0], controller_ik_required=True,
+            close_regrasp_and_up_shift_base_mm=[0, 0, 0], shifted_regrasp_ik_required=False,
+            controller_fk_and_path_validation_required=True,
             geometry_ready=placement.geometry_ready, missing_fields=placement.blockers,
             robot_motion_enabled=False), ensure_ascii=False, indent=2))
     else:

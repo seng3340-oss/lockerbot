@@ -33,24 +33,26 @@ class RecordingTests(unittest.TestCase):
         a, b = result['closed_handle_tcp_base_mm'], result['recorded_open_handle_tcp_base_mm']
         self.assertAlmostEqual(155, b[0]-a[0]); self.assertEqual(a[1:], b[1:])
 
-    def test_confirmed_160mm_corrects_both_regrasp_and_up_before_push(self):
+    def test_original_program_preserves_joints_up_io_waits_and_155mm_stroke(self):
         original = copy.deepcopy(self.record)
-        analysis = analyze_recording(self.record, self.model)
         for level in (1, 2):
-            opened = compensated_program(self.record, self.model, level=level, opening=True)
-            closed = compensated_program(self.record, self.model, level=level, opening=False)
-            self.assertEqual([160.], [s['delta_mm_zyz_deg'][0] for s in opened if 'delta_mm_zyz_deg' in s])
-            self.assertEqual([-160.], [s['delta_mm_zyz_deg'][0] for s in closed if 'delta_mm_zyz_deg' in s])
-            shifted = [s for s in closed if s['kind'] == 'MOVE_JOINT_TO_SHIFTED_TCP']
-            self.assertEqual(2, len(shifted))
-            for s in shifted:
-                old = analysis['resolved_moves'][s['number']]['tcp_position_base_mm']
-                new = s['target_position_base_mm']
-                self.assertAlmostEqual(5, new[0]-old[0]); self.assertEqual(old[1:], new[1:])
-                self.assertTrue(s['controller_ik_required']); self.assertNotIn('joint_deg', s)
-            self.assertAlmostEqual(analysis['levels'][str(level)]['close_end_tcp_base_mm'][0],
-                                   shifted[-1]['target_position_base_mm'][0]-160)
+            for opening in (True, False):
+                program = compensated_program(self.record, self.model, level=level, opening=opening)
+                self.assertEqual(recorded_program(self.record, level, opening), program)
+                self.assertEqual([155. if opening else -155.],
+                    [s['delta_mm_zyz_deg'][0] for s in program if 'delta_mm_zyz_deg' in s])
+                self.assertFalse(any(s['kind'] == 'MOVE_JOINT_TO_SHIFTED_TCP' for s in program))
+                program[0]['joint_deg'][0] += 1
         self.assertEqual(original, self.record)
+
+    def test_old_160mm_request_and_modified_recording_are_rejected(self):
+        for level in (1, 2):
+            for opening in (True, False):
+                with self.assertRaises(ValueError):
+                    compensated_program(self.record, self.model, level=level, opening=opening, extension_mm=160.)
+        self.record['steps'][6]['delta_mm_zyz_deg'][0] = 160.
+        with self.assertRaises(ValueError):
+            compensated_program(self.record, self.model, level=1, opening=True)
 
     def test_closing_up_is_not_lost_in_reversing_opening(self):
         result = analyze_recording(self.record, self.model)
@@ -68,28 +70,13 @@ class RecordingTests(unittest.TestCase):
         with self.assertRaises(ValueError): flange_fk(q, bad)
         with self.assertRaises(ValueError): flange_fk([0, 0, 160, 0, 0, 0], self.model)
 
-    def test_controller_resolution_uses_actual_fk_and_rejects_wrong_ik(self):
+    def test_original_regrasp_needs_no_retargeting_or_ik_calls(self):
         program = compensated_program(self.record, self.model, level=1, opening=False)
-        calls = []
-        # A known affine fake controller, distinct from the nominal robot model.
-        def fk(q, tcp):
-            calls.append(('FK', tcp))
-            return [[1, 0, 0, q[0]/1000], [0, 1, 0, q[1]/1000],
-                    [0, 0, 1, q[2]/1000], [0, 0, 0, 1]]
-        def ik(target, seed, tcp):
-            return [target[0][3]*1000, *seed[1:]]
+        def unexpected(*args):
+            self.fail('원본 관절값 재사용 중 보정 FK/IK를 호출했습니다.')
         resolved = resolve_shifted_joint_targets(program, active_tcp_name='grip',
-            controller_fk_tcp=fk, controller_ik_tcp=ik)
-        changed = [s for s in resolved if s.get('controller_fk_checked')]
-        self.assertEqual(2, len(changed))
-        for step in changed:
-            self.assertAlmostEqual(step['joint_seed_deg'][0]+5, step['joint_deg'][0])
-            self.assertTrue(step['runtime_path_validation_required'])
-        with self.assertRaises(ValueError):
-            resolve_shifted_joint_targets(program, active_tcp_name='grip', controller_fk_tcp=fk,
-                controller_ik_tcp=lambda target, seed, tcp: seed)
-        with self.assertRaises(ValueError):
-            resolve_shifted_joint_targets(program, active_tcp_name='pen', controller_fk_tcp=fk, controller_ik_tcp=ik)
+            controller_fk_tcp=unexpected, controller_ik_tcp=unexpected)
+        self.assertEqual(program, resolved)
 
 
 class DrawerStorageTests(unittest.TestCase):
@@ -103,12 +90,12 @@ class DrawerStorageTests(unittest.TestCase):
         self.config.update(base_frame='fixture_base', model_fk_checked_against_controller=True)
         self.config['drawers']['1'].update(open_front_floor_center_base_mm=[200, -460, -40],
             floor_anchor_confirmed=True, top_access_confirmed=True,
-            opening_profile_confirmed=True, floor_anchor_opening_command_mm=160)
+            opening_profile_confirmed=True, floor_anchor_opening_command_mm=155)
         self.config['tool']['geometry_confirmed'] = True
         self.config['held_item'].update(tcp_above_item_bottom_mm=10, confirmed=True, centered_grasp_confirmed=True)
         return self.plan()
 
-    def test_missing_floor_is_not_invented_from_handle_or_160mm_stroke(self):
+    def test_missing_floor_is_not_invented_from_handle_or_recorded_stroke(self):
         plan = self.plan()
         self.assertIsNone(plan.floor_anchor_m); self.assertIsNone(plan.place_tcp_base_m)
         self.assertFalse(plan.geometry_ready)
@@ -156,9 +143,13 @@ class DrawerStorageTests(unittest.TestCase):
                 placement_slot(plan, **(fields|change))
         with self.assertRaises(ValueError): placement_slot(replace(plan, blockers=('unconfirmed',)), **fields)
 
-    def test_old_155mm_floor_anchor_is_not_used_for_new_160mm_opening(self):
-        self.ready(); self.config['drawers']['1']['floor_anchor_opening_command_mm'] = 155
+    def test_old_160mm_floor_anchor_is_not_used_for_original_155mm_opening(self):
+        self.ready(); self.config['drawers']['1']['floor_anchor_opening_command_mm'] = 160
         self.assertFalse(self.plan().geometry_ready)
+
+    def test_old_160mm_command_configuration_is_rejected(self):
+        self.config['command_extension_mm'] = 160
+        with self.assertRaises(ValueError): self.plan()
 
     def test_hold_datum_uses_pick_contact_not_unconfirmed_or_busy_grip(self):
         fields = dict(grip_detected=True, busy=False, at_pick_contact=True)

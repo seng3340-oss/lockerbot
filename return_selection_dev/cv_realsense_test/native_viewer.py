@@ -91,6 +91,8 @@ def capture(args, messages, stop):
                     surfaces=json.loads((args.output/'cv_surfaces.json').read_text())
                     if (args.output/'camera_check_pending').exists() or set(surfaces) != {'tray','drawer'}:
                         raise ValueError('작업 영역 또는 기준점 확인을 완료하세요.')
+                    if surfaces['drawer'].get('opening_command_mm') != 155:
+                        raise ValueError('원본 +155mm 열림 상태에서 서랍 영역을 다시 지정하세요.')
                     if any(s.get('serial') != report['serial'] or s.get('transform_id') != transform_id(geometry_settings) for s in surfaces.values()):
                         raise ValueError('작업 영역의 카메라·보정값이 현재와 다릅니다.')
                     error=validate_camera_checks(checks,geometry_settings,report['serial'])

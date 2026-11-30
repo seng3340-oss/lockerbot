@@ -13,6 +13,7 @@ case "$TASK_TERMINAL_MODE" in
     TASK_TERMINAL_CONTEXT="$(mktemp -d /tmp/lockerbot-terminal-context-XXXXXX)"
     trap 'rm -rf -- "$TASK_TERMINAL_CONTEXT"' EXIT
     TASK_TERMINAL_PACKAGES=(dsr_common2 dsr_msgs2 dsr_description2 dsr_hardware2 dsr_controller2)
+    TASK_TERMINAL_BUILD_ARGS=()
     if [[ "$TASK_TERMINAL_MODE" == build-probe ]]; then
       cp "$TASK_TERMINAL_ROOT/Dockerfile.probe" "$TASK_TERMINAL_CONTEXT/Dockerfile"
       cp "$TASK_TERMINAL_ROOT/pose_probe.cpp" "$TASK_TERMINAL_CONTEXT/pose_probe.cpp"
@@ -20,12 +21,13 @@ case "$TASK_TERMINAL_MODE" in
       TASK_TERMINAL_IMAGE='lockerbot-pose-probe:jazzy-rs'
     else
       cp "$TASK_TERMINAL_ROOT/Dockerfile" "$TASK_TERMINAL_CONTEXT/Dockerfile"
+      TASK_TERMINAL_BUILD_ARGS+=(--build-arg "BUILD_JOBS=${LOCKERBOT_BUILD_JOBS:-2}")
     fi
     mkdir -p "$TASK_TERMINAL_CONTEXT/robot_src"
     for TASK_TERMINAL_PACKAGE in "${TASK_TERMINAL_PACKAGES[@]}"; do
       cp -R "$TASK_TERMINAL_REFERENCE/ws_dsr/src/doosan-robot2/$TASK_TERMINAL_PACKAGE" "$TASK_TERMINAL_CONTEXT/robot_src/"
     done
-    docker build "$@" -t "$TASK_TERMINAL_IMAGE" "$TASK_TERMINAL_CONTEXT"
+    docker build "${TASK_TERMINAL_BUILD_ARGS[@]}" "$@" -t "$TASK_TERMINAL_IMAGE" "$TASK_TERMINAL_CONTEXT"
     ;;
   pose-watch-background)
     TASK_POSE_HOST="${1:?실제 로봇 IP를 입력하세요.}"

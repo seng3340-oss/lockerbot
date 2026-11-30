@@ -6,8 +6,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY robot_src /opt/lockerbot/robot_ws/src
 ARG DRCF_VER=2
+ARG BUILD_JOBS=2
+# Limit compilation memory on 8 GB laptops; cache the interfaces separately.
 RUN source /opt/ros/jazzy/setup.bash && cd /opt/lockerbot/robot_ws \
-    && MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --parallel-workers 2 \
-       --packages-select dsr_common2 dsr_msgs2 dsr_description2 dsr_hardware2 dsr_controller2 \
-       --cmake-args -DBUILD_TESTING=OFF -DDRCF_VER=${DRCF_VER} -DCMAKE_BUILD_TYPE=Release
+    && MAKEFLAGS=-j${BUILD_JOBS} CMAKE_BUILD_PARALLEL_LEVEL=${BUILD_JOBS} colcon build --parallel-workers 1 \
+       --packages-select dsr_common2 dsr_msgs2 dsr_description2 dsr_hardware2 \
+       --cmake-args -DBUILD_TESTING=OFF -DDRCF_VER=${DRCF_VER} -DCMAKE_BUILD_TYPE=Release \
+          "-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG"
+RUN source /opt/lockerbot/robot_ws/install/setup.bash && cd /opt/lockerbot/robot_ws \
+    && MAKEFLAGS=-j${BUILD_JOBS} CMAKE_BUILD_PARALLEL_LEVEL=${BUILD_JOBS} colcon build --parallel-workers 1 \
+       --packages-select dsr_controller2 \
+       --cmake-args -DBUILD_TESTING=OFF -DDRCF_VER=${DRCF_VER} -DCMAKE_BUILD_TYPE=Release \
+          "-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG"
 CMD ["bash"]

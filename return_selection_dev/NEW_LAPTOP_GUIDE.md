@@ -22,6 +22,8 @@ bash sessions.sh build
 
 이 명령은 프로젝트 ROS overlay → 전체 두산 로봇 overlay → CPU CV 이미지 → 독립 카메라 창 이미지 순으로 만든다. 최초 빌드는 다운로드·컴파일 시간이 필요하다. 로봇 드라이버·카메라·그리퍼를 시작하지 않는다. 노트북에 ROS나 Modbus를 설치하지 않는다.
 
+로봇 빌드는 패키지를 하나씩 처리하고 메시지와 컨트롤러를 별도 단계로 저장해 메모리 사용과 재빌드 부담을 줄였다. 메모리가 부족한 노트북에서는 위 빌드 명령 대신 `LOCKERBOT_BUILD_JOBS=1 bash sessions.sh build`를 사용한다. 재시도할 때도 같은 명령을 사용한다.
+
 최종 로봇 이미지는 `lockerbot-robot-terminal:jazzy-rs`, 카메라 이미지는 `lockerbot-object-cv-window:cpu`다. 학습 가중치·샘플은 `cv_realsense_test/assets_manifest.json`에 고정한 Git 커밋과 해시로 내려받아 검증한다. 대용량 가중치를 중복 커밋하지 않는다. Docker Hub에 새 이미지를 게시한 것은 아니므로 새 노트북에서 위 빌드를 실행한다.
 
 ## 3. 현재 작업장의 교시값 가져오기

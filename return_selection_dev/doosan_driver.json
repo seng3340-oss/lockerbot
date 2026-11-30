@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "namespace": "/dsr01",
+  "frames": {
+    "base_frame": null,
+    "tcp_frame": null,
+    "controller_tcp_name": null,
+    "base_is_dr_base": false
+  },
+  "motion": {
+    "linear_speed_mm_s": null,
+    "angular_speed_deg_s": null,
+    "linear_acc_mm_s2": null,
+    "angular_acc_deg_s2": null,
+    "position_tolerance_m": null,
+    "orientation_tolerance_deg": null,
+    "poll_seconds": 0.05,
+    "service_timeout_seconds": 1.0
+  },
+  "gripper": {
+    "enabled": false,
+    "service": "/onrobot/sendCommand",
+    "joint_state_topic": "/gripper_joint_states",
+    "joint_name": null,
+    "open_joint_rad": null,
+    "joint_tolerance_rad": null,
+    "close_command": null,
+    "force_limit_confirmed": false,
+    "feedback_source": "tool",
+    "busy_index": null,
+    "grip_index": null,
+    "busy_active_value": 1,
+    "grip_active_value": 1,
+    "feedback_max_age_seconds": 0.5
+  }
+}

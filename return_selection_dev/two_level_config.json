@@ -1,0 +1,263 @@
+{
+  "schema_version": 1,
+  "default_scenario": "occluded_key",
+  "users": [
+    {
+      "user_id": "employee-101",
+      "name": "강승묵 테스트"
+    }
+  ],
+  "items": [
+    {
+      "item_id": "badge-101",
+      "owner_id": "employee-101",
+      "name": "출입증",
+      "kind": "ACCESS_CARD",
+      "status": "STORED",
+      "location": "badge-slot:101"
+    },
+    {
+      "item_id": "key-101",
+      "owner_id": "employee-101",
+      "name": "차키",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:main:level:2"
+    },
+    {
+      "item_id": "wallet-101",
+      "owner_id": "employee-101",
+      "name": "지갑",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:main:level:2"
+    },
+    {
+      "item_id": "book-101",
+      "owner_id": "employee-101",
+      "name": "책",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:main:level:1"
+    },
+    {
+      "item_id": "cover-101",
+      "owner_id": "employee-101",
+      "name": "파우치",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:main:level:2"
+    }
+  ],
+  "scenarios": {
+    "occluded_key": {
+      "description": "2층 차키가 지갑에 가림: 임시 이동→재탐색→차키 반환→지갑 원복",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1"
+      }
+    },
+    "level1_unoccluded": {
+      "description": "1층 책 반환: 가림 없음",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "book-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {},
+        "temporary_location": "buffer:1"
+      }
+    },
+    "restore_failure": {
+      "description": "차키 반환 후 지갑 원복 실패: 전체 성공 금지",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "fail_restore_ids": [
+          "wallet-101"
+        ]
+      }
+    },
+    "target_still_missing": {
+      "description": "가림 물품을 옮겼지만 차키 미발견: 지갑은 원복",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "missing_after_clear": [
+          "key-101"
+        ]
+      }
+    },
+    "temp_move_failure": {
+      "description": "지갑 임시 이동 실패: 대상 반환 생략",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "fail_temp_move_ids": [
+          "wallet-101"
+        ]
+      }
+    },
+    "repeated_search": {
+      "description": "지갑 이동 후 미발견→재확인→파우치 이동→차키 발견→역순 원복",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101",
+            "cover-101"
+          ]
+        },
+        "temporary_location": "buffer:1"
+      }
+    },
+    "search_exhausted": {
+      "description": "두 후보를 모두 옮겨도 차키 미발견→모두 원복",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101",
+            "cover-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "missing_after_clear": [
+          "key-101"
+        ]
+      }
+    },
+    "checkout_occluded": {
+      "description": "퇴근: 출입증과 1·2층 전체 소지품 반환. 임시 이동한 반환 대상도 트레이로 반환",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101",
+            "cover-101"
+          ]
+        },
+        "temporary_location": "buffer:1"
+      }
+    },
+    "checkout_missing_badge": {
+      "description": "퇴근: 출입증 미발견→전체 반환 보류·임시 이동 물품 원복",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101",
+            "cover-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "missing_after_clear": [
+          "badge-101"
+        ]
+      }
+    }
+  }
+}

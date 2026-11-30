@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "execution_enabled": false,
+  "workspace": {
+    "frame_id": null,
+    "position_unit": "m",
+    "min_position": null,
+    "max_position": null,
+    "confirmed": false
+  }
+}

@@ -1,0 +1,228 @@
+{
+  "schema_version": 1,
+  "default_scenario": "side_45_found",
+  "users": [
+    {
+      "user_id": "employee-101",
+      "name": "강승묵 테스트"
+    }
+  ],
+  "items": [
+    {
+      "item_id": "badge-101",
+      "owner_id": "employee-101",
+      "name": "출입증",
+      "kind": "ACCESS_CARD",
+      "status": "STORED",
+      "location": "badge-slot:101"
+    },
+    {
+      "item_id": "key-101",
+      "owner_id": "employee-101",
+      "name": "차키",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:main:level:2"
+    },
+    {
+      "item_id": "wallet-101",
+      "owner_id": "employee-101",
+      "name": "지갑",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:main:level:2"
+    },
+    {
+      "item_id": "book-101",
+      "owner_id": "employee-101",
+      "name": "책",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:main:level:1"
+    },
+    {
+      "item_id": "cover-101",
+      "owner_id": "employee-101",
+      "name": "파우치",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:main:level:2"
+    }
+  ],
+  "scenarios": {
+    "side_45_found": {
+      "description": "45도 측면에서 차키 발견: 가림 물품 이동 생략",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "view_angles_degrees": [
+          45,
+          60
+        ],
+        "side_visible_at_degrees": {
+          "key-101": 45
+        }
+      }
+    },
+    "side_60_found": {
+      "description": "45도 미발견 후 60도에서 발견: 가림 물품 이동 생략",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "view_angles_degrees": [
+          45,
+          60
+        ],
+        "side_visible_at_degrees": {
+          "key-101": 60
+        }
+      }
+    },
+    "side_views_fallback": {
+      "description": "45·60도 미발견: 기본 자세 재관측 후 지갑 이동 수색",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "view_angles_degrees": [
+          45,
+          60
+        ]
+      }
+    },
+    "side_views_missing": {
+      "description": "측면 관측과 가림 해소 후에도 미발견: 지갑 원복",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "view_angles_degrees": [
+          45,
+          60
+        ],
+        "missing_after_clear": [
+          "key-101"
+        ]
+      }
+    },
+    "side_view_move_failure": {
+      "description": "측면 자세 이동 실패: 물품 이동·반환 중단",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "view_angles_degrees": [
+          45,
+          60
+        ],
+        "fail_view_angles_degrees": [
+          45
+        ]
+      }
+    },
+    "side_view_restore_failure": {
+      "description": "차키 반환 후 기본 카메라 자세 복구 실패: 전체 성공 금지",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1"
+      },
+      "search": {
+        "blockers": {
+          "key-101": [
+            "wallet-101"
+          ]
+        },
+        "temporary_location": "buffer:1",
+        "view_angles_degrees": [
+          45,
+          60
+        ],
+        "side_visible_at_degrees": {
+          "key-101": 45
+        },
+        "fail_view_angles_degrees": [
+          0
+        ]
+      }
+    }
+  }
+}

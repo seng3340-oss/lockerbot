@@ -126,6 +126,10 @@ class FakeMainRuntime:
 
     def _create_fixtures(self):
         teaching = json.loads((DEV_ROOT / "robot_teaching.json").read_text())
+        # Synthetic holder teaching exists only in this fake environment.
+        for item in self.config['items']:
+            if item['kind'] == 'ACCESS_CARD' and item['location'].startswith('badge-slot:'):
+                teaching['stations'][item['location']] = dict.fromkeys(('approach', 'place', 'retreat'))
         teaching["base_frame"], teaching["tcp_frame"] = "fixture_base", "fixture_tcp"
         index = 0
         for drawer in teaching["drawers"].values():

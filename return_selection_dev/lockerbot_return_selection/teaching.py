@@ -34,8 +34,8 @@ def handle_name(location, role):
 
 
 def station_name(location, role):
-    if not isinstance(location,str) or not re.fullmatch(r"(?:tray|buffer):[A-Za-z0-9_-]+",location) or role not in STATION_ROLES:
-        raise SelectionError(Code.INVALID_REQUEST,"알 수 없는 트레이·임시 적치 자세입니다.")
+    if not isinstance(location,str) or not re.fullmatch(r"(?:tray|buffer|badge-slot):[A-Za-z0-9_-]+",location) or role not in STATION_ROLES:
+        raise SelectionError(Code.INVALID_REQUEST,"알 수 없는 트레이·임시 적치·카드 홀더 자세입니다.")
     return f"{location.replace(':','_')}_{role}"
 
 
@@ -212,7 +212,8 @@ def load_teaching(path):
         kinds.add(location.split(":")[0])
         _object(station,location,STATION_ROLES,STATION_ROLES)
         for role,value in station.items():add(station_name(location,role),f"stations.{location}.{role}",value)
-    if kinds != {"tray","buffer"}:raise ValueError("트레이와 임시 적치 위치를 모두 설정하세요.")
+    if not {"tray","buffer"} <= kinds or not kinds <= {"tray","buffer","badge-slot"}:
+        raise ValueError("트레이와 임시 적치 위치를 설정하고 카드 홀더는 badge-slot:<ID>로 지정하세요.")
     return RobotTeaching(path,data["base_frame"],data["tcp_frame"],tuple(entries),tuple(data["drawers"]),tuple(data["stations"]))
 
 

@@ -1,0 +1,27 @@
+{
+  "hardware_commands_sent": false,
+  "cv_tests_passed": 37,
+  "session_tests_passed": 25,
+  "pendant_teaching": "PC 드라이버 종료 상태에서 펜던트 BASE·grip 표시값을 입력. ROS·제어권 요청 없음.",
+  "ros_flange_service_type_smoke": "실제 타입·클라이언트 생성·종료 확인. 서비스 호출 없음.",
+  "robot_environment": "soeun0127/ros2-robot-dev:jazzy-rs 기반 프로젝트 이미지; 전체 로봇 이미지 별도 빌드 검증",
+  "cv_environment": "soeun0127/ros2-robot-dev:jazzy-rs 기반 lockerbot-object-cv-window:cpu",
+  "tests_network": "none",
+  "tests_devices": "none",
+  "pick_goal_source": "현재 영상의 원본 물체 마스크·깊이·실제 플랜지 자세",
+  "taught_item_pick_coordinates": false,
+  "manual_drawer_wait_seconds": 10,
+  "physical_grasp_success_verified": false,
+  "remaining_workcell_setup": [
+    "프로필의 park/transit/drawer_view를 같은 작업장에서 재확인",
+    "트레이·완전히 열린 서랍의 CV 바닥 영역",
+    "현재 카메라→BASE 독립 기준점 3개 검증",
+    "현장 경로·작업 범위·기존 DO 프리셋 확인",
+    "실제 grip 툴 좌표 기준 그리퍼 개폐 축 확인"
+  ],
+  "project_tests_passed": 567,
+  "project_tests_skipped": 0,
+  "ros_shutdown_unhandled_exceptions": 0,
+  "verification_scope": "이 검증 실행은 네트워크·장치 없이 수행. 이전 현장 작업의 전체 이력을 의미하지 않음.",
+  "taught_station_profile": "station_profiles/m0609_rg2_20261130.json"
+}

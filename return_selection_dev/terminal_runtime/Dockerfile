@@ -1,0 +1,13 @@
+FROM lockerbot-return-selection:jazzy-rs
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# Build the existing Doosan source inside Docker only. No hardware is launched.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libpoco-dev ros-jazzy-backward-ros \
+    && rm -rf /var/lib/apt/lists/*
+COPY robot_src /opt/lockerbot/robot_ws/src
+ARG DRCF_VER=2
+RUN source /opt/ros/jazzy/setup.bash && cd /opt/lockerbot/robot_ws \
+    && MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --parallel-workers 2 \
+       --packages-select dsr_common2 dsr_msgs2 dsr_description2 dsr_hardware2 dsr_controller2 \
+       --cmake-args -DBUILD_TESTING=OFF -DDRCF_VER=${DRCF_VER} -DCMAKE_BUILD_TYPE=Release
+CMD ["bash"]

@@ -1,5 +1,16 @@
 # ROKEY 협동2
 
+## 소지품 CV 단계 실행과 다른 노트북 이관
+
+현재 PR 브랜치에는 **최신 CV로 물품 집기·수납 → 새로 인식해 반환 → 종료**하는 Docker 실행 경로가 있습니다. 서랍 개폐는 작업자가 하며 각 과정에 최소 10초 대기와 완료 확인을 둡니다. 펜던트 교시는 PC 드라이버를 종료한 상태에서 진행합니다.
+
+- **새 노트북 준비:** [이관·Docker 빌드 안내](return_selection_dev/NEW_LAPTOP_GUIDE.md)
+- **터미널 A~E 실행 순서:** [단계별 안내](return_selection_dev/STAGED_ROBOT_TEST_GUIDE.md)
+- **현재 교시값:** [실행 비활성 프로필](return_selection_dev/station_profiles/m0609_rg2_20261130.json)
+
+**현재 제한:** `watch`의 `get_current_tcp` 조회 시간 초과 후, B/D를 A와 같은 컨테이너에서 실행하도록 통신 구조를 변경했습니다. 실장비 재검증·트레이/서랍 CV 영역·카메라 독립 기준점 확인이 남아 있습니다. 실제 파지 성공 또는 자동 충돌 회피 완료로 표시하지 않습니다. `feat/safety-exception`은 병합하지 않았습니다.
+
+
 얼굴과 출입증을 확인하고, 개인 소지품을 보관하거나 음성 요청에 따라 돌려주는 협동로봇 프로젝트입니다.
 
 그리퍼 연결·Docker 실행과 현재 가능한 범위는 [RG2 V2 그리퍼와 Docker 실행](#rg2-v2-그리퍼와-docker-실행)을 먼저 보세요.

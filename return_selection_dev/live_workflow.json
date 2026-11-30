@@ -1,0 +1,7 @@
+{
+  "execution_enabled": false,
+  "get_items_service": "/lockerbot/storage/get_items",
+  "record_result_service": "/lockerbot/storage/record_item_result",
+  "detect_items_action": "/lockerbot/detect_items",
+  "service_timeout_seconds": 3.0
+}

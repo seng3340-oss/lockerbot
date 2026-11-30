@@ -16,6 +16,7 @@ import threading
 
 from .demo_config import _object, _unique_pairs, _invalid_number
 from .doosan_driver import DriverCommand, doosan_posx, rotation_from_quaternion
+from .locations import is_card_holder
 from .perception import Observation, Pose, _pose_problem
 from .robot_connection import ConnectionReport, GuardedRobotConnection
 from .selection import Code, OperationStatus, SelectionError, require_text, require_time
@@ -247,13 +248,16 @@ class ItemTransferExecutor:
             valid = (temporary is None and item.kind == "BELONGING" and item.status == "ON_TRAY"
                      and is_station(step.source_location, "tray") and is_drawer(step.target_location))
         elif step.operation == "RETURN_ITEM":
+            source_valid = (temporary is None and is_card_holder(step.source_location)
+                            and step.source_location in stations) if item.kind == "ACCESS_CARD" else (
+                                is_drawer(step.source_location) or temporary is not None)
             valid = (item.status == "STORED" and is_station(step.target_location, "tray")
-                     and (is_drawer(step.source_location) or temporary is not None))
+                     and source_valid)
         elif step.operation == "TEMP_MOVE_ITEM":
-            valid = (temporary is None and item.status == "STORED" and is_drawer(step.source_location)
+            valid = (item.kind == "BELONGING" and temporary is None and item.status == "STORED" and is_drawer(step.source_location)
                      and is_station(step.target_location, "buffer"))
         else:
-            valid = (temporary is not None and item.status == "STORED"
+            valid = (item.kind == "BELONGING" and temporary is not None and item.status == "STORED"
                      and step.target_location == temporary["origin_location"])
         if not valid:
             raise SelectionError(Code.INVALID_REQUEST, "물품 상태와 이동 종류·위치가 맞지 않습니다.")

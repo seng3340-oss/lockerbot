@@ -69,7 +69,7 @@ STORE_ITEM/RETURN_ITEM/TEMP_MOVE_ITEM/RESTORE_ITEM은 이 고정 단계 연결�
 ## 로봇을 움직이지 않는 검증
 
 ```bash
-cd "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd ~/lockerbot/return_selection_dev
 pwd -P
 python3 check_teaching.py
 python3 check_robot_connection.py

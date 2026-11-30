@@ -53,7 +53,7 @@ worker join보다 먼저 파괴합니다. 아직 실행 중인 handler가 guard�
 마지막 fixture/Future의 GC 정리도 검사하며 경고를 필터링하거나 숨기지 않습니다.
 
 ```bash
-cd "/path/to/lockerbot/return_selection_dev"
+cd ~/lockerbot/return_selection_dev
 pwd -P
 bash run_tests.sh --ros
 ```

@@ -1,0 +1,9 @@
+FROM lockerbot-object-cv:cpu
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# Tk is installed only in this separate GUI image; inference stays headless OpenCV.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-tk \
+    && rm -rf /var/lib/apt/lists/*
+COPY object_probe.py native_viewer.py geometry_preview.py camera_robot_geometry.json \
+     assets_manifest.json test_object_probe.py test_geometry_preview.py /opt/object-cv/
+ENTRYPOINT ["/opt/cv-venv/bin/python", "/opt/object-cv/native_viewer.py"]
+CMD []

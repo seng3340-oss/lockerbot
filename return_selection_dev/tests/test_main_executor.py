@@ -58,13 +58,13 @@ class MainExecutorTests(unittest.TestCase):
         self.assertEqual(1, len(runtime.storage.item_history("key-1")))
         self.assertFalse(report.open_drawer_locations)
 
-    def test_checkout_returns_key_and_card_from_both_levels(self):
+    def test_checkout_returns_key_from_drawer_and_card_from_upper_holder(self):
         runtime = self.runtime("check_out")
         report = self.execute(runtime)
         self.assertTrue(report.status.success, report.issues)
         self.assertEqual({"key-1", "card-1"}, set(report.completed_item_ids))
         opened = {a["location"] for a in report.actions if a["operation"] == "OPEN_DRAWER"}
-        self.assertEqual({"drawer:main:level:1", "drawer:main:level:2"}, opened)
+        self.assertEqual({"drawer:main:level:1"}, opened)
         self.assertEqual(0, len(runtime.storage.item_history("balm-1")))
 
     def test_storage_runs_existing_transfer_and_records_second_floor(self):

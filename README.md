@@ -139,51 +139,41 @@ python3 return_selection_dev/main_executor_demo.py --scenario record_ack_lost --
 
 ## RG2 V2 그리퍼와 Docker 실행
 
-현재 **집기·놓기 연결 코드는 준비됐지만, 로봇을 연결하기만 하면 전체 작업이 자동 실행되는 단계는 아닙니다.** 기존 그리퍼 서비스를 재사용하며, 실제 로봇 설정과 인식·좌표 변환 연결은 현장에서 확인해야 합니다.
+같은 로봇·그리퍼·배선을 사용한다는 확인에 따라 **1차와 같은 DO2 열기·DO1 닫기·0.5초 펄스**를 기본 명령으로 사용합니다. 기존 ROS/Modbus 명령은 선택 모드로 남기고 DO 실패 시 자동 대체하지 않습니다.
 
 ```text
-소지품 실행부 → 기존 /onrobot/sendCommand → OnRobot 드라이버 → RG2 V2
-소지품 실행부 ← 새 /onrobot/status ← 실제 폭·동작 중·파지 여부
+소지품 실행부 → 두산 제어박스 DO 출력 → 기존 그리퍼
+소지품 실행부 ← 실제 폭·동작 중·파지 상태 피드백
 ```
 
-| 지금 준비된 것 | 현장에서 남은 것 |
-| --- | --- |
-| 기존 그리퍼 서비스로 폭 명령 전송, 실제 파지·개방 완료 확인 | 기존 로봇/그리퍼 드라이버의 실제 연결 확인 |
-| PyModbus 3.16.2 호환 수정, 상태 비트 해석 수정 | TCP·작업 범위·티칭 좌표와 속도 설정 |
-| 파지 실패·상태 유실 시 후속 이동 차단 | 카메라 깊이 기반 집기 좌표, 카메라→로봇 좌표 변환과 경로 검사 연결 |
-| Docker 개발 환경과 가짜 장치 통합 검증 | 물품별 파지 폭·힘, 목적지 물품 확인과 실물 시험 |
+DO는 장치에 미리 설정된 동작을 트리거하므로 물품별 폭·힘을 코드에서 자동으로 바꾸지 않습니다. 실제 프리셋을 확인하고, 요청한 목표와 다르면 이동 전에 차단합니다. DO 펄스 응답만으로 파지 성공을 처리하지 않습니다.
 
-ROS 종료 시 남은 콜백과 worker가 끝난 뒤 객체를 정리하도록 보완했습니다. Docker 테스트는 백그라운드 스레드·미회수 Future 예외도 실패로 검사합니다.
+**연결만 하면 바로 전체 작업을 실행하는 단계는 아닙니다.** TCP·티칭 좌표·카메라→로봇 변환·경로·물품별 파지 조건·실제 피드백 연결과 현장 시험이 필요합니다. 실행 설정은 비활성이고 미확인 값은 비어 있습니다. 1차의 펜촉 TCP·케이크 좌표는 가져오지 않았습니다.
 
-배포 JSON은 기본 실행 비활성이며 실제 값은 비어 있습니다. 기본 `robot_executor_node`도 실제 인증·인식·TF·경로 연결 없이는 로봇을 움직이지 않습니다. Docker 이미지 실행만으로 장비가 동작하지 않습니다.
+### Docker 실행
 
-### Docker를 처음 사용하는 조원용
-
-노트북에는 Modbus를 설치하지 않습니다. 아래 명령은 **저장소 최상위**에서 실행합니다. 기존 조원 이미지 `soeun0127/ros2-robot-dev:jazzy-rs`에 설치된 PyModbus 3.16.2를 사용합니다.
+노트북에 Modbus를 설치하지 않습니다. 아래는 저장소 최상위에서 실행합니다.
 
 ```bash
-# 1. 우리 코드와 수정한 그리퍼 드라이버가 포함된 로컬 이미지 만들기
 bash return_selection_dev/docker_project.sh build
-
-# 2. 장비 연결 없이 이미지 안에서 가짜 장치·ROS 통신 테스트
 bash return_selection_dev/docker_project.sh test
-
-# 3. 이미 실행 중인 rs_dev에 준비한 코드를 복사하고 import 확인
+# 새 rs_dev에 처음 설치할 때만(기존 /opt/lockerbot은 덮어쓰지 않음)
 bash return_selection_dev/docker_project.sh install-rs-dev
-
-# 4. 코드와 ROS 환경이 준비된 rs_dev 터미널 열기
+# 준비된 컨테이너의 코드 폴더에서 셸 열기
 bash return_selection_dev/docker_project.sh shell
 ```
 
-로컬 이미지 이름은 **`lockerbot-return-selection:jazzy-rs`**입니다. Docker Hub에는 게시하지 않습니다. `rs_dev`가 있어야 3~4번을 실행할 수 있습니다. 3번은 기존 `/opt/lockerbot`을 덮어쓰지 않고, 이미 있으면 중단합니다. 현재 컨테이너에는 이번 작업에서 반영합니다. 새 컨테이너를 만들었을 때만 다시 설치하세요.
+로컬 이미지는 `lockerbot-return-selection:jazzy-rs`입니다. 조원 이미지의 PyModbus 3.16.2를 사용하며 Docker Hub에는 게시하지 않습니다. 실제 로봇팔 bringup은 기존 장비 워크스페이스를 사용합니다.
 
-`rs_dev`의 일반 터미널을 사용하는 경우 평소 로봇 워크스페이스를 source한 뒤 아래 명령으로 수정본을 불러옵니다.
+일반 rs_dev 터미널에서는 기존 로봇 환경을 source한 뒤 아래를 사용합니다.
 
 ```bash
 source /opt/lockerbot/setup.bash
 cd /opt/lockerbot/return_selection_dev
 ```
 
-이 이미지는 소지품 실행부, 공용 ROS 타입과 수정한 OnRobot 그리퍼 드라이버를 포함합니다. 로봇팔의 실제 bringup은 기존 장비 워크스페이스를 사용합니다. 실행 중인 드라이버는 빌드/복사만으로 교체되지 않으므로 현장 재실행 시 수정본 환경을 불러와야 합니다.
+- [DO 그리퍼 연결·설정](return_selection_dev/EXISTING_GRIPPER_GUIDE.md)
+- [1차 자료 활용·실물 설정과 시험 순서](return_selection_dev/FIRST_PROJECT_REUSE_GUIDE.md)
+- [선택적 직접 Modbus 연결](return_selection_dev/MODBUS_GRIPPER_GUIDE.md)
 
-상세 설정과 연결 위치는 [기존 그리퍼 연결 안내](return_selection_dev/EXISTING_GRIPPER_GUIDE.md)를 참고하세요. 직접 Modbus 연결은 [선택적 직접 연결 안내](return_selection_dev/MODBUS_GRIPPER_GUIDE.md)에 남겨 두었으며, 기본 ROS 드라이버와 동시에 사용하지 않습니다.
+실측 BASE 작업 좌표의 mm·ZYZ → m·쿼터니언 입력 도구는 `convert_taught_pose.py`입니다. 관절각·상대 좌표 입력은 거절하고 파일이나 로봇 설정을 바꾸지 않습니다. ROS 종료는 콜백 배출 → worker 종료 → 객체 해제 순서로 처리하며 테스트는 비동기 스레드/Future 예외도 실패로 검사합니다.

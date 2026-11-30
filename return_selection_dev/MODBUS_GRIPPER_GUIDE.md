@@ -1,6 +1,6 @@
 # Docker에서 RG2 V2 Modbus 집기·개방 연결
 
-기본 연결은 기존 ROS `/onrobot/sendCommand`와 새 `/onrobot/status`를 사용합니다. [기존 그리퍼 연결 안내](EXISTING_GRIPPER_GUIDE.md)와 [README](README.md)를 먼저 보세요. 이 문서는 선택적인 직접 Modbus 접속용이며 기존 ROS 드라이버와 동시에 사용하지 않습니다. 기존 OnRobot 드라이버도 PyModbus 3.16.2에 맞게 보완했습니다.
+현재 기본 명령은 1차와 같은 제어박스 DO2 열기·DO1 닫기 펄스이며, 실제 상태 피드백은 별도로 확인합니다. [기존 그리퍼 연결 안내](EXISTING_GRIPPER_GUIDE.md)와 [README](README.md)를 먼저 보세요. 이 문서는 선택적인 직접 Modbus 접속용이며 기존 ROS 드라이버와 동시에 사용하지 않습니다. 기존 OnRobot 드라이버도 PyModbus 3.16.2에 맞게 보완했습니다.
 
 조원 이미지 `soeun0127/ros2-robot-dev:jazzy-rs`에 이미 설치된 **PyModbus 3.16.2를 그대로 사용**합니다. 별도 파생 이미지를 빌드하거나 패키지를 추가 설치하지 않습니다. 노트북의 Python·ROS 패키지는 수정하지 않습니다.
 

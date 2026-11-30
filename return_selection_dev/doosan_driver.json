@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "enabled": false,
-  "namespace": "/dsr01",
+  "namespace": "/dsr01/dsr_controller2",
   "frames": {
     "base_frame": null,
     "tcp_frame": null,
@@ -35,6 +35,12 @@
     "feedback_max_age_seconds": 0.5,
     "status_topic": "/onrobot/status",
     "open_width_mm": null,
-    "width_tolerance_mm": null
+    "width_tolerance_mm": null,
+    "command_source": "control_box_do",
+    "open_do": 2,
+    "close_do": 1,
+    "pulse_seconds": 0.5,
+    "digital_profile_confirmed": false,
+    "digital_close_command": null
   }
 }

@@ -9,7 +9,7 @@ import unittest
 import test_doosan_driver as fixtures
 from lockerbot_return_selection import Code, OperationStatus, SelectionError
 from lockerbot_return_selection.ros_driver_transport import (
-    SERVICE_SUFFIXES, connect_doosan_backend, driver_service_types,
+    SERVICE_SUFFIXES, DIGITAL_OUTPUT_SUFFIXES, connect_doosan_backend, driver_service_types,
 )
 
 
@@ -18,6 +18,7 @@ REQUEST_FIELDS={
     "move_line":("pos","vel","acc","time","radius","ref","mode","blend_type","sync_type"),
     "move_stop":("stop_mode",),"get_tool_digital_input":("index",),"get_ctrl_box_digital_input":("index",),
     "gripper_command":("command",),
+    "get_ctrl_box_digital_output":("index",),"set_ctrl_box_digital_output":("index","value"),
 }
 
 
@@ -50,7 +51,7 @@ class FakeNode:
 
     def create_client(self,service_type,name,**kwargs):
         node=self
-        by_name={self.settings.namespace+"/"+suffix:key for key,suffix in SERVICE_SUFFIXES.items()}
+        by_name={self.settings.namespace+"/"+suffix:key for key,suffix in {**SERVICE_SUFFIXES,**DIGITAL_OUTPUT_SUFFIXES}.items()}
         by_name[self.settings.gripper_service]="gripper_command"
         key=by_name[name]
         class Client:
@@ -125,7 +126,7 @@ class RosDriverTransportTests(unittest.TestCase):
         backend=self.connect()
         status=backend.execute_step(self.helper.step())
         self.assertTrue(status.success,status.message)
-        self.assertEqual(["/dsr01/"+suffix for suffix in SERVICE_SUFFIXES.values()]+[self.settings.gripper_service],
+        self.assertEqual([self.settings.namespace+"/"+suffix for suffix in SERVICE_SUFFIXES.values()]+[self.settings.gripper_service],
                          [name for name,_ in self.node.clients])
         request=next(r for key,r in self.node.requests if key=="move_line")
         self.assertEqual(1,request.sync_type)

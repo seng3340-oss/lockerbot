@@ -185,7 +185,9 @@ class ItemTransferExecutor:
         self.now = wall_clock or (lambda: datetime.now(timezone.utc))
         self._lock = threading.Lock()
         self._faulted = False
-        self._static = GuardedRobotConnection(driver.teaching, driver.policy, backend=driver, clock=driver.clock)
+        # A record-only recovery instance deliberately has no robot transport.
+        self._static = (GuardedRobotConnection(driver.teaching, driver.policy, backend=driver, clock=driver.clock)
+                        if driver is not None else None)
 
     def _context(self, step):
         now = self.now()
@@ -298,6 +300,7 @@ class ItemTransferExecutor:
                 self.resolve_context, self.transform_pose, self.validate_path, self.verify_placement)):
             raise SelectionError(Code.STATE_UNKNOWN, "영속 실행 기록·인증/DB/인식·TF·경로·적치 확인 연결이 필요합니다.")
         context = self._context(step)
+        driver.validate_gripper_target(context.close_command)
         pick, place = self._base_pose(step.pick_pose, "item_pick"), self._base_pose(step.place_pose, "item_place")
         temporary = self.journal.temporary(step.item_id)
         if step.operation == "RESTORE_ITEM":
@@ -392,6 +395,8 @@ class ItemTransferExecutor:
             return ConnectionReport(OperationStatus(Code.BUSY, "물품 실행 또는 기록 복구 중입니다."), False, True)
         journal_started = False
         try:
+            if self.driver is None:
+                raise SelectionError(Code.STATE_UNKNOWN, "기록 복구 전용 실행부는 로봇 동작을 수행할 수 없습니다.")
             step = self._static.prepare(goal)
             key = json.dumps([step.session_id, step.task_id, step.step_id])
             fingerprint = json.dumps(_encoded(step), sort_keys=True, allow_nan=False)
@@ -433,6 +438,8 @@ class ItemTransferExecutor:
         confirmed = False
         payload = None
         try:
+            if self.driver is None:
+                raise SelectionError(Code.STATE_UNKNOWN, "기록 복구 전용 실행부는 물품을 이동할 수 없습니다.")
             # Fingerprint the original ROS-equivalent request before any live lookup.
             key = json.dumps([step.session_id, step.task_id, step.step_id])
             fingerprint = json.dumps(_encoded(step), sort_keys=True, allow_nan=False)

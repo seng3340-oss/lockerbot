@@ -20,8 +20,13 @@ SERVICE_SUFFIXES={
     "get_tool_digital_input":"io/get_tool_digital_input", "get_ctrl_box_digital_input":"io/get_ctrl_box_digital_input",
 }
 
+DIGITAL_OUTPUT_SUFFIXES={
+    "get_ctrl_box_digital_output":"io/get_ctrl_box_digital_output",
+    "set_ctrl_box_digital_output":"io/set_ctrl_box_digital_output",
+}
 
-def driver_service_types(*,gripper):
+
+def driver_service_types(*,gripper,digital_output=False):
     # Imported only AFTER all explicit connection gates have passed.
     from dsr_msgs2 import srv
     types={key:getattr(srv,name) for key,name in (
@@ -32,6 +37,9 @@ def driver_service_types(*,gripper):
     if gripper:
         from onrobot_rg_msgs.srv import SetCommand
         types["gripper_command"]=SetCommand
+    if digital_output:
+        types["get_ctrl_box_digital_output"]=srv.GetCtrlBoxDigitalOutput
+        types["set_ctrl_box_digital_output"]=srv.SetCtrlBoxDigitalOutput
     return types
 
 
@@ -42,7 +50,8 @@ class _RosServiceTransport:
         self._condition=threading.Condition();self._sample=None;self._feedback_error=None
         try:
             for key,service_type in self.types.items():
-                name=settings.gripper_service if key=="gripper_command" else settings.namespace+"/"+SERVICE_SUFFIXES[key]
+                name=settings.gripper_service if key=="gripper_command" else settings.namespace+"/"+{
+                    **SERVICE_SUFFIXES,**DIGITAL_OUTPUT_SUFFIXES}[key]
                 self.clients[key]=node.create_client(service_type,name,callback_group=callback_group)
             if settings.gripper_enabled and use_ros_gripper:
                 if settings.feedback_source=="onrobot":
@@ -145,8 +154,11 @@ def connect_doosan_backend(node,teaching,policy,settings,*,validate_path=None,al
     if allow_real_robot is not True:
         raise SelectionError(Code.STATE_UNKNOWN,"실제 ROS 드라이버 연결은 기본 비활성 상태입니다.")
     use_ros_gripper=gripper_controller is None
+    use_digital_output=settings.gripper_enabled and use_ros_gripper and settings.command_source=="control_box_do"
     settings.require_ready(teaching,policy,gripper=settings.gripper_enabled and use_ros_gripper)
     if gripper_controller is not None:
+        if settings.command_source=="control_box_do":
+            raise SelectionError(Code.STATE_UNKNOWN,"DO 명령과 별도 그리퍼 제어기를 동시에 연결하지 않습니다.")
         if settings.gripper_enabled is not True:
             raise SelectionError(Code.STATE_UNKNOWN,"그리퍼 실행이 비활성 상태입니다.")
         gripper_controller.require_ready()
@@ -156,8 +168,10 @@ def connect_doosan_backend(node,teaching,policy,settings,*,validate_path=None,al
     if callback_group is None:
         from rclpy.callback_groups import ReentrantCallbackGroup
         callback_group=ReentrantCallbackGroup()
-    types=driver_service_types(gripper=settings.gripper_enabled and use_ros_gripper) if service_types is None else service_types
-    required=tuple(SERVICE_SUFFIXES)+(("gripper_command",) if settings.gripper_enabled and use_ros_gripper else ())
+    types=driver_service_types(gripper=settings.gripper_enabled and use_ros_gripper and not use_digital_output,
+                               digital_output=use_digital_output) if service_types is None else service_types
+    required=tuple(SERVICE_SUFFIXES)+(("gripper_command",) if settings.gripper_enabled and use_ros_gripper and not use_digital_output else ())
+    if use_digital_output:required+=tuple(DIGITAL_OUTPUT_SUFFIXES)
     if settings.feedback_source=="onrobot" and use_ros_gripper:
         required=tuple(key for key in required if key not in ("get_tool_digital_input","get_ctrl_box_digital_input"))
     if not set(required) <= set(types):raise ValueError("필수 드라이버 서비스 타입이 누락되었습니다.")

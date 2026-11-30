@@ -141,7 +141,7 @@ HAS_ROS = all(importlib.util.find_spec(name) is not None
 
 @unittest.skipUnless(HAS_ROS, "ROS 인터페이스·드라이버 타입 미설치")
 class NativeRobotExecutorTests(unittest.TestCase):
-    def setUp(self, *, onrobot=False):
+    def setUp(self, *, onrobot=False, digital=False):
         import rclpy
         from rclpy.action import ActionClient
         from rclpy.callback_groups import ReentrantCallbackGroup
@@ -151,7 +151,7 @@ class NativeRobotExecutorTests(unittest.TestCase):
         from sensor_msgs.msg import JointState
         from lockerbot_interfaces.action import ExecuteRobotStep
         from lockerbot_return_selection.ros_driver_transport import (
-            SERVICE_SUFFIXES, connect_doosan_backend, driver_service_types,
+            SERVICE_SUFFIXES, DIGITAL_OUTPUT_SUFFIXES, connect_doosan_backend, driver_service_types,
         )
         self.fixture = fixtures.ItemTransferTests()
         self.fixture.setUp()
@@ -179,18 +179,24 @@ class NativeRobotExecutorTests(unittest.TestCase):
         self.settings = replace(f.driver.settings, namespace=self.prefix + "/dsr",
             gripper_service=self.prefix + "/gripper", gripper_topic=self.prefix + "/joints",
             service_timeout_seconds=.5, poll_seconds=.005)
+        if digital:
+            onrobot = True
         if onrobot:
             self.settings = replace(self.settings, feedback_source="onrobot",
                 status_topic=self.prefix + "/status", open_width_mm=110., width_tolerance_mm=.5,
                 busy_index=None, grip_index=None, joint_name=None, open_joint_rad=None, joint_tolerance_rad=None)
+        if digital:
+            from test_control_box_gripper import digital_settings, FakeDigitalDevice
+            self.settings = digital_settings(self.settings, pulse_seconds=.02)
+            f.transport = FakeDigitalDevice(self.settings, f.fixture.clock)
         self.status_bits_override = None
-        self.types = driver_service_types(gripper=True)
+        self.types = driver_service_types(gripper=not digital, digital_output=digital)
         self.dropped_key = None
         self.services = {}
         self.group = ReentrantCallbackGroup()
         for key, service_type in self.types.items():
             name = (self.settings.gripper_service if key == "gripper_command" else
-                    self.settings.namespace + "/" + SERVICE_SUFFIXES[key])
+                    self.settings.namespace + "/" + {**SERVICE_SUFFIXES, **DIGITAL_OUTPUT_SUFFIXES}[key])
             def callback(request, response, key=key):
                 fields = {field: getattr(request, field) for field in request.get_fields_and_field_types()}
                 value = f.transport.call(key, fields, 1.)

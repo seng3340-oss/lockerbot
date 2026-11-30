@@ -50,6 +50,29 @@ class DriverSettings:
     status_topic: str = "/onrobot/status"
     open_width_mm: float | None = None
     width_tolerance_mm: float | None = None
+    command_source: str = "onrobot"
+    open_do: int | None = None
+    close_do: int | None = None
+    pulse_seconds: float | None = None
+    digital_profile_confirmed: bool = False
+    digital_close_command: str | None = None
+
+    def require_digital_profile(self):
+        """DO 배선 확인과 장치에 미리 설정한 폭·힘 확인을 구분한다."""
+        if self.command_source != "control_box_do":
+            return
+        if (type(self.open_do) is not int or not 1 <= self.open_do <= 16
+                or type(self.close_do) is not int or not 1 <= self.close_do <= 16
+                or self.open_do == self.close_do):
+            raise SelectionError(Code.STATE_UNKNOWN, "서로 다른 실제 제어박스 DO 포트가 필요합니다.")
+        if (type(self.pulse_seconds) not in (int,float) or not math.isfinite(self.pulse_seconds)
+                or not .01 <= self.pulse_seconds <= 3):
+            raise SelectionError(Code.STATE_UNKNOWN, "확인한 DO 펄스 시간(0.01~3초)이 필요합니다.")
+        command=self.digital_close_command
+        valid_command=isinstance(command,str) and (command=="c" or
+            (command.isdecimal() and 0 <= int(command) <= 1100 and str(int(command))==command))
+        if self.digital_profile_confirmed is not True or not valid_command:
+            raise SelectionError(Code.STATE_UNKNOWN, "DO 장치의 실제 개방 폭·닫힘 목표·파지력 확인이 필요합니다.")
 
     def require_ready(self,teaching,policy,*,gripper=False):
         if self.enabled is not True or policy.execution_enabled is not True:
@@ -66,6 +89,7 @@ class DriverSettings:
         if gripper:
             if not self.gripper_enabled or not self.force_limit_confirmed or self.close_command is None:
                 raise SelectionError(Code.STATE_UNKNOWN,"RG2 파지력 확인·파지 폭 설정이 필요합니다.")
+            self.require_digital_profile()
             if self.feedback_source == "onrobot":
                 if (type(self.open_width_mm) not in (int,float) or not math.isfinite(self.open_width_mm)
                         or not 0 < self.open_width_mm <= 110
@@ -114,7 +138,8 @@ def load_driver_settings(path):
     grip_keys=("enabled","service","joint_state_topic","joint_name","open_joint_rad","joint_tolerance_rad",
                "close_command","force_limit_confirmed","feedback_source","busy_index","grip_index",
                "busy_active_value","grip_active_value","feedback_max_age_seconds")
-    _object(grip,"gripper",grip_keys+("status_topic","open_width_mm","width_tolerance_mm"),grip_keys)
+    _object(grip,"gripper",grip_keys+("status_topic","open_width_mm","width_tolerance_mm",
+        "command_source","open_do","close_do","pulse_seconds","digital_profile_confirmed","digital_close_command"),grip_keys)
     for key in ("enabled","force_limit_confirmed"):
         if type(grip[key]) is not bool:raise ValueError(f"gripper.{key}는 bool이어야 합니다.")
     for key in ("service","joint_state_topic"):
@@ -140,6 +165,22 @@ def load_driver_settings(path):
     if command is not None and (not isinstance(command,str) or not (command=="c" or
             (command.isdecimal() and 0 <= int(command) <= 1100 and str(int(command))==command))):
         raise ValueError("close_command는 c 또는 0~1100의 정수 폭 문자열(0.1mm)이어야 합니다.")
+    command_source=grip.get("command_source","onrobot")
+    if command_source not in ("onrobot","control_box_do"):
+        raise ValueError("command_source는 onrobot/control_box_do여야 합니다.")
+    for key in ("open_do","close_do"):
+        if grip.get(key) is not None and (type(grip[key]) is not int or not 1 <= grip[key] <= 16):
+            raise ValueError(f"{key}: 1~16의 DO 출력 포트가 필요합니다.")
+    if grip.get("open_do") is not None and grip.get("open_do")==grip.get("close_do"):
+        raise ValueError("열기와 닫기 DO 출력은 구분해야 합니다.")
+    pulse=_number(grip.get("pulse_seconds"),"pulse_seconds",positive=True,nullable=True)
+    if pulse is not None and not .01 <= pulse <= 3:raise ValueError("pulse_seconds는 0.01~3초여야 합니다.")
+    profile=grip.get("digital_profile_confirmed",False)
+    if type(profile) is not bool:raise ValueError("digital_profile_confirmed는 bool이어야 합니다.")
+    preset=grip.get("digital_close_command")
+    if preset is not None and (not isinstance(preset,str) or not (preset=="c" or
+            (preset.isdecimal() and 0 <= int(preset) <= 1100 and str(int(preset))==preset))):
+        raise ValueError("digital_close_command는 확인한 c 또는 0~1100 폭 문자열이어야 합니다.")
     return DriverSettings(data["enabled"],namespace,frames["base_frame"],frames["tcp_frame"],frames["controller_tcp_name"],
         frames["base_is_dr_base"],tuple(values[:2]),tuple(values[2:4]),values[4],values[5],poll,service_timeout,
         grip["enabled"],grip["service"],grip["joint_state_topic"],grip["joint_name"],
@@ -148,7 +189,8 @@ def load_driver_settings(path):
         grip["force_limit_confirmed"],grip["feedback_source"],grip["busy_index"],grip["grip_index"],
         grip["busy_active_value"],grip["grip_active_value"],
         _number(grip["feedback_max_age_seconds"],"feedback_max_age_seconds",positive=True),
-        status_topic,open_width,width_tolerance)
+        status_topic,open_width,width_tolerance,command_source,grip.get("open_do"),grip.get("close_do"),
+        pulse,profile,preset)
 
 
 def rotation_from_quaternion(quaternion):
@@ -221,9 +263,14 @@ class DoosanRG2Backend:
         self.transport,self.validate_path,self.clock,self.sleep=transport,validate_path,clock,sleep
         self._faulted=False;self._completed={};self._lock=threading.Lock()
         self._command_attempted=False
+        self._digital_output_fault=False
         self.gripper_controller=gripper_controller
 
     def require_ready(self, *, gripper=False):
+        if self._digital_output_fault:
+            raise SelectionError(Code.STATE_UNKNOWN,"DO 출력 해제 상태를 현장에서 확인해야 합니다.")
+        if self.gripper_controller is not None and self.settings.command_source=="control_box_do":
+            raise SelectionError(Code.STATE_UNKNOWN,"DO 명령과 별도 그리퍼 제어기를 동시에 사용하지 않습니다.")
         self.settings.require_ready(self.teaching,self.policy,
                                     gripper=gripper and self.gripper_controller is None)
         if gripper and self.gripper_controller is not None:
@@ -241,6 +288,7 @@ class DoosanRG2Backend:
             expected=self.teaching.require((step.named_pose,))
             commands=(DriverCommand("MOVE_LINE",expected[0]),)
         elif step.operation in ("OPEN_DRAWER","CLOSE_DRAWER"):
+            self.validate_gripper_target(self.settings.close_command)
             if self.gripper_controller is not None:
                 self._modbus_close_width(self.settings.close_command)
             expected=self.teaching.drawer_poses(step.target_location,opening=step.operation=="OPEN_DRAWER")
@@ -378,7 +426,57 @@ class DoosanRG2Backend:
             return int(command)/10
         raise SelectionError(Code.INVALID_REQUEST,"RG2 집기 폭은 c 또는 0~1100의 0.1mm 정수 문자열이어야 합니다.")
 
+    def validate_gripper_target(self,command):
+        """고정 DO 프리셋으로 요청과 다른 물품별 폭을 조용히 무시하지 않는다."""
+        if self.settings.command_source=="control_box_do":
+            self.settings.require_digital_profile()
+            if command != self.settings.digital_close_command:
+                raise SelectionError(Code.STATE_UNKNOWN,
+                    "요청 파지 폭이 확인한 DO 장치 프리셋과 다릅니다. 이 프로필로 이동하지 않습니다.")
+
+    def _output_value(self,index,deadline):
+        value=self._call("get_ctrl_box_digital_output",{"index":index},deadline).value
+        if type(value) is not int or value not in (0,1):
+            raise RuntimeError("제어박스 DO 상태 응답 오류")
+        return value
+
+    def _pulse_gripper(self,close,deadline):
+        """1차와 같은 DO 펄스. ON 불확실성에도 선택 출력의 OFF만 한 번 시도한다.
+
+        SDK의 ON=1/OFF=0을 사용한다(일부 srv 주석은 반대로 적혀 있음).
+        OFF 정리에는 최대 service_timeout_seconds를 추가로 허용한다.
+        정리 실패 후 새 명령·자동 재전송·반대 포트 개방은 차단한다.
+        """
+        s=self.settings
+        if any(self._output_value(index,deadline) != 0 for index in (s.open_do,s.close_do)):
+            raise SelectionError(Code.STATE_UNKNOWN,"그리퍼 DO 출력이 이미 ON 상태입니다.")
+        if self._remaining(deadline) <= s.pulse_seconds:
+            raise TimeoutError("DO 펄스를 완료할 시간이 없어 출력을 보내지 않았습니다.")
+        port=s.close_do if close else s.open_do
+        self._command_attempted=True
+        try:
+            self._call("set_ctrl_box_digital_output",{"index":port,"value":1},deadline)
+            end=self.clock()+s.pulse_seconds
+            while self.clock() < end:
+                if self._call("get_robot_state",{},deadline).robot_state != 1:
+                    raise RuntimeError("DO 펄스 중 로봇이 STANDBY 상태를 벗어났습니다.")
+                remaining=end-self.clock()
+                if remaining > 0:
+                    self.sleep(min(s.poll_seconds,remaining,self._remaining(deadline)))
+        finally:
+            cleanup_deadline=self.clock()+s.service_timeout_seconds
+            try:
+                self._call("set_ctrl_box_digital_output",{"index":port,"value":0},cleanup_deadline)
+                if self._output_value(port,cleanup_deadline) != 0:
+                    raise RuntimeError("DO OFF 후 실제 출력 해제가 확인되지 않습니다.")
+            except Exception:
+                self._digital_output_fault=True
+                raise
+
     def _gripper(self,close,deadline,*,close_command=None):
+        self.require_ready(gripper=True)
+        if close:
+            self.validate_gripper_target(self.settings.close_command if close_command is None else close_command)
         if self.gripper_controller is not None:
             def check_state():
                 state=self._call("get_robot_state",{},deadline)
@@ -400,7 +498,10 @@ class DoosanRG2Backend:
         command=(self.settings.close_command if close_command is None else close_command) if close else "o"
         if not close and self.settings.feedback_source=="onrobot":
             command=str(int(Decimal(str(self.settings.open_width_mm))*10))
-        self._action("gripper_command",{"command":command},deadline)
+        if self.settings.command_source=="control_box_do":
+            self._pulse_gripper(close,deadline)
+        else:
+            self._action("gripper_command",{"command":command},deadline)
         since=self.clock()  # Completion requires feedback received AFTER the service acknowledgement.
         while True:
             self._remaining(deadline)

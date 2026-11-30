@@ -15,7 +15,7 @@ python3 - "$TASK_OVERLAY_ROOT/src/dsr_msgs2" <<'PY'
 from pathlib import Path
 import sys
 package=Path(sys.argv[1])
-services=("GetCurrentTcp","GetRobotState","CheckMotion","GetCurrentPose", "MoveLine","MoveStop","GetToolDigitalInput","GetCtrlBoxDigitalInput")
+services=("GetCurrentTcp","GetRobotState","CheckMotion","GetCurrentPose", "MoveLine","MoveStop","GetToolDigitalInput","GetCtrlBoxDigitalInput","GetCtrlBoxDigitalOutput","SetCtrlBoxDigitalOutput")
 lines=["cmake_minimum_required(VERSION 3.8)","project(dsr_msgs2)",
        "find_package(ament_cmake REQUIRED)","find_package(rosidl_default_generators REQUIRED)",
        "rosidl_generate_interfaces(${PROJECT_NAME}"]

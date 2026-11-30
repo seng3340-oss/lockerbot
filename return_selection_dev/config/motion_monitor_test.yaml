@@ -1,0 +1,15 @@
+# 가상 통신 시험 전용: 실제 장비 제한값 아님.
+# 안전 정책의 null인 실물 force_monitor 설정은 그대로 유지한다.
+real_robot_enabled: false
+force_ref: 0 # GetToolForce 요청 예시; 실물 좌표계 해석은 통합 시 확인
+read_timeout_sec: 0.25
+cycle_timeout_sec: 1.0
+poll_interval_sec: 0.1 # 호출 루프의 제안값, 실제 주기는 통신 시간에 따라 달라짐
+profiles:
+  normal_motion: {max_force_n: 10, max_torque_nm: 2}
+  object_approach: {max_force_n: 10, max_torque_nm: 2}
+  object_transport: {max_force_n: 10, max_torque_nm: 2}
+  object_push: {max_force_n: 20, max_torque_nm: 3}
+  card_handover: {max_force_n: 10, max_torque_nm: 2}
+  drawer_open: {max_force_n: 20, max_torque_nm: 3}
+  drawer_close: {max_force_n: 20, max_torque_nm: 3}

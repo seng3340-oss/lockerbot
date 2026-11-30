@@ -14,6 +14,7 @@ import threading
 import time
 
 from .demo_config import _object, _unique_pairs, _invalid_number
+from .exception_manager import Context
 from .selection import Code, OperationStatus, SelectionError, require_text
 from .teaching import _coordinates
 
@@ -183,6 +184,7 @@ class DoosanRG2Backend:
         self.transport,self.validate_path,self.clock,self.sleep=transport,validate_path,clock,sleep
         self._faulted=False;self._completed={};self._lock=threading.Lock()
         self._command_attempted=False
+        self.motion_monitor = None
 
     def commands(self,step):
         for field in ("session_id","task_id","step_id"):require_text(getattr(step,field,None),field)
@@ -214,13 +216,17 @@ class DoosanRG2Backend:
         if value <= 0:raise TimeoutError("로봇 단계 완료 제한 시간 초과")
         return value
 
-    def _call(self,key,fields,deadline):
+    def _call(self,key,fields,deadline,**options):
         if self.transport is None:raise SelectionError(Code.STATE_UNKNOWN,"실제 드라이버 통신부가 연결되지 않았습니다.")
-        response=self.transport.call(key,fields,min(self._remaining(deadline),self.settings.service_timeout_seconds))
+        response=self.transport.call(key,fields,min(self._remaining(deadline),self.settings.service_timeout_seconds),
+                                     **options)
         if getattr(response,"success",None) is not True:raise RuntimeError(f"드라이버 응답 실패: {key}")
         return response
 
     def _ready(self,deadline):
+        safety_stop = getattr(self.transport, 'safety_stop', None)
+        if safety_stop is not None and safety_stop.blocked:
+            raise SelectionError(Code.STATE_UNKNOWN, '공통 안전 잠금으로 신규 동작을 차단했습니다.')
         tcp=self._call("get_current_tcp",{},deadline)
         if tcp.info != self.settings.tcp_name:raise SelectionError(Code.POSE_INVALID,"컨트롤러의 실제 활성 TCP가 설정과 다릅니다.")
         state=self._call("get_robot_state",{},deadline)
@@ -260,24 +266,53 @@ class DoosanRG2Backend:
         except SelectionError as exc:return OperationStatus(exc.code,str(exc))
         except Exception as exc:return OperationStatus(Code.STATE_UNKNOWN,f"드라이버 사전 검사 실패: {exc}")
 
-    def _action(self,key,fields,deadline):
+    def _action(self,key,fields,deadline,**options):
         self._command_attempted=True
-        return self._call(key,fields,deadline)
+        return self._call(key,fields,deadline,**options)
 
-    def _move(self,command,deadline):
+    def _request_stop(self):
+        safety_stop = getattr(self.transport, 'safety_stop', None)
+        if safety_stop is not None:
+            result = safety_stop.trip('SY-09')
+            return '; 제어기 IDLE 확인' if result.stop_confirmed else '; 제어기 정지 상태 미확인'
+        stopped = self.transport.call('move_stop', {'stop_mode': 1}, self.settings.service_timeout_seconds)
+        return '; 정지 요청 응답 확인' if getattr(stopped, 'success', None) is True else '; 정지 응답 미확인'
+
+    def _move(self,command,deadline,*,monitor_context=None,profile='normal_motion',object_class=None):
+        monitor = self.motion_monitor
+        if monitor is not None and (monitor_context is None or
+                command.requires_grip and object_class not in monitor.grip_policy['objects']):
+            raise SelectionError(Code.STATE_UNKNOWN, '이동 감시 문맥 또는 파지 물품 설정을 확인할 수 없습니다.')
         self._ready(deadline)
         if command.requires_grip and self._grip(deadline) != (False,True):raise RuntimeError("물체 파지가 확인되지 않습니다.")
         s=self.settings;pose=command.pose
+        def observe_motion():
+            result = monitor.poll(monitor_context, profile, object_class=object_class,
+                                  holding=command.requires_grip)
+            if not result.ok:
+                raise SelectionError(Code.STATE_UNKNOWN, f'{result.exception_id}: {result.reason}')
+            return result.observation
+
+        poll_interval = s.poll_seconds
+        options = {}
+        if monitor is not None:
+            poll_interval = min(poll_interval, monitor.policy['poll_interval_sec'])
+            options = {'while_pending': observe_motion, 'poll_interval': poll_interval}
         self._action("move_line",{"pos":list(doosan_posx(pose)),"vel":list(s.velocity),"acc":list(s.acceleration),
-            "time":0.,"radius":0.,"ref":0,"mode":0,"blend_type":0,"sync_type":1},deadline)
+            "time":0.,"radius":0.,"ref":0,"mode":0,"blend_type":0,"sync_type":1},deadline,**options)
         while True:
             self._remaining(deadline)
-            motion=self._call("check_motion",{},deadline)
-            state=self._call("get_robot_state",{},deadline)
-            if state.robot_state not in (1,2):raise RuntimeError("이동 중 로봇이 정상 상태를 벗어났습니다.")
+            if monitor is None:
+                motion_status = self._call('check_motion', {}, deadline).status
+                robot_state = self._call('get_robot_state', {}, deadline).robot_state
+            else:
+                observation = observe_motion()
+                motion_status = observation.motion_status
+                robot_state = observation.robot_state
+            if robot_state not in (1,2):raise RuntimeError("이동 중 로봇이 정상 상태를 벗어났습니다.")
             if command.requires_grip and self._grip(deadline) != (False,True):raise RuntimeError("이동 중 물체 파지 피드백이 유실됐습니다.")
-            if motion.status not in (0,1,2):raise RuntimeError("알 수 없는 이동 상태")
-            if motion.status==0:
+            if motion_status not in (0,1,2):raise RuntimeError("알 수 없는 이동 상태")
+            if motion_status==0:
                 actual=self._call("get_current_pose",{"space_type":1},deadline).pos
                 # Generated fixed float64 ROS arrays can contain numpy scalars;
                 # normalize actual numeric feedback, never strings or booleans.
@@ -288,8 +323,8 @@ class DoosanRG2Backend:
                 distance=math.dist(tuple(v/1000 for v in actual[:3]),pose.position)
                 angle=rotation_error_degrees(rotation_from_zyz(actual[3:]),rotation_from_quaternion(pose.orientation))
                 if distance <= s.position_tolerance_m and angle <= s.orientation_tolerance_deg:
-                    if state.robot_state==1:return
-            self.sleep(min(s.poll_seconds,self._remaining(deadline)))
+                    if robot_state==1:return
+            self.sleep(min(poll_interval, self._remaining(deadline)))
 
     def _sample(self,since,deadline):
         sample=self.transport.gripper_sample(since,min(self._remaining(deadline),self.settings.service_timeout_seconds))
@@ -330,8 +365,13 @@ class DoosanRG2Backend:
             if not checked.success:return checked
             self._command_attempted=False
             try:
+                monitor_context = Context(step.task_id, step.step_id, step.operation, deadline)
+                drawer_profile = {'OPEN_DRAWER': 'drawer_open', 'CLOSE_DRAWER': 'drawer_close'}.get(step.operation)
                 for command in self.commands(step):
-                    if command.kind=="MOVE_LINE":self._move(command,deadline)
+                    if command.kind == 'MOVE_LINE':
+                        self._move(command, deadline, monitor_context=monitor_context,
+                                   profile=drawer_profile if command.requires_grip else 'normal_motion',
+                                   object_class='drawer_handle' if command.requires_grip else None)
                     else:self._gripper(command.kind=="GRIPPER_CLOSE",deadline)
                 status=OperationStatus(Code.OK,"드라이버의 실제 도달·파지/개방 완료를 확인했습니다.")
             except Exception as exc:
@@ -339,8 +379,7 @@ class DoosanRG2Backend:
                 stop_note=""
                 if self._command_attempted:
                     try:
-                        stopped=self.transport.call("move_stop",{"stop_mode":1},self.settings.service_timeout_seconds)
-                        stop_note="; 정지 요청 확인" if getattr(stopped,"success",None) is True else "; 정지 응답 미확인"
+                        stop_note=self._request_stop()
                     except Exception:stop_note="; 정지 요청 결과 미확인"
                 status=OperationStatus(Code.TIMEOUT if isinstance(exc,TimeoutError) else Code.STATE_UNKNOWN,
                     f"드라이버 완료 확인 실패: {exc}{stop_note}. 자동 재실행·그리퍼 해제하지 않습니다.")

@@ -20,14 +20,14 @@ case "${1:-}" in
     cp -R -- "$TASK_DEV_ROOT/lockerbot_return_selection" "$TASK_DEV_ROOT/resource" \
       "$TASK_DEV_ROOT/setup.py" "$TASK_DEV_ROOT/setup.cfg" "$TASK_DEV_ROOT/package.xml" \
       "$TASK_TEST_ROOT/src/lockerbot_return_selection/"
-    # Generate only the eight dsr services used by our adapter. This changes
+    # Generate only the dsr services used by our adapter. This changes
     # the disposable /tmp COPY's build list, never the reference package/files.
     python3 - "$TASK_TEST_ROOT/src/dsr_msgs2" <<'PY'
 from pathlib import Path
 import sys
 package = Path(sys.argv[1])
 services = ("GetCurrentTcp", "GetRobotState", "CheckMotion", "GetCurrentPose",
-            "MoveLine", "MoveStop", "GetToolDigitalInput", "GetCtrlBoxDigitalInput")
+            "MoveLine", "MoveStop", "GetToolDigitalInput", "GetCtrlBoxDigitalInput", "GetToolForce")
 for name in services:
     assert (package / "srv" / (name + ".srv")).is_file()
 lines = ["cmake_minimum_required(VERSION 3.8)", "project(dsr_msgs2)",

@@ -16,6 +16,7 @@ import threading
 
 from .demo_config import _object, _unique_pairs, _invalid_number
 from .doosan_driver import DriverCommand, doosan_posx, rotation_from_quaternion
+from .exception_manager import Context
 from .perception import Observation, Pose, _pose_problem
 from .robot_connection import ConnectionReport, GuardedRobotConnection
 from .selection import Code, OperationStatus, SelectionError, require_text, require_time
@@ -453,6 +454,9 @@ class ItemTransferExecutor:
                 raise SelectionError(Code.BUSY, "서랍 또는 다른 로봇 동작이 실행 중입니다.")
             deadline = self.driver.clock() + step.timeout_seconds
             context, pick, commands = self._prepare(step)
+            monitor = self.driver.motion_monitor
+            if monitor is not None and context.observation.label not in monitor.grip_policy['objects']:
+                raise SelectionError(Code.STATE_UNKNOWN, '물품 분류에 해당하는 파지 감시 설정이 없습니다.')
             self._path(step, commands, deadline)
             self.driver._ready(deadline)
             if self.driver._grip(deadline) != (False, False):
@@ -466,12 +470,18 @@ class ItemTransferExecutor:
             started = True
             self.driver._command_attempted = False
             released_at = None
+            monitor_context = Context(step.task_id, step.item_id, step.operation, deadline)
             try:
                 for index, command in enumerate(commands):
                     self.driver._remaining(deadline)
                     if command.kind == "MOVE_LINE":
                         self._path(step, commands[index:], deadline)
-                        self.driver._move(command, deadline)
+                        if monitor is None:
+                            self.driver._move(command, deadline)
+                        else:
+                            profile = 'object_transport' if command.requires_grip else 'object_approach'
+                            self.driver._move(command, deadline, monitor_context=monitor_context,
+                                              profile=profile, object_class=context.observation.label)
                     elif command.kind == "GRIPPER_CLOSE":
                         if context != self._context(step):
                             raise SelectionError(Code.STALE_STATE, "집기 직전 상태·인식이 바뀌었습니다.")
@@ -505,8 +515,7 @@ class ItemTransferExecutor:
                 stop_note = ""
                 if self.driver._command_attempted:
                     try:
-                        stopped = self.driver.transport.call("move_stop", {"stop_mode": 1}, self.driver.settings.service_timeout_seconds)
-                        stop_note = "; 팔 정지 요청 응답 확인" if getattr(stopped, "success", None) is True else "; 팔 정지 응답 미확인"
+                        stop_note = self.driver._request_stop()
                     except Exception:
                         stop_note = "; 팔 정지 요청 결과 미확인"
                 status = OperationStatus(Code.TIMEOUT if isinstance(exc, TimeoutError) else Code.STATE_UNKNOWN,

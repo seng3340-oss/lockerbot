@@ -1,0 +1,251 @@
+# STEP 6-3: 추가 재시도 횟수. 진단은 물리 재실행이 아니다.
+# 단계 전체 상한 6은 오류 유형 변경에 따른 무한 반복 방지용 초기 제안값.
+stage_retry_limit: 6
+policies:
+  CV-01:
+    retries: 0
+    kind: skip
+    admin: false
+  CV-02:
+    retries: 2
+    kind: read
+    admin: false
+  CV-03:
+    retries: 2
+    kind: read
+    admin: false
+  CV-04:
+    retries: 2
+    kind: read
+    admin: false
+  CV-05:
+    retries: 2
+    kind: read
+    admin: false
+  CV-06:
+    retries: 0
+    kind: skip
+    admin: false
+  CV-07:
+    retries: 2
+    kind: read
+    admin: false
+  CV-08:
+    retries: 1
+    kind: align
+    admin: false
+  CV-09:
+    retries: 2
+    kind: read
+    admin: false
+  CV-10:
+    retries: 2
+    kind: plan
+    admin: false
+  GR-01:
+    retries: 2
+    kind: motion
+    admin: false
+  GR-02:
+    retries: 1
+    kind: motion
+    admin: false
+  GR-03:
+    retries: 1
+    kind: motion
+    admin: false
+  GR-04:
+    retries: 2
+    kind: read
+    admin: false
+  GR-05:
+    retries: 0
+    kind: block
+    admin: false
+  GR-06:
+    retries: 0
+    kind: stop
+    admin: true
+  GR-08:
+    retries: 0
+    kind: block
+    admin: false
+  GR-09:
+    retries: 0
+    kind: block
+    admin: false
+  GR-10:
+    retries: 0
+    kind: stop
+    admin: false
+  CD-01:
+    retries: 3
+    kind: read
+    admin: false
+  CD-02:
+    retries: 0
+    kind: block
+    admin: false
+  CD-03:
+    retries: 3
+    kind: read
+    admin: false
+  CD-04:
+    retries: 3
+    kind: read
+    admin: false
+  CD-05:
+    retries: 2
+    kind: motion
+    admin: false
+  CD-06:
+    retries: 1
+    kind: motion
+    admin: false
+  CD-07:
+    retries: 0
+    kind: stop
+    admin: true
+  CD-08:
+    retries: 0
+    kind: stop
+    admin: true
+  CD-09:
+    retries: 0
+    kind: block
+    admin: false
+  CD-10:
+    retries: 0
+    kind: block
+    admin: false
+  CD-11:
+    retries: 0
+    kind: block
+    admin: false
+  OR-01:
+    retries: 3
+    kind: read
+    admin: false
+  OR-02:
+    retries: 3
+    kind: plan
+    admin: false
+  OR-03:
+    retries: 3
+    kind: plan
+    admin: false
+  OR-04:
+    retries: 1
+    kind: align
+    admin: false
+  OR-05:
+    retries: 0
+    kind: stop
+    admin: true
+  OR-06:
+    retries: 3
+    kind: read
+    admin: false
+  OR-07:
+    retries: 3
+    kind: plan
+    admin: false
+  OR-08:
+    retries: 0
+    kind: block
+    admin: false
+  DR-01:
+    retries: 2
+    kind: motion
+    admin: false
+  DR-02:
+    retries: 0
+    kind: stop
+    admin: true
+  DR-03:
+    retries: 0
+    kind: stop
+    admin: true
+  RB-01:
+    retries: 1
+    kind: plan
+    admin: false
+  RB-02:
+    retries: 3
+    kind: plan
+    admin: false
+  RB-03:
+    retries: 1
+    kind: plan
+    admin: false
+  RB-04:
+    retries: 1
+    kind: motion
+    admin: false
+  RB-05:
+    retries: 1
+    kind: diagnostic
+    admin: false
+  RB-06:
+    retries: 1
+    kind: diagnostic
+    admin: true
+  RB-07:
+    retries: 1
+    kind: diagnostic
+    admin: true
+  RB-08:
+    retries: 1
+    kind: diagnostic
+    admin: true
+  RB-09:
+    retries: 1
+    kind: diagnostic
+    admin: true
+  RB-10:
+    retries: 1
+    kind: diagnostic
+    admin: true
+  SY-01:
+    retries: 0
+    kind: stop
+    admin: true
+  SY-02:
+    retries: 0
+    kind: stop
+    admin: true
+  SY-03:
+    retries: 3
+    kind: read
+    admin: false
+  SY-04:
+    retries: 3
+    kind: read
+    admin: false
+  SY-05:
+    retries: 0
+    kind: block
+    admin: false
+  SY-06:
+    retries: 0
+    kind: stop
+    admin: false
+  SY-07:
+    retries: 3
+    kind: record
+    admin: false
+  SY-08:
+    retries: 3
+    kind: read
+    admin: false
+  SY-09:
+    retries: 0
+    kind: lock
+    admin: true
+  SY-10:
+    retries: 0
+    kind: skip
+    admin: false
+alignment_limits:
+  separate: 1
+  lay_down: 2

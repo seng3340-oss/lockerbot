@@ -1,0 +1,40 @@
+# STEP 6-1/2: 치수 및 파지 판정. 모든 길이 mm.
+# 계산값은 Docker 시험용이며 실물 사용 승인값이 아니다.
+real_robot_enabled: false
+grip_policy:
+  lower_ratio: 0.90
+  upper_ratio: 1.10
+  max_sample_age_sec: 1.0 # 시험용
+  empty_width_mm: [0, 0.3] # 가정, 상한 제외
+objects:
+  candy_can: {dimensions_mm: [40, 76, 20], grip_width_mm: 40, upright_heights_mm: [40, 76]}
+  lip_balm: {dimensions_mm: [18, 75, 18], grip_width_mm: 18, upright_heights_mm: [75]}
+  ear_phone_case: {dimensions_mm: [54, 54, 22], grip_width_mm: 54}
+  car_key: {dimensions_mm: [40, 83, 17], grip_width_mm: 40, grasp_from_end_mm: 42, grasp_region_length_mm: 40, grip_direction: short_axis}
+  card: {dimensions_mm: [54, 85, 1], min_width_mm: 0.5, max_width_mm: 1.5, upper_inclusive: false}
+  drawer_handle: {actual_width_mm: 15, grip_width_mm: 14, min_width_mm: 12, max_width_mm: 14, upper_inclusive: true}
+gripper:
+  closed_length_mm: 250
+  opened_length_mm: 240
+  dimension_without_finger_parts_mm: 81.5 # 측정 방향 미확정
+  length_reference: null # 플랜지 기준 여부 미확정
+  tcp_to_tip_mm: null
+  pad: {length_mm: 30, width_mm: 20, thickness_mm: 2}
+  max_opening_mm: 110
+stage: {width_mm: 250, length_mm: 250, height_mm: 10, table_height_offset_mm: 0, physical_border_height_mm: 0, boundary_type: green_tape}
+drawer: {width_mm: 259, length_mm: 161, height_mm: 60, usable_width_mm: 249, usable_length_mm: 151, handle_protrusion_mm: 18}
+card_holder: {dimensions_mm: [170, 90, 45], base_thickness_mm: 5, slot_width_mm: 2, entrance_width_mm: 5, slot_length_mm: 86, max_insertion_mm: 40, exposed_height_mm: 45, slot_pitch_mm: 35}
+object_alignment:
+  lay_down: {contact_offset_from_top_mm: 10, max_push_distance_mm: 30, max_retries: 1}
+  separate: {max_push_distance_mm: 20, max_push_attempts: 1, path_search_retries: 2, allow_inside_drawer: false}
+camera: {connection_timeout_sec: 15, frame_timeout_sec: 5, reconnect_timeout_sec: 15, reconnect_delay_sec: 2, reconnect_retries: 3}
+force_monitor: # 실물 측정 대기
+  profiles:
+    normal_motion: {max_force_n: null, max_torque_nm: null}
+    object_approach: {max_force_n: null, max_torque_nm: null}
+    object_transport: {max_force_n: null, max_torque_nm: null}
+    object_push: {max_force_n: null, max_torque_nm: null}
+    card_handover: {max_force_n: null, max_torque_nm: null}
+    drawer_open: {max_force_n: null, max_torque_nm: null}
+    drawer_close: {max_force_n: null, max_torque_nm: null}
+stop_policy: {auto_reset: false, auto_resume: false, auto_release_after_stop: false, confirmation_timeout_sec: null}

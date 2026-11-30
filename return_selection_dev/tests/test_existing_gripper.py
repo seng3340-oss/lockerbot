@@ -105,7 +105,8 @@ class ExistingGripperFlowTests(unittest.TestCase):
         self.assertEqual('/onrobot/status', settings.status_topic)
         self.assertFalse(settings.enabled)
         self.assertFalse(settings.gripper_enabled)
-        self.assertIsNone(settings.open_width_mm)
+        # Width may be taught locally; the independent execution gates stay off.
+        self.assertFalse(settings.force_limit_confirmed)
 
     def test_missing_open_width_or_unconfirmed_force_blocks_before_services(self):
         for changes in ({'open_width_mm': None}, {'force_limit_confirmed': False}):

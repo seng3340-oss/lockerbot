@@ -1,0 +1,37 @@
+{
+  "execution_enabled": false,
+  "operator_path_review_confirmed": false,
+  "user_id": null,
+  "session_id": "manual-test-session-1",
+  "base_frame": null,
+  "tcp_frame": null,
+  "evidence_valid_seconds": 60,
+  "task": {
+    "task_id": "manual-return-001",
+    "operation": "GO_OUT",
+    "item_ids": ["key-1"],
+    "preferred_levels": {},
+    "timeout_seconds": 180
+  },
+  "items": {
+    "key-1": {
+      "name": "차키",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location_id": "drawer:main:level:1",
+      "position": null,
+      "orientation": null,
+      "taught": false,
+      "close_command": null,
+      "grasp_profile_confirmed": false
+    }
+  },
+  "slots": {
+    "tray-slot-1": {
+      "location_id": "tray:1",
+      "position": null,
+      "orientation": null,
+      "taught": false
+    }
+  }
+}

@@ -198,7 +198,8 @@ class DigitalGripperTransportTests(unittest.TestCase):
         self.assertFalse(settings.enabled)
         self.assertFalse(settings.gripper_enabled)
         self.assertFalse(settings.digital_profile_confirmed)
-        self.assertIsNone(settings.digital_close_command)
+        # A locally entered command must not enable an unconfirmed profile.
+        self.assertFalse(settings.force_limit_confirmed)
 
     def test_bad_ports_pulse_or_profile_are_rejected(self):
         from tempfile import TemporaryDirectory

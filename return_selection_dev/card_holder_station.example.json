@@ -1,0 +1,10 @@
+{
+  "description": "robot_teaching.json의 stations에 추가할 예시입니다. 2층 사물함 상단 카드 홀더이며 서랍 내부가 아닙니다. null을 실제 티칭 값으로 바꾸기 전 실행할 수 없습니다.",
+  "stations": {
+    "badge-slot:001": {
+      "approach": null,
+      "place": null,
+      "retreat": null
+    }
+  }
+}

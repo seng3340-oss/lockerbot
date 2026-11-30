@@ -390,15 +390,36 @@ class ItemTransferExecutor:
         """Single server entry for static steps too; never close over pending restores."""
         if not self._lock.acquire(blocking=False):
             return ConnectionReport(OperationStatus(Code.BUSY, "물품 실행 또는 기록 복구 중입니다."), False, True)
+        journal_started = False
         try:
+            step = self._static.prepare(goal)
+            key = json.dumps([step.session_id, step.task_id, step.step_id])
+            fingerprint = json.dumps(_encoded(step), sort_keys=True, allow_nan=False)
+            if self.journal is not None:
+                previous = self.journal.lookup(key)
+                if previous is not None:
+                    if previous[0] != fingerprint:
+                        raise SelectionError(Code.EVENT_CONFLICT, "이미 사용한 단계 ID의 내용이 다릅니다.")
+                    if previous[2] is None:
+                        raise SelectionError(Code.STATE_UNKNOWN, "중단된 고정 동작입니다. 실물 확인 전 재실행하지 않습니다.")
+                    value = previous[2]
+                    return ConnectionReport(OperationStatus(Code(value["code"]), value["message"]), False, False)
             self.policy.require_ready()
-            if self.journal is None or self._faulted or self.journal.blockers():
+            if self.journal is None or self._faulted or self.driver._faulted or self.journal.blockers():
                 raise SelectionError(Code.STATE_UNKNOWN, "영속 실행 기록 또는 실물 상태 복구가 필요합니다.")
             if goal.operation == "CLOSE_DRAWER" and any(
                     item["origin_location"] == goal.target_location for item in self.journal.pending_restorations()):
                 raise SelectionError(Code.STATE_UNKNOWN, "해당 층의 임시 이동 물품을 복원·반환하기 전 서랍을 닫을 수 없습니다.")
-            return self._static.execute((goal,))
+            self.journal.begin(key, fingerprint, None)
+            journal_started = True
+            report = self._static.execute((goal,))
+            self.journal.finish_static(key, report.status, started=report.started)
+            return report
         except Exception as exc:
+            if journal_started:
+                self._faulted = self.driver._faulted = True
+                return ConnectionReport(OperationStatus(Code.STORAGE_ERROR,
+                    f"고정 동작의 영속 결과 저장 실패: {exc}. 재실행 금지."), True, True)
             return ConnectionReport(OperationStatus(exc.code if isinstance(exc, SelectionError) else Code.STATE_UNKNOWN,
                                                     str(exc)), False, True)
         finally:

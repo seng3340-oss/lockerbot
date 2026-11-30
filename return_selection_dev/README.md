@@ -2,6 +2,79 @@
 
 ## 팀원용 빠른 안내
 
+### 전체 작업을 한곳에서 보는 메인 executor
+
+`lockerbot_return_selection/main_executor.py`의 `MainExecutor`에 외출·퇴근·수납 전체 순서를 묶었습니다. 1차 프로젝트처럼 단계 함수 목록을 순서대로 실행하고, 각 단계에서 기존 선정·관측·서랍/물품 실행·복원 함수를 호출합니다. 개별 동작의 중복 방지와 기록 복구는 기존 실행부를 사용하며, 메인 작업 중단 이력도 같은 journal에 보존합니다. 기본 메인 실행은 비활성이고 아래 CLI는 가짜 환경만 생성합니다.
+
+```bash
+python3 return_selection_dev/main_executor_demo.py --scenario go_out
+python3 return_selection_dev/main_executor_demo.py --scenario check_out
+python3 return_selection_dev/main_executor_demo.py --scenario store_level2
+python3 return_selection_dev/main_executor_demo.py --scenario occluded_return --replay
+```
+
+전체 순서는 `execute_go_out()`·`execute_check_out()`·`execute_store()`, 가림 수색은 `_find_item()`, 실제 호출은 `_open_drawer()`·`_return_item()`·`_restore_item()` 등에 모여 있습니다. 기존 ROS 서버·데모는 유지합니다. 구조와 검토 방법, 복구 범위는 [MAIN_EXECUTOR_GUIDE.md](MAIN_EXECUTOR_GUIDE.md)를 참고하세요.
+
+#### 메인 executor가 하는 일
+
+예를 들어 사용자가 “외출할 거라 차키 줘”라고 요청하면, STT·LLM과 작업관리자가 해석·인증한 요청을 메인으로 전달합니다. 메인은 어느 함수를 어떤 순서로 실행할지 관리하고, 실제 이동·파지와 완료 확인은 기존 실행부에 맡깁니다.
+
+```text
+execute_full_task(요청, 인증된 세션)
+  ├─ execute_go_out()       외출: 요청한 본인 소지품 반환
+  ├─ execute_check_out()    퇴근: 소지품과 필수 출입증 확인
+  └─ execute_store()        수납: 트레이 물품을 확인된 빈 서랍 슬롯에 보관
+
+각 업무의 steps 목록
+  → 단계 함수(_do_*)
+  → 기존 선정·관측 검사·서랍/물품 실행 함수
+  → 물품별 결과와 전체 결과 정리
+```
+
+**외출·퇴근 순서**는 인증·설정 확인 → DB 조회·반환 대상 선정 → 해당 층 서랍 열기 → 물품 탐색·반환 → 임시 이동 물품 복원 → 서랍 닫기입니다. 찾는 물품이 안 보이면 기본 → 45도 → 60도 관측을 먼저 하고, 필요한 경우 확인된 위쪽 물품을 옮겨 다시 관측합니다. 45도에서 찾으면 이후 수색은 생략합니다. 먼저 옮긴 물품은 역순으로 복원하며, 그 물품도 반환 대상이면 버퍼에서 반환하고 복원 대상에서 제외합니다.
+
+**수납 순서**는 인증·설정 확인 → 트레이 물품 확인 → 필요한 층 서랍 열기 → 열린 서랍의 빈 슬롯 확인·수납 계획 → 물품과 슬롯 재확인·수납 → 서랍 닫기입니다. 서랍을 열기 전에 내부가 비어 있다고 추정하지 않습니다.
+
+| 관리할 내용 | 먼저 볼 곳 | 기존 호출 대상 |
+| --- | --- | --- |
+| 업무 순서·현재 단계·실패 분기 | MainExecutor의 execute_* / _do_* | 각 단계 함수 |
+| 반환 대상 선정 | _do_select_return_targets | select_from_storage |
+| 수납 대상·슬롯 선정 | _do_plan_storage | plan_storage |
+| 기본·측면 관측과 가림 수색 | _find_item / _scan | 인식 어댑터와 assess_detection |
+| 서랍 개폐·관측 위치 이동 | _open_drawer / _close_drawer / _move_view | ItemTransferExecutor.execute_static |
+| 반환·수납·임시 이동·복원 | _return_item / _store_item / _move_blocker / _restore_item | ItemTransferExecutor.execute |
+| DB 기록만 재시도 | retry_records | 기존 ItemTransferExecutor.retry_records |
+
+전체 순서를 바꾸려면 우선 메인의 `steps` 목록과 `_do_*`를 수정합니다. 좌표 이동·그리퍼 동작·이벤트 중복 방지·결과 기록 규칙은 해당 기존 실행부에서 관리합니다.
+
+#### 실행 결과 읽기와 실패 시험
+
+| 출력 항목 | 의미 |
+| --- | --- |
+| report.status | 물품 누락·기록 실패·복원 실패까지 포함한 전체 판정 |
+| report.stages | 메인이 진행한 업무 단계 |
+| report.actions | 호출한 동작, 물품, 위치, 관측 자세와 결과 |
+| completed_item_ids / unresolved_item_ids | 성공 확인 대상 / 미완료 대상 |
+| pending_record_event_ids | 아직 DB 저장 확인이 필요한 물품 결과 |
+| open_drawer_locations / restore_required_item_ids | 닫기 확인·물품 복원 확인이 남은 대상 |
+
+```bash
+# 두 명령 모두 저장소 최상위에서 실행. 실제 로봇 연결 없음.
+python3 return_selection_dev/main_executor_demo.py --scenario missing_card
+python3 return_selection_dev/main_executor_demo.py --scenario record_ack_lost --replay --retry-records
+# 전체 가짜 시나리오와 메인 흐름 테스트
+python3 return_selection_dev/main_executor_demo.py --scenario all --replay --retry-records
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s return_selection_dev/tests -p test_main_executor.py -v
+```
+
+사용자·물품·실패 조건은 `main_executor_demo.json`에서 바꿉니다. `go_out`, `check_out`, `store_level2`, `side_view_45`, `occluded_return`, `missing_card`, `partial_failure`, `grip_failure`, `record_failure`, `record_ack_lost` 총 10개 예시가 있습니다.
+
+같은 작업 ID 재접수는 기존 결과만 반환하고 추가 이동·기록을 하지 않습니다. 새 작업에서 이미 반환 성공한 일반 소지품은 기존 선정 정책으로 제외합니다. DB 저장 실패는 원본 결과만 다시 저장하며, 물품 위치가 불확실하거나 복원이 남으면 새 전체 작업을 차단합니다. **기록을 복구해도 열린 서랍이 남아 있는 중단 작업을 자동으로 완료 처리하거나 재개하지 않습니다.**
+
+메인 executor는 내부 전체 흐름 클래스이고, `robot_executor_node`는 기존 ExecuteRobotStep 한 단계 요청 서버입니다. 실제 작업관리 노드와 메인의 전체 업무 연결, 조원 인식/빈 슬롯/TF/경로 검사 연결은 후속 통합 대상입니다. STT·LLM·perception_node를 이 코드에서 대신 구현하지 않습니다. 실제 장비 동작과 안전 취소 프로토콜도 별도 검증이 필요하며 현재 실행 설정은 비활성입니다.
+
+메인 정리 후 새 메인 테스트 29개를 포함한 전체 406개 테스트가 통과했습니다. 10개 가짜 CLI 시나리오의 재시작 재접수·기록 재시도에서도 추가 이동은 모두 0회였습니다. 전체 검증 환경과 종료 경고는 위 메인 안내 문서에 기록했습니다.
+
 이 폴더는 **외출·퇴근 때 돌려줄 물품을 고르고, 1·2층 서랍에서 꺼내거나 수납하는 흐름**을 개발한 별도 Python 코드입니다. 기존 ROS 인터페이스와 SQLite 저장 API를 사용하며, 기존 장비 워크스페이스·인식/STT/LLM 노드를 변경하지 않습니다.
 
 저장소를 받은 팀원은 `lockerbot` 저장소 최상위에서 아래 명령을 실행하면 됩니다. Python 3.10 이상이 필요하고 일반 데모는 ROS 없이 실행됩니다.
@@ -40,6 +113,16 @@ perception_node 조원은 최신 개별 물품 인식과 자세를 기존 Detect
 - [물품 파지·이동·복원 및 perception 연결](ITEM_TRANSFER_GUIDE.md)
 - [M0609/RG2 서비스 연결과 완료 확인](DOOSAN_DRIVER_GUIDE.md)
 - [고정 위치·서랍 동작 연결](ROBOT_CONNECTION_GUIDE.md)
+- [ROS 실행 노드 연결·가짜 서비스 통합 검증](ROBOT_EXECUTOR_GUIDE.md)
+
+`robot_executor_node.py`에 기존 `/lockerbot/execute_robot_step` 액션 서버를 추가했습니다.
+요청은 같은 `ItemTransferExecutor.execute_goal()`로 전달하며, 기본 기동은 실행 비활성이고
+로봇·그리퍼 클라이언트를 만들지 않습니다. 실제 인증/인식/DB/TF 연결 방법은 팀 협의 후
+연결할 함수로 남겼습니다. `bash run_tests.sh --ros`는 테스트 전용 액션 요청과 가짜 ROS
+드라이버 서비스를 연결하여 결과·DB 저장·실패·중복·재시작 처리를 검증합니다.
+동작 중 취소는 안전 정지/완료 확인 연결 전까지 거절하며 원래 목표의 최종 결과를 반환합니다.
+고정 동작도 영속 기록을 사용하여 재시작 후 자동 중복 실행을 차단합니다.
+실행 노드 추가 후 ROS 타입·가짜 ROS 서비스 통신을 포함한 전체 **377개 테스트가 통과**했습니다(건너뜀 없음). 실제 장비는 연결하지 않았습니다.
 
 ROS 메시지 호환성까지 검사하려면 ROS 2 Jazzy 환경에서 `bash return_selection_dev/run_tests.sh --ros`를 실행합니다. 인터페이스 소스만 /tmp로 복사하여 빌드하고 가짜 서비스로 시험하며, 실제 로봇 드라이버는 실행하지 않습니다. `python3 return_selection_dev/check_item_transfer.py`의 기본 STATE_UNKNOWN·종료 코드 1은 비활성 상태를 정상 차단했다는 뜻입니다.
 
@@ -137,7 +220,7 @@ python3 check_robot_connection.py
 
 `transfer_journal.py`에 동작 전 STARTED·확정 결과·임시 이동 원위치를 보존합니다. 재시작 후 같은 요청은 중복 실행하지 않고, DB 실패는 retry_records()로 원본 기록만 재시도합니다. 임시 이동/복원은 최종 STORE/RETURN 이벤트를 만들지 않습니다. 통합 execute_goal은 고정 단계도 전달하되 복원 대기 물품이 있는 층의 CLOSE_DRAWER와 미확정 상태의 새 동작을 차단합니다.
 
-이번 검증은 ROS 메시지 타입을 포함한 전체 **346개 테스트 통과**입니다. 새 물품 실행부 테스트 42개는 정상 반환·2층 수납·임시 이동/복원, 파지 실패·유실·만료·적치 확인 실패, DB 응답 유실·기록만 재시도, 재시작 중복 방지, 복원 전 서랍 닫기 차단을 확인했습니다. 실제 ROS 노드나 로봇은 연결하지 않았습니다.
+이전 물품 실행부 검증에서는 ROS 메시지 타입을 포함한 전체 **346개 테스트가 통과**했습니다. 당시 새 물품 실행부 테스트 42개는 정상 반환·2층 수납·임시 이동/복원, 파지 실패·유실·만료·적치 확인 실패, DB 응답 유실·기록만 재시도, 재시작 중복 방지, 복원 전 서랍 닫기 차단을 확인했으며 실제 ROS 노드나 로봇은 연결하지 않았습니다. 이후 추가한 실제 ROS 통신과 가짜 서비스 검증 범위는 [실행 노드 안내](ROBOT_EXECUTOR_GUIDE.md)에 정리했습니다.
 
 ```bash
 python3 check_item_transfer.py

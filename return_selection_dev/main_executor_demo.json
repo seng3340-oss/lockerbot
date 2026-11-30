@@ -1,0 +1,21 @@
+{
+  "user": {"id": "user-1", "name": "강승묵"},
+  "items": [
+    {"id": "key-1", "name": "차키", "kind": "BELONGING", "status": "STORED", "location": "drawer:main:level:1", "position": [0.2, 0.1, 0.2]},
+    {"id": "card-1", "name": "출입증", "kind": "ACCESS_CARD", "status": "STORED", "location": "drawer:main:level:2", "position": [0.2, 0.35, 0.4]},
+    {"id": "balm-1", "name": "립밤", "kind": "BELONGING", "status": "STORED", "location": "drawer:main:level:1", "position": [0.25, 0.1, 0.2]},
+    {"id": "ear-1", "name": "이어폰", "kind": "BELONGING", "status": "ON_TRAY", "location": "tray:1", "position": [0.7, 0.2, 0.2]}
+  ],
+  "scenarios": {
+    "go_out": {"operation": "GO_OUT", "include_item_ids": ["key-1"]},
+    "check_out": {"operation": "CHECK_OUT", "include_item_ids": ["key-1"]},
+    "store_level2": {"operation": "STORE", "item_ids": ["ear-1"], "preferred_levels": {"ear-1": 2}},
+    "side_view_45": {"operation": "GO_OUT", "include_item_ids": ["key-1"], "blockers": {"key-1": ["balm-1"]}, "side_visible_at_degrees": {"key-1": 45}},
+    "occluded_return": {"operation": "GO_OUT", "include_item_ids": ["key-1"], "blockers": {"key-1": ["balm-1"]}},
+    "missing_card": {"operation": "CHECK_OUT", "include_item_ids": ["key-1"], "faults": {"missing_item_ids": ["card-1"]}},
+    "partial_failure": {"operation": "GO_OUT", "include_item_ids": ["balm-1", "key-1"], "faults": {"reject_item_ids": ["key-1"]}},
+    "grip_failure": {"operation": "GO_OUT", "include_item_ids": ["key-1"], "faults": {"grip_failure_item_ids": ["key-1"]}},
+    "record_failure": {"operation": "GO_OUT", "include_item_ids": ["key-1"], "faults": {"db_before_save_item_ids": ["key-1"]}},
+    "record_ack_lost": {"operation": "GO_OUT", "include_item_ids": ["key-1"], "faults": {"db_after_save_item_ids": ["key-1"]}}
+  }
+}

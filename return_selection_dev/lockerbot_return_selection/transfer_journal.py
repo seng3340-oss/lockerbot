@@ -95,6 +95,16 @@ class TransferJournal:
         return [(key, json.loads(value)) for key, value in rows
                 if json.loads(value)["item_result"] is not None and not json.loads(value)["recorded"]]
 
+    def finish_static(self, key, status, *, started):
+        """Persist static action results too; interrupted STARTED stays blocked."""
+        report = dict(code=int(status.code), message=status.message,
+                      outcome="UNKNOWN" if started and not status.success else None,
+                      item_result=None, recorded=False)
+        phase = "UNCERTAIN" if started and not status.success else "DONE"
+        with self.db:
+            self.db.execute("UPDATE steps SET phase=?,report=? WHERE key=?",
+                            (phase, json.dumps(report, allow_nan=False), key))
+
     def recorded(self, key):
         with self.db:
             row = self.db.execute("SELECT phase,report FROM steps WHERE key=?", (key,)).fetchone()

@@ -2,7 +2,7 @@
 
 작업 위치는 `/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev`입니다.
 기존 `lockerbot/`, Git, 다른 조원의 perception/STT/LLM 구현과 공용 ROS 정의는 수정하지 않았습니다.
-현재 배포 설정은 실행 비활성이고 실제 좌표가 없습니다. 검증은 메모리상의 가짜 서비스와 `/tmp`의 전용 DB·실행 기록만 사용합니다.
+현재 배포 설정은 실행 비활성이고 실제 좌표가 없습니다. 검증은 가짜 서비스와 `/tmp`의 전용 DB·실행 기록만 사용합니다. 새 [ROS 실행 노드 검증](ROBOT_EXECUTOR_GUIDE.md)은 실제 ROS 통신으로 테스트 전용 가짜 서비스를 호출하며 장비 드라이버를 기동하지 않습니다.
 
 ## 구현한 동작
 
@@ -73,6 +73,7 @@
 - `ItemTransferExecutor.execute_goal(goal)`은 기존 ExecuteRobotStep.Result를 반환합니다. 결과가 확인되지 않은 채 실행된 최종 동작은 UNKNOWN ItemResult를 포함합니다.
 - TEMP_MOVE/RESTORE는 최종 ItemResult를 만들지 않습니다.
 - 같은 execute_goal 진입점에서 MOVE_NAMED_POSE/OPEN_DRAWER/CLOSE_DRAWER도 기존 고정 연결부로 전달합니다. 미확정/미저장 단계가 있으면 차단하고, 해당 층에 복원 대기 물품이 있으면 CLOSE_DRAWER를 차단합니다.
+- `robot_executor_node.py`의 액션 서버가 이 진입점을 사용합니다. 고정 단계 시작/결과도 같은 영속 journal에 저장하여 재시작 후 중복 실행과 중단 단계 재실행을 차단합니다. 인증·인식·DB 등 조원별 실제 연결 방법은 협의 후 주입합니다.
 - reached_pose_valid는 false입니다. 물품 이동 성공을 임의의 reached_pose로 꾸미지 않습니다.
 
 다음 연결 함수는 조원 노드와 실제 환경이 준비되면 task manager/robot executor에서 제공합니다.
@@ -150,7 +151,7 @@ bash run_tests.sh --ros
 
 기본 checker의 STATE_UNKNOWN·종료 코드 1은 비활성/미입력 상태를 정상 차단한 결과입니다.
 일반 테스트의 ROS 타입 미설치 skip은 --ros 검증에서 실제 생성된 메시지 타입으로 검사합니다.
---ros는 원본 인터페이스 소스를 /tmp로 복사해 메시지만 빌드하고, 가짜 서비스로 시험합니다. 로봇 드라이버를 시작하거나 실제 ROS 노드를 만들지 않습니다.
+--ros는 원본 인터페이스 소스와 새 실행 노드를 /tmp에 복사해 빌드합니다. 테스트 요청·실행 노드·가짜 서비스 노드 간 localhost ROS 통신도 검증합니다. 실제 로봇 드라이버를 시작하거나 장비에 연결하지 않습니다.
 
 실물 통합에는 실제 TF/경로 검사·신선한 개별 물품 인식·빈 슬롯/적치 확인·물품별 파지 조건·장비 설정과 현장 동작 검증이 남아 있습니다.
 좌표만 입력하면 전체 자동 반환이 검증된 상태는 아닙니다.

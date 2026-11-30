@@ -4,7 +4,7 @@
   "session_tests_passed": 25,
   "pendant_teaching": "PC 드라이버 종료 상태에서 펜던트 BASE·grip 표시값을 입력. ROS·제어권 요청 없음.",
   "ros_flange_service_type_smoke": "실제 타입·클라이언트 생성·종료 확인. 서비스 호출 없음.",
-  "robot_environment": "soeun0127/ros2-robot-dev:jazzy-rs 기반 프로젝트 이미지; 전체 로봇 이미지 별도 빌드 검증",
+  "robot_environment": "soeun0127/ros2-robot-dev:jazzy-rs 기반 lockerbot-robot-terminal:jazzy-rs",
   "cv_environment": "soeun0127/ros2-robot-dev:jazzy-rs 기반 lockerbot-object-cv-window:cpu",
   "tests_network": "none",
   "tests_devices": "none",
@@ -23,5 +23,29 @@
   "project_tests_skipped": 0,
   "ros_shutdown_unhandled_exceptions": 0,
   "verification_scope": "이 검증 실행은 네트워크·장치 없이 수행. 이전 현장 작업의 전체 이력을 의미하지 않음.",
-  "taught_station_profile": "station_profiles/m0609_rg2_20261130.json"
+  "taught_station_profile": "station_profiles/m0609_rg2_20261130.json",
+  "docker_builds_verified": [
+    "lockerbot-return-selection:jazzy-rs",
+    "lockerbot-robot-terminal:jazzy-rs",
+    "lockerbot-object-cv:cpu",
+    "lockerbot-object-cv-window:cpu"
+  ],
+  "portable_robot_image_smoke": {
+    "robot_image": "passed",
+    "pymodbus": "3.16.2",
+    "prefixes": {
+      "dsr_common2": "/opt/lockerbot/robot_ws/install/dsr_common2",
+      "dsr_msgs2": "/opt/lockerbot/robot_ws/install/dsr_msgs2",
+      "dsr_description2": "/opt/lockerbot/robot_ws/install/dsr_description2",
+      "dsr_hardware2": "/opt/lockerbot/robot_ws/install/dsr_hardware2",
+      "dsr_controller2": "/opt/lockerbot/robot_ws/install/dsr_controller2"
+    },
+    "hardware_commands_sent": false,
+    "host_ros_mounts": false,
+    "service_calls_sent": false,
+    "shared_libraries_resolved": true,
+    "client_creation_and_shutdown": "passed"
+  },
+  "cv_window_module_imports": "tkinter, torch, cv2, pyrealsense2, native_viewer, cv_grasp_bridge, setup_cv_workspace: passed; 장치·화면 연결 없음",
+  "robot_image_build": "패키지 순차 빌드, C++ O1, 메시지·하드웨어/컨트롤러 단계 분리. 최종 실행 스크립트 재실행 종료 코드 0."
 }

@@ -64,12 +64,14 @@ bash sessions.sh finish   # 종료 상태 확인
 | [새 노트북 안내](NEW_LAPTOP_GUIDE.md) | Git 받기·Docker 빌드·기존 교시값 이관 |
 | [단계별 실행 안내](STAGED_ROBOT_TEST_GUIDE.md) | 터미널 A~E의 자세한 순서·작업 영역·카메라 검증 |
 | [작업장 프로필](station_profiles/m0609_rg2_20261130.json) | BASE·grip 관측/경유 자세 3개, 실행 비활성 |
-| 검증 요약 (개발기기 로컬 기록) | 장치 없는 테스트 결과와 남은 작업 |
+| [검증 요약](reviews/cv_session_validation.json) | 장치 없는 테스트 결과와 남은 작업 |
 | [기존 DO 그리퍼 안내](EXISTING_GRIPPER_GUIDE.md) | DO 명령과 실제 파지 피드백 구분 |
 | [전체 업무 실행부](MAIN_EXECUTOR_GUIDE.md) | 외출·퇴근·사용자별 물품·DB 연동 구조 |
 | [기존 개발 상세 자료](DEVELOPMENT_REFERENCE.md) | 선정·수색·복구·ROS·예전 시험 방법의 상세 기록 |
 | [CV 코드 검토 기록](CV_GRASP_REVIEW.md) | 단계별 연결을 추가하기 전의 결함과 수정 이력 |
 
 이번 Docker 검증에서 프로젝트 테스트 **567개**가 통과했고 비동기 종료 예외는 0건입니다. 이 중 단계별 CV/실행 검사는 25개이며, 별도 CV 수치 검사는 37개입니다. 장치·외부 네트워크 없이 수행한 코드 검증이며 실물 성공 횟수가 아닙니다.
+
+프로젝트·전체 로봇·CPU CV·카메라 창 이미지 빌드도 통과했습니다. 로봇 패키지 5개와 라이브러리·ROS 클라이언트 생성/종료를 호스트 ROS 설치본 없이 확인했으며 실제 서비스 호출은 보내지 않았습니다.
 
 운영 DB·실행 이력·카메라 캡처·임시 로그는 Git에 넣지 않습니다. 모델은 고정 커밋·해시로 다시 받습니다. `feat/safety-exception`은 병합하지 않았습니다.

@@ -36,7 +36,7 @@ def driver_service_types(*,gripper):
 
 
 class _RosServiceTransport:
-    def __init__(self,node,settings,types,callback_group,*,joint_type=None,clock=time.monotonic):
+    def __init__(self,node,settings,types,callback_group,*,joint_type=None,clock=time.monotonic,use_ros_gripper=True):
         self.node,self.settings,self.types,self.clock=node,settings,dict(types),clock
         self.clients={};self.subscription=None
         self._condition=threading.Condition();self._sample=None
@@ -44,7 +44,7 @@ class _RosServiceTransport:
             for key,service_type in self.types.items():
                 name=settings.gripper_service if key=="gripper_command" else settings.namespace+"/"+SERVICE_SUFFIXES[key]
                 self.clients[key]=node.create_client(service_type,name,callback_group=callback_group)
-            if settings.gripper_enabled:
+            if settings.gripper_enabled and use_ros_gripper:
                 if joint_type is None:
                     from sensor_msgs.msg import JointState
                     joint_type=JointState
@@ -103,7 +103,7 @@ class _RosServiceTransport:
 
 
 def connect_doosan_backend(node,teaching,policy,settings,*,validate_path=None,allow_real_robot=False,
-                           service_types=None,callback_group=None,joint_type=None):
+                           service_types=None,callback_group=None,joint_type=None,gripper_controller=None):
     """Only explicit real enablement may create ROS clients/subscriptions.
 
     Unit tests pass a recording FakeNode and fake/native message classes only.
@@ -111,16 +111,22 @@ def connect_doosan_backend(node,teaching,policy,settings,*,validate_path=None,al
     """
     if allow_real_robot is not True:
         raise SelectionError(Code.STATE_UNKNOWN,"실제 ROS 드라이버 연결은 기본 비활성 상태입니다.")
-    settings.require_ready(teaching,policy,gripper=settings.gripper_enabled)
+    use_ros_gripper=gripper_controller is None
+    settings.require_ready(teaching,policy,gripper=settings.gripper_enabled and use_ros_gripper)
+    if gripper_controller is not None:
+        if settings.gripper_enabled is not True:
+            raise SelectionError(Code.STATE_UNKNOWN,"그리퍼 실행이 비활성 상태입니다.")
+        gripper_controller.require_ready()
     poses=teaching.require(tuple(e.name for e in teaching.entries))
     policy.workspace.validate(teaching,poses)
     if not callable(validate_path):raise SelectionError(Code.STATE_UNKNOWN,"실제 TF·IK·경로·권한 검사 연결이 필요합니다.")
     if callback_group is None:
         from rclpy.callback_groups import ReentrantCallbackGroup
         callback_group=ReentrantCallbackGroup()
-    types=driver_service_types(gripper=settings.gripper_enabled) if service_types is None else service_types
-    required=tuple(SERVICE_SUFFIXES)+(("gripper_command",) if settings.gripper_enabled else ())
+    types=driver_service_types(gripper=settings.gripper_enabled and use_ros_gripper) if service_types is None else service_types
+    required=tuple(SERVICE_SUFFIXES)+(("gripper_command",) if settings.gripper_enabled and use_ros_gripper else ())
     if not set(required) <= set(types):raise ValueError("필수 드라이버 서비스 타입이 누락되었습니다.")
     types={key:types[key] for key in required}
-    transport=_RosServiceTransport(node,settings,types,callback_group,joint_type=joint_type)
-    return DoosanRG2Backend(teaching,policy,settings,transport=transport,validate_path=validate_path)
+    transport=_RosServiceTransport(node,settings,types,callback_group,joint_type=joint_type,use_ros_gripper=use_ros_gripper)
+    return DoosanRG2Backend(teaching,policy,settings,transport=transport,validate_path=validate_path,
+                            gripper_controller=gripper_controller)

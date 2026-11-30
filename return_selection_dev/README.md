@@ -114,6 +114,13 @@ perception_node 조원은 최신 개별 물품 인식과 자세를 기존 Detect
 - [M0609/RG2 서비스 연결과 완료 확인](DOOSAN_DRIVER_GUIDE.md)
 - [고정 위치·서랍 동작 연결](ROBOT_CONNECTION_GUIDE.md)
 - [ROS 실행 노드 연결·가짜 서비스 통합 검증](ROBOT_EXECUTOR_GUIDE.md)
+- [Docker에서 RG2 V2 Modbus 집기·개방 연결](MODBUS_GRIPPER_GUIDE.md)
+
+RG2 V2의 Compute Box Modbus/TCP 집기·개방 연결을 추가했습니다. 조원 Docker 이미지의
+PyModbus 3.16.2를 그대로 사용하며, 기존 실행부의 `gripper_controller`에 선택적으로 연결합니다.
+팔은 기존 두산 ROS 서비스를 사용하고 그리퍼는 Modbus의 실제 폭·파지 상태를 확인합니다.
+`modbus_gripper.json`은 기본 비활성이며 실제 IP·unit ID·파지력·개방 폭은 미입력입니다.
+
 
 `robot_executor_node.py`에 기존 `/lockerbot/execute_robot_step` 액션 서버를 추가했습니다.
 요청은 같은 `ItemTransferExecutor.execute_goal()`로 전달하며, 기본 기동은 실행 비활성이고
@@ -145,7 +152,7 @@ python3 return_selection_dev/demo.py --scenario all
 bash return_selection_dev/run_tests.sh
 ```
 
-위 명령의 작업 경로는 `/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2`입니다. 다른 위치에서는 `demo.py`의 절대 경로를 사용해도 됩니다. 기본 JSON과 기존 저장 패키지 위치는 **실행 중인 demo.py의 실제 위치 기준**으로 정해지며, 셸의 현재 경로와 무관합니다. 다른 프로젝트의 저장 모듈이 이미 로드되어 있으면 오류로 중단합니다. 출력의 `config_path`, `reference_path`로 읽은 위치를 확인할 수 있습니다.
+위 명령의 작업 경로는 `/path/to`입니다. 다른 위치에서는 `demo.py`의 절대 경로를 사용해도 됩니다. 기본 JSON과 기존 저장 패키지 위치는 **실행 중인 demo.py의 실제 위치 기준**으로 정해지며, 셸의 현재 경로와 무관합니다. 다른 프로젝트의 저장 모듈이 이미 로드되어 있으면 오류로 중단합니다. 출력의 `config_path`, `reference_path`로 읽은 위치를 확인할 수 있습니다.
 
 ROS 설치·추가 pip 패키지 없이 Python 3.10 이상에서 기본 로직과 데모를 실행할 수 있습니다. 기존 `lockerbot/ws_cobot2/src/lockerbot_storage`는 현재 상대 위치에 있어야 합니다.
 
@@ -177,7 +184,7 @@ ROS 설치·추가 pip 패키지 없이 Python 3.10 이상에서 기본 로직�
 실제로 티칭한 position 3개와 단위 quaternion 4개를 입력하고 그 값을 확인한 항목만 taught=true로 표시합니다. taught는 사용자가 티칭 출처를 확인했다는 표시이며, 소프트웨어가 실제 측정의 정확성이나 충돌 가능성을 검증했다는 뜻은 아닙니다. 관측 45/60은 자세 이름으로, quaternion 배열에 45나 60을 직접 입력하는 것이 아닙니다. 카메라가 로봇팔에 장착된 경우에는 그 시야를 만드는 TCP 위치·자세를 티칭하며 카메라와 TCP 사이 보정은 별도입니다.
 
 ```bash
-cd "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd "/path/to/lockerbot/return_selection_dev"
 pwd -P
 python3 check_teaching.py
 python3 drawer_demo.py --scenario occluded_key --teaching-config robot_teaching.json
@@ -246,7 +253,7 @@ python3 check_doosan_driver.py
 `store_preview.py`와 `store_preview_config.json`은 특정 CV 모델·학습 클래스에 의존하지 않는 별도 수납 준비 단계입니다. 임시 트레이 관측과 빈 수납 위치를 받아 **본인 물품 확인 → 트레이 상태·집기 좌표 확인 → 1/2층의 확인된 빈 위치 배정 → 계획 출력**을 수행합니다. 이 단계는 실제 수납이나 STORE 결과 기록을 실행하지 않습니다.
 
 ```bash
-cd "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd "/path/to/lockerbot/return_selection_dev"
 pwd -P
 python3 store_preview.py --scenario store_two_levels
 python3 store_preview.py --scenario store_same_level
@@ -402,7 +409,7 @@ report = controller.run(plan, {}, now=datetime.now(timezone.utc))
 직접 수정할 때는 먼저 구현 폴더로 이동하고 경로를 확인합니다. 이 절의 명령은 이 폴더 기준입니다.
 
 ```bash
-cd -- "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd -- "/path/to/lockerbot/return_selection_dev"
 pwd -P
 python3 demo.py --list
 python3 demo.py --scenario go_out
@@ -699,7 +706,7 @@ JSON 데모의 순서는 최초 반환 → record_retries로 기록 복구 → r
 먼저 구현 폴더를 확인하고, 아직 없는 복구 폴더 이름으로 실행합니다.
 
 ```bash
-cd -- "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd -- "/path/to/lockerbot/return_selection_dev"
 pwd -P
 python3 demo.py --config example_user_config.json --scenario record_retry_success \
   --recovery-dir recovery_runs/restart_demo --stop-after-return

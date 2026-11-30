@@ -132,3 +132,23 @@ python3 return_selection_dev/main_executor_demo.py --scenario record_ack_lost --
 기록 복구가 끝나도 열린 서랍·미복원 물품이 남은 중단 작업을 자동 완료하거나 물리적으로 재개하지 않습니다.
 
 현재 검증은 가짜 환경 기준입니다. 기존 `robot_executor_node`의 ExecuteRobotStep 서버는 한 단계 요청을 받아 같은 물품 실행부로 연결하며, 메인은 내부 전체 작업 클래스입니다. 실제 작업관리·perception·빈 슬롯·TF/TCP·경로 검사 연결과 현장 검증은 후속 통합 대상입니다. 모든 배포 실행 설정은 비활성이며 실제 로봇을 움직이지 않았습니다.
+
+
+## RG2 V2 Modbus 집기·개방 연결
+
+`return_selection_dev/`에 Compute Box를 통한 RG2 V2 Modbus/TCP 제어를 추가했습니다.
+힘·폭 명령 뒤 실제 파지·개방 상태를 확인하고, 응답 유실 시 명령을 재전송하지 않습니다.
+기존 물품 실행부에 선택적으로 연결하며 목적지의 동일 물품 재인식과 결과 기록은 기존 흐름을 유지합니다.
+
+조원 이미지 `soeun0127/ros2-robot-dev:jazzy-rs`에 설치된 PyModbus 3.16.2를 그대로 사용합니다.
+배포 설정은 실행 비활성·실제 장비 값 미입력이며, 검증은 Docker 안의 가짜 장치로 수행합니다.
+실물 RG2 V1/V2·펌웨어 확인, 설치 보정과 파지력 검증은 현장 통합 시 필요합니다.
+
+```bash
+bash return_selection_dev/docker_modbus.sh pull
+bash return_selection_dev/docker_modbus.sh start
+bash return_selection_dev/docker_modbus.sh test
+bash return_selection_dev/docker_modbus.sh ros-test
+```
+
+세부 연결·설정·검증 범위는 [Modbus 그리퍼 안내](return_selection_dev/MODBUS_GRIPPER_GUIDE.md)를 참고하세요.

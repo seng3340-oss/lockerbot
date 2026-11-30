@@ -282,7 +282,7 @@ class ItemTransferExecutor:
     def _prepare(self, step):
         self.policy.require_ready()
         driver = self.driver
-        driver.settings.require_ready(driver.teaching, driver.policy, gripper=True)
+        driver.require_ready(gripper=True)
         for name in ("session_id", "task_id", "step_id", "operation", "user_id", "item_id",
                      "source_location", "target_location", "expected_updated_at"):
             require_text(getattr(step, name), name)
@@ -582,7 +582,12 @@ def connect_item_executor(node, teaching, connection_policy, driver_settings, tr
         raise SelectionError(Code.STATE_UNKNOWN, "영속 실행 기록·인식·TF·경로·목적지 확인 연결이 필요합니다.")
     if journal.blockers():
         raise SelectionError(Code.STATE_UNKNOWN, "미확정 동작·미저장 결과를 먼저 복구해야 합니다. 실제 연결을 차단합니다.")
-    driver_settings.require_ready(teaching, connection_policy, gripper=True)
+    gripper_controller = transport_options.get("gripper_controller")
+    driver_settings.require_ready(teaching, connection_policy, gripper=gripper_controller is None)
+    if gripper_controller is not None:
+        if driver_settings.gripper_enabled is not True:
+            raise SelectionError(Code.STATE_UNKNOWN, "그리퍼 실행이 비활성 상태입니다.")
+        gripper_controller.require_ready()
     from .ros_driver_transport import connect_doosan_backend
     driver = connect_doosan_backend(node, teaching, connection_policy, driver_settings,
                                    validate_path=validate_path, allow_real_robot=True, **transport_options)

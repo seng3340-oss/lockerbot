@@ -177,23 +177,35 @@ class GripperSample:
 
 
 class DoosanRG2Backend:
-    def __init__(self,teaching,policy,settings,*,transport=None,validate_path=None,clock=time.monotonic,sleep=time.sleep):
+    def __init__(self,teaching,policy,settings,*,transport=None,validate_path=None,clock=time.monotonic,sleep=time.sleep,
+                 gripper_controller=None):
         self.teaching,self.policy,self.settings=teaching,policy,settings
         self.base_frame,self.tcp_frame=settings.base_frame,settings.tcp_frame
         self.transport,self.validate_path,self.clock,self.sleep=transport,validate_path,clock,sleep
         self._faulted=False;self._completed={};self._lock=threading.Lock()
         self._command_attempted=False
+        self.gripper_controller=gripper_controller
+
+    def require_ready(self, *, gripper=False):
+        self.settings.require_ready(self.teaching,self.policy,
+                                    gripper=gripper and self.gripper_controller is None)
+        if gripper and self.gripper_controller is not None:
+            if self.settings.gripper_enabled is not True:
+                raise SelectionError(Code.STATE_UNKNOWN,"그리퍼 실행이 비활성 상태입니다.")
+            self.gripper_controller.require_ready()
 
     def commands(self,step):
         for field in ("session_id","task_id","step_id"):require_text(getattr(step,field,None),field)
         if (type(step.timeout_seconds) not in (int,float) or not math.isfinite(step.timeout_seconds)
                 or step.timeout_seconds <= 0):raise SelectionError(Code.INVALID_REQUEST,"유한한 양수 timeout이 필요합니다.")
         if step.operation in ("OPEN_DRAWER","CLOSE_DRAWER"):require_text(step.user_id,"user_id")
-        self.settings.require_ready(self.teaching,self.policy,gripper=step.operation in ("OPEN_DRAWER","CLOSE_DRAWER"))
+        self.require_ready(gripper=step.operation in ("OPEN_DRAWER","CLOSE_DRAWER"))
         if step.operation=="MOVE_NAMED_POSE":
             expected=self.teaching.require((step.named_pose,))
             commands=(DriverCommand("MOVE_LINE",expected[0]),)
         elif step.operation in ("OPEN_DRAWER","CLOSE_DRAWER"):
+            if self.gripper_controller is not None:
+                self._modbus_close_width(self.settings.close_command)
             expected=self.teaching.drawer_poses(step.target_location,opening=step.operation=="OPEN_DRAWER")
             start,grasp,end,retreat=expected
             distance=math.dist(grasp.position,end.position)
@@ -234,6 +246,9 @@ class DoosanRG2Backend:
         return value
 
     def _grip(self,deadline):
+        if self.gripper_controller is not None:
+            status=self.gripper_controller.read_status(self._remaining(deadline))
+            return status.busy,status.grip_detected
         s=self.settings
         busy=self._digital(s.busy_index,deadline)==s.busy_active_value
         grip=self._digital(s.grip_index,deadline)==s.grip_active_value
@@ -245,7 +260,8 @@ class DoosanRG2Backend:
             if self._faulted:raise SelectionError(Code.STATE_UNKNOWN,"이전 드라이버 실행 결과를 실물에서 확인해야 합니다.")
             commands=self.commands(step)
             if not callable(self.validate_path):raise SelectionError(Code.STATE_UNKNOWN,"실제 TF·IK·경로·권한 검사 연결이 필요합니다.")
-            if step.operation in ("OPEN_DRAWER","CLOSE_DRAWER") and not callable(getattr(self.transport,"gripper_sample",None)):
+            if (step.operation in ("OPEN_DRAWER","CLOSE_DRAWER") and self.gripper_controller is None
+                    and not callable(getattr(self.transport,"gripper_sample",None))):
                 raise SelectionError(Code.STATE_UNKNOWN,"실제 RG2 관절 피드백 연결이 필요합니다.")
             result=self.validate_path(step,commands)
             if not isinstance(result,OperationStatus) or not result.success:
@@ -292,6 +308,9 @@ class DoosanRG2Backend:
             self.sleep(min(s.poll_seconds,self._remaining(deadline)))
 
     def _sample(self,since,deadline):
+        if self.gripper_controller is not None:
+            # Direct measured width/status. Do not invent a joint angle or digital input.
+            return self.gripper_controller.read_status(self._remaining(deadline))
         sample=self.transport.gripper_sample(since,min(self._remaining(deadline),self.settings.service_timeout_seconds))
         now=self.clock()
         if (not isinstance(sample,GripperSample) or type(sample.position) not in (int,float)
@@ -301,7 +320,31 @@ class DoosanRG2Backend:
             raise RuntimeError("새로운 RG2 관절 피드백이 필요합니다.")
         return sample
 
+    @staticmethod
+    def _modbus_close_width(command):
+        if command == "c":
+            return 0.
+        if (isinstance(command,str) and command.isdecimal() and str(int(command))==command
+                and 0 <= int(command) <= 1100):
+            return int(command)/10
+        raise SelectionError(Code.INVALID_REQUEST,"RG2 집기 폭은 c 또는 0~1100의 0.1mm 정수 문자열이어야 합니다.")
+
     def _gripper(self,close,deadline,*,close_command=None):
+        if self.gripper_controller is not None:
+            def check_state():
+                state=self._call("get_robot_state",{},deadline)
+                if state.robot_state != 1:
+                    raise RuntimeError("그리퍼 대기 중 로봇이 STANDBY 상태를 벗어났습니다.")
+            controller=self.gripper_controller
+            if close:
+                command=self.settings.close_command if close_command is None else close_command
+                width=self._modbus_close_width(command)
+                self._command_attempted=True
+                controller.grip(width,timeout=self._remaining(deadline),check_state=check_state)
+            else:
+                self._command_attempted=True
+                controller.release(timeout=self._remaining(deadline),check_state=check_state)
+            return
         busy,_=self._grip(deadline)
         if busy:raise RuntimeError("RG2가 이미 동작 중입니다.")
         since=self.clock()

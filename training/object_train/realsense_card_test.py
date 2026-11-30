@@ -5,9 +5,23 @@
  realsense_card_test.py : 학습한 카드 세그 모델(best.pt)을 RealSense로 실시간 테스트
 ==============================================================================
 
+[먼 물체 = 배경]  (--max-distance, 기본 1.0 m)
+  카드 마스크 안쪽 깊이 중앙값이 이 거리보다 멀면 "배경"으로 보고 검출에서 뺍니다.
+  --mask-far 를 켜면 추론 전에 먼 픽셀을 회색으로 지워서 모델이 아예 못 보게 할 수도 있어요.
+  화면에는 먼 영역이 어둡게 보여서 어디까지가 "배경"인지 바로 확인할 수 있습니다.
+
+[가려져서 둘로 쪼개진 카드 합치기]  (--merge-gap, 기본 40 px)
+  손 등에 가려 카드 하나가 마스크 두 개로 나오면, 같은 클래스이고
+    - 두 박스 사이 틈이 --merge-gap 픽셀 이하이고
+    - (깊이가 있으면) 두 조각의 깊이 차이가 --merge-depth(기본 3cm) 이하이고
+    - 합친 크기가 실제 카드(86x54mm)보다 많이 크지 않으면 (--merge-max-scale, 기본 1.3배)
+  하나의 카드로 합칩니다. 거리 필터와 연속 검출 확인보다 먼저 합쳐요. --merge-gap -1 = 끔.
+
 [오검출 완화]
   --conf 기본 0.70, --confirm-frames 기본 3입니다.
   같은 클래스와 위치가 연속 검출된 경우에 표시합니다.
+  추론은 --track-conf(기본 0.5)로 받고, 표시하려면 한 번이라도 --conf 이상이어야 해요.
+  → 0.68 / 0.72 를 오가는 카드도 카운트가 끊기지 않습니다. 1프레임 누락(--max-miss)도 봐줍니다.
   오래 유지되는 고신뢰도 오검출은 학습 데이터 보완이 필요합니다.
 
 [하는 일]
@@ -143,12 +157,14 @@ def analyze_mask(mask: np.ndarray, conf: float, box_xyxy, depth_m: np.ndarray | 
     cnts, _ = cv2.findContours(m8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not cnts:
         return None
-    cnt = max(cnts, key=cv2.contourArea)             # 조각이 여러 개면 제일 큰 것만
-    area = int(cv2.contourArea(cnt))
+    # 조각이 여러 개(합쳐진 카드)여도 전부 쓰도록, 모든 윤곽점의 볼록 껍질로 사각형을 구합니다.
+    # (조각이 하나면 예전처럼 그 윤곽 하나의 minAreaRect 와 같아요)
+    area = int(sum(cv2.contourArea(c) for c in cnts))
     if area < 50:
         return None
+    hull = cv2.convexHull(np.vstack(cnts))
 
-    rect = cv2.minAreaRect(cnt)
+    rect = cv2.minAreaRect(hull)
     ang, long_px, short_px = rect_long_side_angle(rect)
     (cu, cv_), _, _ = rect
     info = CardInfo(
@@ -211,7 +227,7 @@ class RealSenseSource:
     """컬러(bgr8) + 컬러에 정렬된 깊이. read() → (color_bgr, depth_m 또는 None)"""
     name = "RealSense"
 
-    def __init__(self, width=1280, height=720, fps=30, serial=None):
+    def __init__(self, width=1280, height=720, fps=30, serial=None, hole_fill=2):
         import pyrealsense2 as rs                     # 없으면 ImportError → 웹캠으로 넘어감
         self.rs = rs
         ctx = rs.context()
@@ -227,8 +243,10 @@ class RealSenseSource:
         dev = prof.get_device()
         self.depth_scale = dev.first_depth_sensor().get_depth_scale()   # z16 값 * scale = m
         self.align = rs.align(rs.stream.color)        # 깊이를 컬러 화면 픽셀에 맞춤
-        # 깊이 구멍을 조금 메워 주는 필터 (카드처럼 반짝이는 면에서 도움 됨)
-        self.hole_fill = rs.hole_filling_filter(1)
+        # 깊이 구멍 메우기: 2 = "주변에서 가장 가까운 값"으로 채움.
+        # (1 = 가장 먼 값은 카드 반사 구멍을 배경 깊이로 채워서 Z가 뒤로 밀리고,
+        #  먼 물체 필터에서 카드가 배경으로 잘못 빠질 수 있어요)
+        self.hole_fill = rs.hole_filling_filter(hole_fill) if hole_fill is not None else None
         ci = prof.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
         self.intr = Intrinsics(ci.fx, ci.fy, ci.ppx, ci.ppy)
         print(f"[RealSense] {dev.get_info(rs.camera_info.name)} "
@@ -245,7 +263,8 @@ class RealSenseSource:
         color = np.asanyarray(c.get_data()).copy()
         depth = None
         if d:
-            d = self.hole_fill.process(d)
+            if self.hole_fill is not None:
+                d = self.hole_fill.process(d)
             depth = np.asanyarray(d.get_data()).astype(np.float32) * self.depth_scale
         return color, depth
 
@@ -291,7 +310,8 @@ def open_source(args):
     s = args.source
     if s in ("auto", "realsense"):
         try:
-            return RealSenseSource(args.width, args.height, args.fps, args.serial)
+            return RealSenseSource(args.width, args.height, args.fps, args.serial,
+                                   None if args.hole_fill < 0 else args.hole_fill)
         except Exception as e:
             if s == "realsense":
                 sys.exit(f"[오류] RealSense를 열지 못했어요: {e}\n"
@@ -307,42 +327,167 @@ def open_source(args):
 # =============================================================================
 # 4. 모델 추론 → CardInfo 목록
 # =============================================================================
+def far_mask(depth, max_distance):
+    """깊이가 잡혔고(>0) max_distance 보다 먼 픽셀 = True. 구멍(0)은 '모름'이라 False."""
+    if depth is None or max_distance is None or max_distance <= 0:
+        return None
+    return depth > max_distance
+
+
+def blank_far(frame, far, fill=114):
+    """먼 픽셀을 회색(YOLO 레터박스 색 114)으로 칠한 사본. 모델이 배경을 아예 못 보게 할 때."""
+    out = frame.copy()
+    out[far] = fill
+    return out
+
+
+def is_far(card: CardInfo, args) -> bool:
+    """
+    카드가 '배경(먼 물체)'인지 판단.
+      - 깊이 중앙값이 --max-distance 보다 멀면 → 배경
+      - 깊이를 못 잰 카드는 --drop-no-depth 일 때만 버림 (기본은 남겨 두고 'depth X' 표시)
+    """
+    if args.max_distance is None or args.max_distance <= 0:
+        return False
+    if card.depth_m is None:
+        return args.drop_no_depth
+    return card.depth_m > args.max_distance
+
+
+CARD_SIZE_M = (0.086, 0.054)      # 실제 카드 크기 (긴 변, 짧은 변)
+
+
+def box_gap(a, b) -> float:
+    """두 박스 [x1,y1,x2,y2] 사이 빈틈(픽셀). 겹치거나 맞닿으면 0."""
+    dx = max(0.0, max(a[0], b[0]) - min(a[2], b[2]))
+    dy = max(0.0, max(a[1], b[1]) - min(a[3], b[3]))
+    return math.hypot(dx, dy)
+
+
+def mask_median_depth(mask, depth, depth_min, depth_max):
+    """마스크 안 유효 깊이의 중앙값 (m). 못 재면 None."""
+    if depth is None:
+        return None
+    z = depth[mask > 0]
+    z = z[(z > depth_min) & (z < depth_max)]
+    return float(np.median(z)) if z.size >= 20 else None
+
+
+def merged_size_ok(mask, z, intr, max_scale):
+    """
+    합친 마스크가 진짜 카드 크기 근처인지 확인 (서로 다른 카드 두 장을 합치지 않도록).
+    깊이/내부 파라미터가 없으면 크기를 알 수 없어서 통과시킵니다 (틈 조건만 사용).
+    """
+    if z is None or intr is None:
+        return True
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    _, long_px, short_px = rect_long_side_angle(cv2.minAreaRect(cv2.convexHull(np.vstack(cnts))))
+    f = 0.5 * (intr.fx + intr.fy)
+    long_m, short_m = long_px * z / f, short_px * z / f
+    return long_m <= CARD_SIZE_M[0] * max_scale and short_m <= CARD_SIZE_M[1] * max_scale
+
+
+def merge_split_detections(dets, depth, intr, args):
+    """
+    dets: [{"mask","conf","box","cls","polys","z"}...]
+    같은 클래스 + 가까운 박스 + 비슷한 깊이 + 합쳐도 카드 크기 → 하나로 합칩니다.
+    합칠 게 없어질 때까지 반복 (3조각으로 쪼개진 경우도 처리).
+    """
+    if args.merge_gap < 0:
+        return dets
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(dets)):
+            for j in range(i + 1, len(dets)):
+                a, b = dets[i], dets[j]
+                if a["cls"] != b["cls"] or box_gap(a["box"], b["box"]) > args.merge_gap:
+                    continue
+                if a["z"] is not None and b["z"] is not None and abs(a["z"] - b["z"]) > args.merge_depth:
+                    continue                          # 깊이가 다르면 다른 물체 (앞뒤로 겹친 카드 등)
+                m = np.maximum(a["mask"], b["mask"])
+                z = mask_median_depth(m, depth, args.depth_min, args.depth_max)
+                if not merged_size_ok(m, z, intr, args.merge_max_scale):
+                    continue                          # 합치면 카드보다 너무 큼 → 카드 두 장
+                dets[i] = {
+                    "mask": m,
+                    "conf": max(a["conf"], b["conf"]),
+                    "box": [min(a["box"][0], b["box"][0]), min(a["box"][1], b["box"][1]),
+                            max(a["box"][2], b["box"][2]), max(a["box"][3], b["box"][3])],
+                    "cls": a["cls"],
+                    "polys": a["polys"] + b["polys"],
+                    "z": z,
+                }
+                del dets[j]
+                merged = True
+                break
+            if merged:
+                break
+    return dets
+
+
 def run_model(model, frame, args, depth, intr):
     """
     YOLO 세그 추론. 마스크는 masks.xy (원본 크기 폴리곤)로 다시 칠해서 씁니다.
     → imgsz / 레터박스와 상관없이 항상 원본 프레임 크기와 맞아요.
+    반환: (가까운 후보들, 먼 거리라서 뺀 후보 수, res)
     """
-    res = model.predict(frame, conf=args.conf, iou=args.iou, imgsz=args.imgsz,
+    infer_img = frame
+    if args.mask_far and depth is not None:
+        far = far_mask(depth, args.max_distance)
+        if far is not None:
+            infer_img = blank_far(frame, far)
+    res = model.predict(infer_img, conf=min(args.track_conf, args.conf), iou=args.iou, imgsz=args.imgsz,
                         device=args.device, max_det=args.max_det, verbose=False)[0]
     cards = []
+    n_far = 0
     if res.boxes is None or len(res.boxes) == 0 or res.masks is None:
-        return cards, res
+        return cards, n_far, res
     h, w = frame.shape[:2]
     confs = res.boxes.conf.cpu().numpy()
     boxes = res.boxes.xyxy.cpu().numpy()
     cls_ids = res.boxes.cls.cpu().numpy().astype(int) if hasattr(res.boxes, "cls") else [0] * len(confs)
     names = getattr(model, "names", None) or {0: "soeun_card"}
+    # 1) 검출마다 마스크 만들기
+    dets = []
     for poly, conf, box, ci in zip(res.masks.xy, confs, boxes, cls_ids):
         if poly is None or len(poly) < 3:
             continue
         mask = np.zeros((h, w), np.uint8)
         cv2.fillPoly(mask, [np.round(poly).astype(np.int32)], 1)
-        info = analyze_mask(mask, conf, box, depth, intr, args.depth_min, args.depth_max)
+        dets.append({"mask": mask, "conf": float(conf), "box": [float(x) for x in box], "cls": int(ci),
+                     "polys": [poly], "z": mask_median_depth(mask, depth, args.depth_min, args.depth_max)})
+    # 2) 가려져서 쪼개진 같은 카드 합치기 (거리 필터 / 연속 확인보다 먼저)
+    dets = merge_split_detections(dets, depth, intr, args)
+    # 3) 분석 + 거리 필터
+    for d in dets:
+        ci = d["cls"]
+        info = analyze_mask(d["mask"], d["conf"], d["box"], depth, intr, args.depth_min, args.depth_max)
         if info is not None:
-            info.extra["poly"] = poly
+            info.extra["polys"] = d["polys"]
+            info.extra["merged_from"] = len(d["polys"])
             info.extra["name"] = names.get(int(ci), str(ci)) if isinstance(names, dict) else str(ci)
+            if is_far(info, args):
+                n_far += 1                            # 멀리 있는 물체 → 배경 취급, 후보에서 뺌
+                continue
             cards.append(info)
     cards.sort(key=lambda c: -c.conf)                 # conf 높은 순 (#0 이 잡을 후보)
-    return cards, res
+    return cards, n_far, res
 
 
 class DetectionConfirmation:
-    """같은 클래스와 겹치는 박스가 연속 검출된 경우에 화면에 표시합니다."""
+    """
+    같은 클래스와 겹치는 박스가 연속 검출된 경우에 화면에 표시합니다.
+      - required_frames 번 연속(누락 max_miss 프레임까지 허용) 잡혀야 하고,
+      - 그동안 conf 가 한 번이라도 show_conf 이상이어야 표시합니다.
+    """
 
-    def __init__(self, required_frames: int, match_iou: float):
+    def __init__(self, required_frames: int, match_iou: float, show_conf: float, max_miss: int = 1):
         self.required_frames = required_frames
         self.match_iou = match_iou
-        self.previous = []
+        self.show_conf = show_conf
+        self.max_miss = max_miss
+        self.tracks = []          # dict(card, hits, misses, peak)
 
     @staticmethod
     def box_iou(first, second):
@@ -357,31 +502,36 @@ class DetectionConfirmation:
         return intersection / union if union > 0 else 0.0
 
     def update(self, candidates):
-        current = []
+        new_tracks = []
         confirmed = []
         used = set()
-        # 이전 박스 하나는 현재 후보 하나에만 연결합니다.
-        for candidate in sorted(candidates, key=lambda item: -item.conf):
-            name = candidate.extra["name"]
-            best_index = None
-            best_overlap = self.match_iou
-            for index, (previous, _) in enumerate(self.previous):
-                if index in used or previous.extra["name"] != name:
+        # 이전 트랙 하나는 현재 후보 하나에만 연결합니다 (conf 높은 후보부터).
+        for cand in sorted(candidates, key=lambda c: -c.conf):
+            name = cand.extra["name"]
+            best_i, best_iou = None, self.match_iou
+            for i, tr in enumerate(self.tracks):
+                if i in used or tr["card"].extra["name"] != name:
                     continue
-                overlap = self.box_iou(candidate.box_xyxy, previous.box_xyxy)
-                if overlap >= best_overlap:
-                    best_overlap = overlap
-                    best_index = index
-            hits = 1
-            if best_index is not None:
-                used.add(best_index)
-                hits = min(self.required_frames, self.previous[best_index][1] + 1)
-            current.append((candidate, hits))
-            candidate.extra["confirmation_frames"] = hits
-            if hits >= self.required_frames:
-                confirmed.append(candidate)
-        # 검출이 한 프레임이라도 끊기면 다음 검출에서 횟수를 다시 셉니다.
-        self.previous = current
+                ov = self.box_iou(cand.box_xyxy, tr["card"].box_xyxy)
+                if ov >= best_iou:
+                    best_i, best_iou = i, ov
+            if best_i is None:
+                tr = {"card": cand, "hits": 1, "misses": 0, "peak": cand.conf}
+            else:
+                used.add(best_i)
+                old = self.tracks[best_i]
+                tr = {"card": cand, "hits": min(self.required_frames, old["hits"] + 1),
+                      "misses": 0, "peak": max(old["peak"], cand.conf)}
+            new_tracks.append(tr)
+            cand.extra["confirmation_frames"] = tr["hits"]
+            cand.extra["peak_conf"] = tr["peak"]
+            if tr["hits"] >= self.required_frames and tr["peak"] >= self.show_conf:
+                confirmed.append(cand)
+        # 이번 프레임에 못 찾은 트랙은 max_miss 프레임까지 기억 (화면엔 안 그림)
+        for i, tr in enumerate(self.tracks):
+            if i not in used and tr["misses"] < self.max_miss:
+                new_tracks.append({**tr, "misses": tr["misses"] + 1})
+        self.tracks = new_tracks
         return confirmed
 
 
@@ -398,11 +548,11 @@ def put_text(img, text, org, scale=0.55, color=(255, 255, 255)):
 
 
 def draw(frame, cards, show_mask=True, intr=None):
-    out = frame.copy()
+    out = frame.copy()        # 배경(먼 영역)은 어둡게
     if show_mask and cards:
         overlay = out.copy()
         for i, c in enumerate(cards):
-            cv2.fillPoly(overlay, [np.round(c.extra["poly"]).astype(np.int32)], COLORS[i % len(COLORS)])
+            cv2.fillPoly(overlay, [np.round(p).astype(np.int32) for p in c.extra["polys"]], COLORS[i % len(COLORS)])
         out = cv2.addWeighted(overlay, 0.4, out, 0.6, 0)
 
     for i, c in enumerate(cards):
@@ -418,28 +568,17 @@ def draw(frame, cards, show_mask=True, intr=None):
         tip = (int(cu + L * math.cos(a)), int(cv_ + L * math.sin(a)))
         cv2.arrowedLine(out, (int(cu), int(cv_)), tip, (0, 0, 255), 2, tipLength=0.15)
         # 법선 방향을 화면에 투영해서 그림 (기울기 확인용)
-        if c.normal is not None and c.xyz_m is not None and intr is not None:
-            X, Y, Z = c.xyz_m
-            n = np.array(c.normal) * 0.05                                  # 5cm 길이
-            P = np.array([X, Y, Z]) + n
-            if P[2] > 0.01:
-                pu = intr.fx * P[0] / P[2] + intr.ppx
-                pv = intr.fy * P[1] / P[2] + intr.ppy
-                cv2.arrowedLine(out, (int(cu), int(cv_)), (int(pu), int(pv)), (255, 255, 0), 2, tipLength=0.2)
+        # if c.normal is not None and c.xyz_m is not None and intr is not None:
+        #     X, Y, Z = c.xyz_m
+        #     n = np.array(c.normal) * 0.05                                  # 5cm 길이
+        #     P = np.array([X, Y, Z]) + n
+        #     if P[2] > 0.01:
+        #         pu = intr.fx * P[0] / P[2] + intr.ppx
+        #         pv = intr.fy * P[1] / P[2] + intr.ppy
+        #         cv2.arrowedLine(out, (int(cu), int(cv_)), (int(pu), int(pv)), (255, 255, 0), 2, tipLength=0.2)
 
-        lines = [f"#{i} {c.extra.get('name', 'card')} {c.conf:.2f}  rot {c.angle_deg:+.1f}deg"]
-        if c.xyz_m is not None:
-            X, Y, Z = c.xyz_m
-            lines.append(f"XYZ {X*100:+.1f} {Y*100:+.1f} {Z*100:.1f} cm")
-            extra = f"size {c.size_m[0]*100:.1f}x{c.size_m[1]*100:.1f}cm"
-            if c.tilt_deg is not None:
-                extra += f"  tilt {c.tilt_deg:.0f}deg"
-            lines.append(extra)
-        elif c.valid_depth_ratio is not None:
-            lines.append(f"depth X (valid {c.valid_depth_ratio*100:.0f}%)")
-        ty = max(20, y1 - 8 - 20 * (len(lines) - 1))
-        for j, t in enumerate(lines):
-            put_text(out, t, (x1, ty + 20 * j), color=col)
+        label = f"{c.extra.get('name', 'card')} {c.conf:.2f}"
+        put_text(out, label, (x1, max(20, y1 - 8)), color=col)
     return out
 
 
@@ -457,6 +596,8 @@ def card_to_json(c: CardInfo):
     d.pop("extra", None)
     d["name"] = c.extra.get("name", "unknown")
     d["confirmation_frames"] = c.extra.get("confirmation_frames", 1)
+    d["peak_conf"] = c.extra.get("peak_conf", c.conf)
+    d["merged_from"] = c.extra.get("merged_from", 1)
     return d
 
 
@@ -465,13 +606,30 @@ def card_to_json(c: CardInfo):
 # =============================================================================
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="best.pt 카드 세그 모델 RealSense 실시간 테스트")
-    p.add_argument("--weights", default="runs/segment/dummy_object/weights/best.pt", help="학습한 모델 (.pt)")
+    p.add_argument("--weights", default="runs/segment/card/weights/best.pt", help="학습한 모델 (.pt)")
     # 0.70은 현장 사진을 보며 조정할 시작값입니다.
-    p.add_argument("--conf", type=float, default=0.70, help="모델 예측 신뢰도 하한 (0~1)")
+    p.add_argument("--conf", type=float, default=0.70, help="표시하려면 한 번은 넘어야 하는 신뢰도 (0~1)")
+    p.add_argument("--track-conf", type=float, default=0.50,
+                   help="추론에서 받는 최소 신뢰도. 연속 카운트는 이 값 기준이라 --conf 근처에서 깜빡여도 안 끊겨요")
     p.add_argument("--confirm-frames", type=int, default=3,
                    help="화면 표시까지 필요한 같은 물체의 연속 검출 횟수 (1이면 즉시 표시)")
+    p.add_argument("--max-miss", type=int, default=1, help="연속 검출 중 봐줄 누락 프레임 수")
     p.add_argument("--match-iou", type=float, default=0.4,
                    help="같은 클래스 박스를 연결할 최소 IoU (0 초과~1)")
+    p.add_argument("--merge-gap", type=float, default=40,
+                   help="같은 클래스 두 박스 사이 틈이 이 픽셀 이하면 한 카드로 합침. -1 = 끔")
+    p.add_argument("--merge-depth", type=float, default=0.03,
+                   help="합칠 때 허용하는 두 조각의 깊이 차이 (m)")
+    p.add_argument("--merge-max-scale", type=float, default=1.3,
+                   help="합친 크기가 실제 카드(86x54mm)의 이 배수보다 크면 안 합침")
+    p.add_argument("--max-distance", type=float, default=1.0,
+                   help="이보다 먼 물체(m)는 배경으로 보고 검출 안 함. 0 = 끔")
+    p.add_argument("--mask-far", action="store_true",
+                   help="추론 전에 --max-distance 보다 먼 픽셀을 회색으로 지움 (모델이 배경을 아예 못 봄)")
+    p.add_argument("--drop-no-depth", action="store_true",
+                   help="깊이를 못 잰 검출도 버림 (기본: 남겨 두고 'depth X' 표시)")
+    p.add_argument("--hole-fill", type=int, default=2, choices=[-1, 0, 1, 2],
+                   help="RealSense 깊이 구멍 메우기: 2=가까운 값(기본), 1=먼 값, 0=왼쪽 값, -1=끔")
     p.add_argument("--iou", type=float, default=0.5, help="NMS IoU")
     p.add_argument("--imgsz", type=int, default=640, help="추론 크기 (학습 때와 같게, 기본 640)")
     p.add_argument("--max-det", type=int, default=10)
@@ -490,10 +648,12 @@ def parse_args(argv=None):
     p.add_argument("--no-show", action="store_true", help="창 없이 실행 (원격/테스트용)")
     p.add_argument("--max-frames", type=int, default=0, help="이 프레임 수 후 종료 (0 = 무한)")
     args = p.parse_args(argv)
-    if not 0 <= args.conf <= 1 or not 0 < args.match_iou <= 1:
-        p.error("--conf는 0~1이고 --match-iou는 0 초과~1이어야 합니다.")
-    if args.confirm_frames < 1:
-        p.error("--confirm-frames는 1 이상이어야 합니다.")
+    if not 0 <= args.conf <= 1 or not 0 <= args.track_conf <= 1 or not 0 < args.match_iou <= 1:
+        p.error("--conf, --track-conf는 0~1이고 --match-iou는 0 초과~1이어야 합니다.")
+    if args.confirm_frames < 1 or args.max_miss < 0:
+        p.error("--confirm-frames는 1 이상, --max-miss는 0 이상이어야 합니다.")
+    if args.max_distance > 0 and args.max_distance <= args.depth_min:
+        p.error("--max-distance는 --depth-min 보다 커야 합니다.")
     return args
 
 
@@ -509,18 +669,23 @@ def main(argv=None):
 
     src = open_source(args)
     # 사진 파일은 한 장의 결과를 즉시 표시합니다.
-    required_frames = 1 if isinstance(src, OpenCVSource) and src.image is not None else args.confirm_frames
-    confirmation = DetectionConfirmation(required_frames, args.match_iou)
+    is_image = isinstance(src, OpenCVSource) and src.image is not None
+    required_frames = 1 if is_image else args.confirm_frames
+    confirmation = DetectionConfirmation(required_frames, args.match_iou, args.conf, args.max_miss)
     intr = getattr(src, "intr", None)
     print(f"[카메라] {src.name}  (깊이 {'있음' if intr is not None else '없음 → 3D 좌표 표시 안 함'})")
     print("[키] q/ESC 종료 · s 저장 · d 깊이화면 · m 마스크 · p 일시정지")
+    dist_txt = (f"{args.max_distance:.2f} m 이내만 ({'먼 픽셀 지우고 추론' if args.mask_far else '검출 후 거리로 거름'})"
+                if args.max_distance > 0 and intr is not None else "거리 필터 없음 (깊이 없음 또는 0)")
+    print(f"[검출 조건] conf >= {args.conf:.2f} (추적 {min(args.track_conf, args.conf):.2f}) | "
+          f"연속 {required_frames}프레임 | {dist_txt}")
 
-    print(f"[검출 조건] conf >= {args.conf:.2f} | 연속 {required_frames}프레임")
     save_dir = Path(args.save_dir)
     show_depth, show_mask, paused = False, True, False
     t_prev, fps_ema, t_print, n = time.time(), 0.0, 0.0, 0
     frame = depth = vis = None
     cards = []
+    n_far = 0
     try:
         while True:
             if not paused or frame is None:
@@ -528,7 +693,7 @@ def main(argv=None):
                 if frame is None:
                     print("[알림] 더 이상 프레임이 없어요. 종료합니다.")
                     break
-                candidates, _ = run_model(model, frame, args, depth, intr)
+                candidates, n_far, _ = run_model(model, frame, args, depth, intr)
                 cards = confirmation.update(candidates)
                 n += 1
 
@@ -537,8 +702,12 @@ def main(argv=None):
                 t_prev = now
                 fps_ema = (1 / dt) if fps_ema == 0 else 0.9 * fps_ema + 0.1 * (1 / max(dt, 1e-6))
 
+                far = far_mask(depth, args.max_distance)
                 vis = draw(frame, cards, show_mask, intr)
-                put_text(vis, f"{src.name}  {fps_ema:.1f} FPS  cards {len(cards)}", (10, 25), 0.65, (0, 255, 0))
+                hud = f"{src.name}  {fps_ema:.1f} FPS  cards {len(cards)}"
+                if far is not None:
+                    hud += f"  | >{args.max_distance:.2f}m = background (skipped {n_far})"
+                put_text(vis, hud, (10, 25), 0.65, (0, 255, 0))
                 if show_depth and depth is not None:
                     dv = depth_colormap(depth)
                     vis = np.hstack([vis, cv2.resize(dv, (vis.shape[1], vis.shape[0]))])
@@ -546,7 +715,8 @@ def main(argv=None):
                 if args.print_every > 0 and now - t_print >= args.print_every:
                     t_print = now
                     for i, c in enumerate(cards):
-                        s = f"  #{i} {c.extra.get('name', 'unknown')} conf {c.conf:.2f} rot {c.angle_deg:+6.1f}° center_px ({c.center_px[0]:.0f},{c.center_px[1]:.0f})"
+                        mf = c.extra.get("merged_from", 1)
+                        s = f"  #{i} {c.extra.get('name', 'unknown')}{f' (merged {mf})' if mf > 1 else ''} conf {c.conf:.2f} rot {c.angle_deg:+6.1f}° center_px ({c.center_px[0]:.0f},{c.center_px[1]:.0f})"
                         if c.xyz_m is not None:
                             s += f"  XYZ[m] ({c.xyz_m[0]:+.3f}, {c.xyz_m[1]:+.3f}, {c.xyz_m[2]:.3f})"
                             if c.tilt_deg is not None:
@@ -567,13 +737,16 @@ def main(argv=None):
                 paused = not paused
             elif key == ord("s"):
                 save_dir.mkdir(parents=True, exist_ok=True)
-                stamp = time.strftime("%Y%m%d_%H%M%S")
+                # 밀리초까지 붙여서 같은 초에 두 번 눌러도 안 덮어씀
+                stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
                 cv2.imwrite(str(save_dir / f"{stamp}_raw.jpg"), frame)
                 cv2.imwrite(str(save_dir / f"{stamp}_vis.jpg"), vis)
                 if depth is not None:
                     np.save(save_dir / f"{stamp}_depth_m.npy", depth.astype(np.float32))
                 with open(save_dir / f"{stamp}.json", "w", encoding="utf-8") as f:
                     json.dump({"intrinsics": asdict(intr) if intr else None,
+                               "max_distance_m": args.max_distance,
+                               "skipped_far": n_far,
                                "cards": [card_to_json(c) for c in cards]}, f, ensure_ascii=False, indent=2)
                 print(f"[저장] {save_dir}/{stamp}_*  (카드 {len(cards)}개)")
 

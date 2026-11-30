@@ -1,0 +1,6 @@
+numpy
+opencv-python>=4.8
+pillow             # 화면에 한글 이름 그리기
+onnxruntime        # 모델 실행 (NVIDIA GPU면 onnxruntime-gpu 로 바꾸면 빨라짐)
+insightface        # RetinaFace 검출 + ArcFace 인식 (buffalo_l, 처음 실행 때 자동 다운로드)
+pyrealsense2       # D435i 직접 제어 (웹캠/사진만 쓸 거면 없어도 됨)

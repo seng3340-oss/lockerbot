@@ -14,7 +14,7 @@
 
 ## 현재 실행부 연결 API
 
-`GuardedRobotConnection(teaching, policy, backend=...)`를 실제 robot_executor 측에서 생성한다. backend를 생략하거나 실행 활성화가 false이면 실행하지 않는다. 현재 저장소에는 M0609/RG2 드라이버 자료가 있지만, 공통 ExecuteRobotStep 실행 노드는 별도 구현 대상으로 남아 있다. 따라서 이 모듈이 자동으로 실물 드라이버를 기동하지 않는다. M0609/RG2의 구체적인 ROS 서비스 연결부는 doosan_driver.py와 ros_driver_transport.py에 추가했으며, DOOSAN_DRIVER_GUIDE.md에서 연결 방법을 설명한다.
+`GuardedRobotConnection(teaching, policy, backend=...)`를 실제 robot_executor 측에서 생성한다. backend를 생략하거나 실행 활성화가 false이면 실행하지 않는다. 기본 실행 비활성인 ExecuteRobotStep 실행 노드는 [ROBOT_EXECUTOR_GUIDE.md](ROBOT_EXECUTOR_GUIDE.md)에 설명했다. 실행 노드는 하나의 ItemTransferExecutor를 통해 고정 동작도 전달한다. 이 모듈이 자동으로 실물 드라이버를 기동하지 않는다. M0609/RG2의 구체적인 ROS 서비스 연결부는 doosan_driver.py와 ros_driver_transport.py에 추가했으며, DOOSAN_DRIVER_GUIDE.md에서 연결 방법을 설명한다.
 
 backend에는 다음 연결이 필요하다.
 
@@ -63,6 +63,8 @@ STORE_ITEM/RETURN_ITEM/TEMP_MOVE_ITEM/RESTORE_ITEM은 이 고정 단계 연결�
 같은 인스턴스에서는 동일 step_id의 재전송을 다시 실행하지 않으며, 동일 ID의 내용 변경은 EVENT_CONFLICT다. 실행 중 다른 요청은 BUSY로 차단한다. 실행 실패·예외·응답 유실·완료 지연이 생기면 후속 동작과 새 요청을 보류하며 자동 재실행·자동 원복을 하지 않는다.
 
 이 정적 단계 연결부의 ID 캐시와 오류 잠금은 메모리 범위다. 프로세스 재시작 후에는 실물 상태와 이전 명령 완료 여부를 실행 노드/드라이버에서 확인해야 한다. 새 인스턴스를 만들었다고 복구가 끝난 것으로 판단하지 않는다. 기존 반환 결과의 파일 기반 기록 복구 기능은 별도로 유지된다.
+
+새 ROS 실행 노드가 사용하는 ItemTransferExecutor는 이 정적 연결부 바깥에서 같은 TransferJournal에 고정 단계 시작/완료를 저장한다. 해당 진입점을 사용하면 재시작 후 완료 결과를 재현하고 중단·미확정 동작을 차단한다. 위 예시처럼 GuardedRobotConnection만 직접 호출하면 이 영속 보호가 없으므로 통합 서버에서 우회하지 않는다.
 
 ## 로봇을 움직이지 않는 검증
 

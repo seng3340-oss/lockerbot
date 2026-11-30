@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>lockerbot_return_selection</name>
+  <version>0.1.0</version>
+  <description>Guarded item transfer and disabled-by-default ExecuteRobotStep server</description>
+  <maintainer email="seng3340@users.noreply.github.com">lockerbot team</maintainer>
+  <license>UNLICENSED</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>lockerbot_interfaces</exec_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>

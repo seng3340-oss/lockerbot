@@ -67,3 +67,68 @@ M0609/RG2 서비스 호출 코드와 기존 `ExecuteRobotStep`/`ItemResult` 연�
 | [고정 자세·서랍 연결 안내](return_selection_dev/ROBOT_CONNECTION_GUIDE.md) | 티칭 좌표와 서랍 개폐 실행 조건 |
 
 ROS 2 Jazzy에서 `bash return_selection_dev/run_tests.sh --ros`를 실행하면 원본 인터페이스를 /tmp에 복사해 메시지 타입까지 검증합니다. 실제 로봇 드라이버는 시작하지 않습니다. 설정 검사 도구의 기본 `STATE_UNKNOWN`·종료 코드 1은 미입력·실행 비활성 상태를 정상 차단한 결과입니다.
+
+## 메인 executor로 전체 작업 관리하기
+
+외출·퇴근·수납의 순서와 실패 처리를 `MainExecutor` 한곳에서 관리하도록 정리했습니다. 메인이 “무엇을 어떤 순서로 할지” 정하고, 각 단계에서 기존 선정·관측 검사·서랍 개폐·물품 이동·결과 기록 함수를 호출합니다.
+
+### 전체 구조와 파일 역할
+
+```text
+작업관리자가 전달한 요청 + 인증된 사용자 세션
+  → MainExecutor.execute_full_task()
+      ├─ execute_go_out()       외출
+      ├─ execute_check_out()    퇴근
+      └─ execute_store()        수납
+  → 업무별 steps 목록 → 단계 함수(_do_*)
+  → 기존 ItemTransferExecutor → 드라이버 호출·도달/파지/적치 확인
+  → 물품별 결과 + 전체 작업 결과
+```
+
+| 파일 | 담당 역할 |
+| --- | --- |
+| [main_executor.py](return_selection_dev/lockerbot_return_selection/main_executor.py) | 전체 순서·조건 분기·현재 단계·복원 대기·성공/실패 관리 |
+| [workflow_history.py](return_selection_dev/lockerbot_return_selection/workflow_history.py) | 전체 작업의 중단·재접수 이력 보존 |
+| [main_executor_demo.py](return_selection_dev/main_executor_demo.py) | 가짜 인식·로봇 서비스·테스트 DB로 전체 흐름 실행 |
+| [main_executor_demo.json](return_selection_dev/main_executor_demo.json) | 임시 사용자·물품·업무·가림·실패 조건 수정 |
+| [개발 README](return_selection_dev/README.md) | 함수 연결표, 출력 항목, 업무별 예시와 직접 테스트 |
+| [메인 executor 상세 안내](return_selection_dev/MAIN_EXECUTOR_GUIDE.md) | 단계별 동작·기존 실행부 연결·복구 범위·다음 수정 위치 |
+
+### 외출·퇴근·수납은 어떻게 진행하나요?
+
+- **외출**: 요청한 본인 물품 선정 → 해당 층 서랍 열기 → 탐색·반환 → 임시 이동 물품 복원 → 서랍 닫기. 출입증은 기본 보관합니다.
+- **퇴근**: 같은 반환 흐름에 출입증 필수 확인을 적용합니다. 출입증이 누락되면 다른 물품이 반환되어도 전체 성공으로 표시하지 않습니다.
+- **가림 처리**: 기본 → 45도 → 60도 관측을 먼저 확인합니다. 필요하면 확인된 위쪽 물품을 임시 이동하고 새 영상으로 다시 탐색합니다. 먼저 옮긴 물품은 원래 위치·자세로 역순 복원합니다.
+- **수납**: 트레이 물품 확인 → 필요한 층 서랍 열기 → 열린 서랍의 빈 슬롯 확인·계획 → 물품/슬롯 재확인 → 수납 → 서랍 닫기입니다.
+
+전체 순서를 바꾸려면 메인의 `execute_*`에 있는 `steps` 목록과 `_do_*` 단계 함수를 먼저 보면 됩니다. 실제 좌표 이동·그리퍼 제어·개별 동작 완료 확인은 기존 실행부가 담당합니다.
+
+### 로봇 없이 확인하는 명령
+
+저장소 최상위에서 실행합니다. 아래 명령은 가짜 환경만 생성하며 실제 장비에 연결하지 않습니다.
+
+```bash
+pwd -P
+python3 return_selection_dev/main_executor_demo.py --scenario go_out
+python3 return_selection_dev/main_executor_demo.py --scenario check_out
+python3 return_selection_dev/main_executor_demo.py --scenario store_level2
+python3 return_selection_dev/main_executor_demo.py --scenario occluded_return --replay
+python3 return_selection_dev/main_executor_demo.py --scenario record_ack_lost --replay --retry-records
+```
+
+`report.stages`는 전체 단계, `report.actions`는 호출한 동작·물품·위치·관측 자세입니다. `completed_item_ids`와 `unresolved_item_ids`는 성공 확인/미완료 대상을 구분합니다. `pending_record_event_ids`는 DB 저장 확인이 필요한 결과이고, `replay_additional_motion_count`는 재시작 재접수 때 추가 이동이 있었는지 보여줍니다.
+
+### 중복 방지와 복구
+
+| 상황 | 처리 |
+| --- | --- |
+| 같은 작업 ID 재전송 | 보존한 결과만 반환하고 재이동·재기록하지 않음 |
+| 같은 ID로 요청 내용 변경 | EVENT_CONFLICT로 거절 |
+| 일부 일반 소지품 반환 성공 | 새 반환 요청에서 성공한 물품을 기존 선정 정책으로 제외 |
+| 물품 반환 후 DB 저장 실패 | 이벤트 ID·결과·시각·이전 DB 버전을 보존해 기록만 재시도 |
+| 중간 종료·파지/위치 불확실 | 전체 흐름을 자동 재실행하지 않고 새 작업 차단 |
+| 임시 이동 물품 미복원 | 복원 대기를 보존하고 해당 층 서랍 닫기 차단 |
+
+기록 복구가 끝나도 열린 서랍·미복원 물품이 남은 중단 작업을 자동 완료하거나 물리적으로 재개하지 않습니다.
+
+현재 검증은 가짜 환경 기준입니다. 기존 `robot_executor_node`의 ExecuteRobotStep 서버는 한 단계 요청을 받아 같은 물품 실행부로 연결하며, 메인은 내부 전체 작업 클래스입니다. 실제 작업관리·perception·빈 슬롯·TF/TCP·경로 검사 연결과 현장 검증은 후속 통합 대상입니다. 모든 배포 실행 설정은 비활성이며 실제 로봇을 움직이지 않았습니다.

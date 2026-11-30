@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "users": [
+    {
+      "user_id": "employee-101",
+      "name": "강승묵 테스트"
+    },
+    {
+      "user_id": "employee-202",
+      "name": "다른 사용자"
+    }
+  ],
+  "items": [
+    {
+      "item_id": "key-101",
+      "owner_id": "employee-101",
+      "name": "차키",
+      "kind": "BELONGING",
+      "status": "ON_TRAY",
+      "location": "tray:1"
+    },
+    {
+      "item_id": "wallet-101",
+      "owner_id": "employee-101",
+      "name": "지갑",
+      "kind": "BELONGING",
+      "status": "ON_TRAY",
+      "location": "tray:1"
+    },
+    {
+      "item_id": "other-key",
+      "owner_id": "employee-202",
+      "name": "다른 사용자 차키",
+      "kind": "BELONGING",
+      "status": "ON_TRAY",
+      "location": "tray:1"
+    }
+  ],
+  "slots": [
+    {
+      "slot_id": "level1-A",
+      "location_id": "drawer:main:level:1",
+      "frame_id": "mock_robot_base",
+      "position": [
+        0.2,
+        0.1,
+        0.15
+      ],
+      "orientation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "verified_empty": true,
+      "valid_for_seconds": 5
+    },
+    {
+      "slot_id": "level1-B",
+      "location_id": "drawer:main:level:1",
+      "frame_id": "mock_robot_base",
+      "position": [
+        0.35,
+        0.1,
+        0.15
+      ],
+      "orientation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "verified_empty": true,
+      "valid_for_seconds": 5
+    },
+    {
+      "slot_id": "level2-A",
+      "location_id": "drawer:main:level:2",
+      "frame_id": "mock_robot_base",
+      "position": [
+        0.2,
+        0.1,
+        0.3
+      ],
+      "orientation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "verified_empty": true,
+      "valid_for_seconds": 5
+    }
+  ],
+  "scenarios": {
+    "store_two_levels": {
+      "user_id": "employee-101",
+      "item_ids": [
+        "key-101",
+        "wallet-101"
+      ],
+      "preferred_levels": {
+        "key-101": 1,
+        "wallet-101": 2
+      }
+    },
+    "store_same_level": {
+      "user_id": "employee-101",
+      "item_ids": [
+        "key-101",
+        "wallet-101"
+      ],
+      "preferred_levels": {
+        "key-101": 1,
+        "wallet-101": 1
+      }
+    },
+    "missing_tray_item": {
+      "user_id": "employee-101",
+      "item_ids": [
+        "key-101",
+        "wallet-101"
+      ],
+      "mock_detection": {
+        "missing_item_ids": [
+          "wallet-101"
+        ]
+      }
+    },
+    "no_empty_slot": {
+      "user_id": "employee-101",
+      "item_ids": [
+        "key-101",
+        "wallet-101"
+      ],
+      "unavailable_slot_ids": [
+        "level1-A",
+        "level1-B",
+        "level2-A"
+      ]
+    },
+    "already_stored": {
+      "user_id": "employee-101",
+      "item_ids": [
+        "key-101",
+        "wallet-101"
+      ],
+      "item_overrides": {
+        "key-101": {
+          "status": "STORED",
+          "location": "drawer:main:level:1"
+        }
+      }
+    },
+    "wrong_owner": {
+      "user_id": "employee-101",
+      "item_ids": [
+        "other-key"
+      ]
+    }
+  }
+}

@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "default_scenario": "check_out",
+  "users": [
+    {
+      "user_id": "employee-001",
+      "name": "강승묵"
+    }
+  ],
+  "items": [
+    {
+      "item_id": "badge-001",
+      "owner_id": "employee-001",
+      "name": "출입증",
+      "kind": "ACCESS_CARD",
+      "status": "STORED",
+      "location": "badge-slot:001"
+    },
+    {
+      "item_id": "key-001",
+      "owner_id": "employee-001",
+      "name": "차키",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:1"
+    },
+    {
+      "item_id": "wallet-001",
+      "owner_id": "employee-001",
+      "name": "지갑",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:1"
+    }
+  ],
+  "scenarios": {
+    "go_out": {
+      "description": "외출: 소지품 반환, 출입증 보관 유지",
+      "user_id": "employee-001",
+      "task_type": "GO_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": null
+      }
+    },
+    "go_out_with_card": {
+      "description": "외출: 출입증도 반환",
+      "user_id": "employee-001",
+      "task_type": "GO_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": true,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": null
+      }
+    },
+    "selected_items": {
+      "description": "외출: 차키만 선택",
+      "user_id": "employee-001",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-001"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": null
+      }
+    },
+    "check_out": {
+      "description": "퇴근: 출입증 필수 + 보관 소지품 반환",
+      "user_id": "employee-001",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": null
+      }
+    },
+    "no_items": {
+      "description": "외출: 물품 없음",
+      "user_id": "employee-001",
+      "task_type": "GO_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": null
+      },
+      "inventory_item_ids": []
+    },
+    "card_only": {
+      "description": "퇴근: 출입증만 보관 중",
+      "user_id": "employee-001",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": null
+      },
+      "inventory_item_ids": [
+        "badge-001"
+      ]
+    },
+    "missing_card": {
+      "description": "퇴근: 출입증 등록 정보 없음",
+      "user_id": "employee-001",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": null
+      },
+      "inventory_item_ids": [
+        "key-001",
+        "wallet-001"
+      ]
+    },
+    "unknown_item": {
+      "description": "외출: 위치 불명 소지품 포함",
+      "user_id": "employee-001",
+      "task_type": "GO_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": null
+      },
+      "additional_items": [
+        {
+          "item_id": "unknown-001",
+          "owner_id": "employee-001",
+          "name": "위치 불명 소지품",
+          "kind": "BELONGING",
+          "status": "UNKNOWN",
+          "location": null
+        }
+      ]
+    },
+    "missing_detection": {
+      "description": "외출: 인식에서 차키 누락",
+      "user_id": "employee-001",
+      "task_type": "GO_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [
+          "key-001"
+        ],
+        "failure_code": null
+      }
+    },
+    "cv_timeout": {
+      "description": "외출: 인식 시간 초과",
+      "user_id": "employee-001",
+      "task_type": "GO_OUT",
+      "include_item_ids": [],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "timeout_seconds": 30,
+      "session": {
+        "verified": true,
+        "expires_in_seconds": 300
+      },
+      "mock_detection": {
+        "missing_item_ids": [],
+        "failure_code": "TIMEOUT"
+      }
+    }
+  }
+}

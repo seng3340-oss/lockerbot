@@ -1,0 +1,270 @@
+{
+  "schema_version": 1,
+  "default_scenario": "key_only_out",
+  "users": [
+    {
+      "user_id": "employee-101",
+      "name": "강승묵 테스트"
+    }
+  ],
+  "items": [
+    {
+      "item_id": "badge-101",
+      "owner_id": "employee-101",
+      "name": "테스트 출입증",
+      "kind": "ACCESS_CARD",
+      "status": "STORED",
+      "location": "badge-slot:101"
+    },
+    {
+      "item_id": "key-101",
+      "owner_id": "employee-101",
+      "name": "테스트 차키",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:2"
+    },
+    {
+      "item_id": "wallet-101",
+      "owner_id": "employee-101",
+      "name": "테스트 지갑",
+      "kind": "BELONGING",
+      "status": "STORED",
+      "location": "drawer:2"
+    }
+  ],
+  "scenarios": {
+    "key_only_out": {
+      "description": "외출: 차키만 반환, 출입증과 지갑은 보관 유지",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {}
+      }
+    },
+    "key_and_card_home": {
+      "description": "퇴근: 차키와 필수 출입증 반환, 지갑은 선택에서 제외",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {}
+      }
+    },
+    "key_missing_out": {
+      "description": "외출: 차키를 반환 대상으로 선정했지만 임시 인식에서 찾지 못함",
+      "user_id": "employee-101",
+      "task_type": "GO_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_detection": {
+        "missing_item_ids": [
+          "key-101"
+        ],
+        "failure_code": null
+      },
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {}
+      }
+    },
+    "card_missing_home": {
+      "description": "퇴근: 차키는 찾았지만 필수 출입증을 임시 인식에서 찾지 못함",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_detection": {
+        "missing_item_ids": [
+          "badge-101"
+        ],
+        "failure_code": null
+      },
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {}
+      }
+    },
+    "return_partial_failure": {
+      "description": "퇴근: 인식은 모두 통과, 출입증 임시 반환 실패·차키 임시 반환 성공",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {
+          "badge-101": {
+            "outcome": "FAILED_UNCHANGED",
+            "reason": "임시 파지 실패: 출입증이 보관 위치에서 이동하지 않았음을 확인"
+          }
+        }
+      }
+    },
+    "return_retry_success": {
+      "description": "퇴근: 출입증 최초 실패 후 출입증만 재시도 성공; 차키 중복 반환 없음",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {
+          "badge-101": {
+            "outcome": "FAILED_UNCHANGED",
+            "reason": "임시 파지 실패: 출입증이 보관 위치에서 이동하지 않았음을 확인"
+          }
+        },
+        "retries": [
+          {
+            "retry_id": "retry-1",
+            "outcomes": {},
+            "mock_detection": {
+              "missing_item_ids": [],
+              "failure_code": null
+            }
+          }
+        ]
+      }
+    },
+    "return_retry_failure": {
+      "description": "퇴근: 출입증만 재시도했지만 다시 실패; 차키 성공 이력 유지",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {
+          "badge-101": {
+            "outcome": "FAILED_UNCHANGED",
+            "reason": "임시 파지 실패: 출입증이 보관 위치에서 이동하지 않았음을 확인"
+          }
+        },
+        "retries": [
+          {
+            "retry_id": "retry-1",
+            "outcomes": {
+              "badge-101": {
+                "outcome": "FAILED_UNCHANGED",
+                "reason": "재시도 파지 실패: 미이동 확인"
+              }
+            },
+            "mock_detection": {
+              "missing_item_ids": [],
+              "failure_code": null
+            }
+          }
+        ]
+      }
+    },
+    "record_retry_success": {
+      "description": "퇴근: 차키 반환 후 DB 저장 전 실패, 반환 없이 원본 기록만 재시도 성공",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {},
+        "record_failures": {
+          "key-101": {
+            "before_save": 1
+          }
+        },
+        "record_retries": [
+          {
+            "request_id": "save-1"
+          }
+        ]
+      }
+    },
+    "record_retry_ack_lost": {
+      "description": "퇴근: 차키 결과 저장 후 응답 유실, 원본 재전송으로 중복 이력 없이 확인",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {},
+        "record_failures": {
+          "key-101": {
+            "after_save": 1
+          }
+        },
+        "record_retries": [
+          {
+            "request_id": "save-1"
+          }
+        ]
+      }
+    },
+    "record_retry_still_fails": {
+      "description": "퇴근: DB 기록 재시도도 실패, 반환은 추가 실행하지 않고 미확인 유지",
+      "user_id": "employee-101",
+      "task_type": "CHECK_OUT",
+      "include_item_ids": [
+        "key-101"
+      ],
+      "exclude_item_ids": [],
+      "return_access_card": false,
+      "mock_execution": {
+        "enabled": true,
+        "target_location": "tray:1",
+        "outcomes": {},
+        "record_failures": {
+          "key-101": {
+            "before_save": 2
+          }
+        },
+        "record_retries": [
+          {
+            "request_id": "save-1"
+          }
+        ]
+      }
+    }
+  }
+}

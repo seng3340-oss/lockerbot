@@ -1,0 +1,126 @@
+"""Explicit ROS2 service transport. No import-time node/client/network actions.
+
+The caller must spin its node in a separate executor thread. Blocking callbacks
+must not share a mutually-exclusive callback group with these service clients.
+"""
+
+import math
+from numbers import Real
+import threading
+import time
+
+from .doosan_driver import DoosanRG2Backend, GripperSample
+from .selection import Code, SelectionError
+
+
+SERVICE_SUFFIXES={
+    "get_current_tcp":"tcp/get_current_tcp", "get_robot_state":"system/get_robot_state",
+    "check_motion":"motion/check_motion", "get_current_pose":"system/get_current_pose",
+    "move_line":"motion/move_line", "move_stop":"motion/move_stop",
+    "get_tool_digital_input":"io/get_tool_digital_input", "get_ctrl_box_digital_input":"io/get_ctrl_box_digital_input",
+}
+
+
+def driver_service_types(*,gripper):
+    # Imported only AFTER all explicit connection gates have passed.
+    from dsr_msgs2 import srv
+    types={key:getattr(srv,name) for key,name in (
+        ("get_current_tcp","GetCurrentTcp"),("get_robot_state","GetRobotState"),
+        ("check_motion","CheckMotion"),("get_current_pose","GetCurrentPose"),
+        ("move_line","MoveLine"),("move_stop","MoveStop"),
+        ("get_tool_digital_input","GetToolDigitalInput"),("get_ctrl_box_digital_input","GetCtrlBoxDigitalInput"))}
+    if gripper:
+        from onrobot_rg_msgs.srv import SetCommand
+        types["gripper_command"]=SetCommand
+    return types
+
+
+class _RosServiceTransport:
+    def __init__(self,node,settings,types,callback_group,*,joint_type=None,clock=time.monotonic):
+        self.node,self.settings,self.types,self.clock=node,settings,dict(types),clock
+        self.clients={};self.subscription=None
+        self._condition=threading.Condition();self._sample=None
+        try:
+            for key,service_type in self.types.items():
+                name=settings.gripper_service if key=="gripper_command" else settings.namespace+"/"+SERVICE_SUFFIXES[key]
+                self.clients[key]=node.create_client(service_type,name,callback_group=callback_group)
+            if settings.gripper_enabled:
+                if joint_type is None:
+                    from sensor_msgs.msg import JointState
+                    joint_type=JointState
+                self.subscription=node.create_subscription(joint_type,settings.gripper_topic,self._joint_state,10,
+                                                           callback_group=callback_group)
+        except Exception:
+            self.close();raise
+
+    def close(self):
+        if self.subscription is not None:
+            self.node.destroy_subscription(self.subscription);self.subscription=None
+        for client in self.clients.values():self.node.destroy_client(client)
+        self.clients.clear()
+
+    def _joint_state(self,message):
+        try:
+            if list(message.name).count(self.settings.joint_name) != 1:return
+            position=message.position[list(message.name).index(self.settings.joint_name)]
+            if isinstance(position,bool) or not isinstance(position,Real) or not math.isfinite(position):return
+            sample=GripperSample(float(position),self.clock())
+        except (AttributeError,IndexError,TypeError):return
+        with self._condition:
+            self._sample=sample;self._condition.notify_all()
+
+    def gripper_sample(self,since,timeout):
+        deadline=self.clock()+timeout
+        with self._condition:
+            while self._sample is None or self._sample.received_at < since:
+                remaining=deadline-self.clock()
+                if remaining <= 0:raise TimeoutError("새 RG2 관절 피드백 대기 시간 초과")
+                self._condition.wait(remaining)
+            return self._sample
+
+    def call(self,key,fields,timeout):
+        if type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0:
+            raise TimeoutError("서비스 호출 제한 시간이 없습니다.")
+        deadline=self.clock()+timeout
+        request=self.types[key].Request()
+        known=request.get_fields_and_field_types()
+        if not set(fields) <= set(known):raise ValueError("드라이버 요청에 알 수 없는 필드가 있습니다.")
+        for name,value in fields.items():setattr(request,name,value)
+        client=self.clients[key]
+        if not client.wait_for_service(timeout_sec=max(0.,deadline-self.clock())):
+            raise TimeoutError(f"서비스 대기 시간 초과: {key}")
+        if self.clock() >= deadline:raise TimeoutError(f"요청 전 제한 시간 초과: {key}")
+        future=client.call_async(request)
+        done=threading.Event();future.add_done_callback(lambda _:done.set())
+        if not done.wait(max(0.,deadline-self.clock())):
+            # Cancels the local wait only, NOT a physical motion. The backend
+            # requests MoveStop and latches uncertainty after a motion timeout.
+            future.cancel()
+            raise TimeoutError(f"서비스 응답 대기 시간 초과: {key}")
+        result=future.result()
+        if result is None:raise RuntimeError(f"빈 서비스 응답: {key}")
+        return result
+
+
+def connect_doosan_backend(node,teaching,policy,settings,*,validate_path=None,allow_real_robot=False,
+                           service_types=None,callback_group=None,joint_type=None):
+    """Only explicit real enablement may create ROS clients/subscriptions.
+
+    Unit tests pass a recording FakeNode and fake/native message classes only.
+    This factory never initializes/spins a node or launches any driver.
+    """
+    if allow_real_robot is not True:
+        raise SelectionError(Code.STATE_UNKNOWN,"실제 ROS 드라이버 연결은 기본 비활성 상태입니다.")
+    settings.require_ready(teaching,policy,gripper=settings.gripper_enabled)
+    poses=teaching.require(tuple(e.name for e in teaching.entries))
+    policy.workspace.validate(teaching,poses)
+    if not callable(validate_path):raise SelectionError(Code.STATE_UNKNOWN,"실제 TF·IK·경로·권한 검사 연결이 필요합니다.")
+    if callback_group is None:
+        from rclpy.callback_groups import ReentrantCallbackGroup
+        callback_group=ReentrantCallbackGroup()
+    types=driver_service_types(gripper=settings.gripper_enabled) if service_types is None else service_types
+    required=tuple(SERVICE_SUFFIXES)+(("gripper_command",) if settings.gripper_enabled else ())
+    if not set(required) <= set(types):raise ValueError("필수 드라이버 서비스 타입이 누락되었습니다.")
+    types={key:types[key] for key in required}
+    transport=_RosServiceTransport(node,settings,types,callback_group,joint_type=joint_type)
+    return DoosanRG2Backend(teaching,policy,settings,transport=transport,validate_path=validate_path)

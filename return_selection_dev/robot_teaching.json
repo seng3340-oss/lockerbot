@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "units": {
+    "position": "m",
+    "orientation": "quaternion_xyzw"
+  },
+  "base_frame": null,
+  "tcp_frame": null,
+  "drawers": {
+    "drawer:main:level:1": {
+      "handle": {
+        "closed_approach": null,
+        "closed_grasp": null,
+        "open_grasp": null,
+        "open_approach": null
+      },
+      "observation": {
+        "0": null,
+        "45": null,
+        "60": null
+      }
+    },
+    "drawer:main:level:2": {
+      "handle": {
+        "closed_approach": null,
+        "closed_grasp": null,
+        "open_grasp": null,
+        "open_approach": null
+      },
+      "observation": {
+        "0": null,
+        "45": null,
+        "60": null
+      }
+    }
+  },
+  "stations": {
+    "tray:1": {
+      "approach": null,
+      "place": null,
+      "retreat": null
+    },
+    "buffer:1": {
+      "approach": null,
+      "place": null,
+      "retreat": null
+    }
+  }
+}

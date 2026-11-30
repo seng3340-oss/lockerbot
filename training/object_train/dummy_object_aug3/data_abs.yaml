@@ -1,4 +1,4 @@
-path: /home/ms-03/lockerbot/training/object_train/dummy_object_aug3
+path: /root/lockerbot/training/object_train/dummy_object_aug3
 train: train/images
 val: valid/images
 test: test/images

@@ -1,0 +1,54 @@
+# perception_node ROS 파라미터. 경로는 컨테이너 안 경로로 바꿔 주세요.
+perception_node:
+  ros__parameters:
+    camera_source: realsense          # realsense | mock | image:/path/to/test.jpg
+    camera_width: 1280
+    camera_height: 720
+    camera_fps: 30
+    camera_frame_id: camera_color_optical_frame
+    publish_preview: true             # FACE 중 /lockerbot/camera/image_raw 발행
+
+    # 실시간 영상 (rqt_image_view /lockerbot/perception/debug_image)
+    publish_debug: true
+    debug_topic: /lockerbot/perception/debug_image
+    preview_fps: 15.0
+    show_window: false                # true = OpenCV 창도 띄움 (DISPLAY 필요)
+    idle_detect: card                 # 쉴 때 미리보기 모델: card | item | face | none
+    debug_hold_sec: 1.0               # 액션 끝난 뒤 결과 그림 유지 시간
+
+    device: ""                        # "" 자동, "0" GPU, "cpu"
+    imgsz: 640
+    max_distance: 1.0                 # 이보다 먼 검출은 배경 (m)
+
+    card_backend: yolo_seg            # yolo_seg | mock
+    card_weights: /root/lockerbot/training/card_train/runs/segment/team_card/weights/best.pt
+    card_conf: 0.70
+    card_track_conf: 0.50
+
+    item_backend: yolo_seg            # yolo_seg | yolo_world | mock
+    item_weights: /root/lockerbot/training/object_train/runs/segment/dummy_object/weights/best.pt
+    item_conf: 0.50
+    item_track_conf: 0.35
+    world_weights: yolov8s-worldv2.pt
+    world_prompts_file: ""
+
+    face_backend: insightface         # insightface | sface | mock
+    face_db_path: /root/lockerbot/training/face_recognition_test/face_db_insightface.npz
+    face_threshold: -1.0              # -1 = face_test.py 기본 (insightface 0.40)
+    face_margin: 0.05
+
+    identities_file: /root/lockerbot/ws_cobot2/src/lockerbot_perception/config/identities.yaml
+    storage_db_path: ""               # 예: ~/.local/share/lockerbot/records.sqlite3 (읽기 전용 조회)
+
+    confirm_frames: 3                 # 같은 물체가 연속 3프레임 잡혀야 인정
+    scan_frames: 8                    # SCAN_TRAY 관측 프레임 수
+    face_confirm_frames: 5
+    max_observe_sec: 10.0             # timeout 이 길어도 이만큼만 관측
+    observation_valid_sec: 5.0        # valid_until = 관측 시각 + 이 값
+    max_tilt_deg: 35.0
+    min_valid_depth_ratio: 0.5
+    card_size_tol: 0.35
+    grasp_min_depth: 0.15
+    grasp_max_depth: 1.0
+    min_fill_ratio: 0.85              # 마스크/사각형 비율이 이보다 낮으면 occluded
+    preload_models: true

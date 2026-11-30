@@ -1,0 +1,30 @@
+# 인식 결과 → DB ID 연결표. 실제 user_id / item_id 로 바꿔 주세요. (예시 값)
+users:
+  - user_id: U_HOJIN
+    display_name: 호진
+    face_name: hojin            # face_test.py enroll 할 때 쓴 이름
+    badge_label: hojin_card     # 카드 세그 모델 클래스명
+  - user_id: U_JIHWAN
+    display_name: 지환
+    face_name: jihwan
+    badge_label: jihwan_card
+  - user_id: U_SEUNGMUK
+    display_name: 승묵
+    face_name: seungmuk
+    badge_label: seungmuk_card
+  - user_id: U_SOEUN
+    display_name: 소은
+    face_name: soeun
+    badge_label: soeun_card
+
+# FIND_ITEMS: DB 개별 물품 ID → 검출 라벨 (YOLO 클래스명). 여기 먼저 찾고,
+items:
+  ITEM_HOJIN_CARKEY: car_key
+  ITEM_HOJIN_LIPBALM: lip_balm
+
+# 없으면 storage_db_path 의 items.name 으로 찾아서 아래 표로 라벨을 정합니다.
+name_labels:
+  차키: car_key
+  립밤: lip_balm
+  사탕통: candy_can
+  이어폰: ear_phone_case

@@ -60,7 +60,27 @@ bash sessions.sh inspect
 
 확인해 전달할 내용은 **B의 정상 출력 한 줄과 D의 출력 전체**다. C에서 영상이 보이는지도 확인한다.
 
-### 조회 오류가 다시 나면
+### 자세 조회·카메라·한글 표시가 실패하면
+
+같은 실행을 반복하기 전에 D에서 다음을 실행한다.
+
+```bash
+bash sessions.sh diagnose
+```
+
+드라이버 실행 여부, D435i USB, 화면 인증, 로봇 IP 경로를 읽는다. A가 이미 실행 중이면 같은 컨테이너의 **읽기 서비스 5개만** 호출해 발견 실패와 응답 실패를 구분한다. 드라이버를 자동 시작하거나 서보·이동·DO 명령을 보내지 않는다. 결과는 `transfer_runs/staged-logs/diagnose.log`에도 저장한다.
+
+한글 표시만 먼저 확인하려면 다음을 사용한다. 카메라나 로봇에 연결하지 않고 검사 창을 열었다가 닫는다.
+
+```bash
+bash sessions.sh camera --display-check
+```
+
+현재 노트북의 한국어 시스템 글꼴을 Docker에 읽기 전용으로 연결한다. 새 창에서는 한국어 글꼴을 명시적으로 선택한다. 한국어 글꼴 자체가 없는 다른 노트북은 Docker 안에서만 `bash cv_realsense_test/run.sh build-window`를 실행해 글꼴 포함 이미지를 만든다.
+
+카메라 시작·프레임 수신·오류·종료 상태는 `cv_realsense_test/output/window/camera_runtime_status.json`에 남는다. `--display-check` 성공은 실제 영상 수신 성공을 의미하지 않는다. 장치가 없으면 학습 모델을 불러오기 전에 한국어 오류를 표시하고, 오류가 난 창을 닫으면 종료 코드 1을 반환한다.
+
+### 기존 로그 확인
 
 A를 새로 여러 번 띄우지 말고 오류 메시지와 아래 로그를 확인한다.
 

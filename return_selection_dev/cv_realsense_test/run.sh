@@ -72,12 +72,18 @@ case "$TASK_CV_MODE" in
       mkdir -p "$TASK_CV_ROOT/output/window"
       mkdir -p "$TASK_CV_ROOT/../terminal_runtime/output"
       TASK_CV_LAUNCH_MODE=()
+      TASK_CV_FONT_MOUNTS=()
+      if [[ -d /usr/share/fonts ]]; then
+        TASK_CV_FONT_MOUNTS+=(--mount type=bind,source=/usr/share/fonts,target=/usr/local/share/fonts/lockerbot-host,readonly)
+      fi
       if [[ "${LOCKERBOT_CV_DETACH:-0}" == 1 ]]; then
         TASK_CV_LAUNCH_MODE=(--detach --name "$TASK_CV_WINDOW_CONTAINER")
       fi
       exec docker run --rm --init --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=512m \
         "${TASK_CV_LAUNCH_MODE[@]}" \
         --cap-drop ALL --user "$(id -u):$(id -g)" --env HOME=/tmp --env DISPLAY \
+        --env LANG=C.UTF-8 --env LC_ALL=C.UTF-8 --env PYTHONIOENCODING=utf-8 \
+        "${TASK_CV_FONT_MOUNTS[@]}" \
         --env XAUTHORITY=/run/lockerbot.Xauthority \
         --mount type=bind,source=/tmp/.X11-unix,target=/tmp/.X11-unix,readonly \
         --mount "type=bind,source=$TASK_CV_AUTH,target=/run/lockerbot.Xauthority,readonly" \

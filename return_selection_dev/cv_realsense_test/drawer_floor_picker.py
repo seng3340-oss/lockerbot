@@ -92,6 +92,8 @@ def main():
     settings = json.loads((Path(__file__).parent/'camera_robot_geometry.json').read_text())
     original = Image.fromarray(packet['color_bgr'][:, :, ::-1])
     root = tk.Tk(); root.title(f'Lockerbot - drawer {args.level} floor')
+    from ui_fonts import configure_korean_fonts
+    configure_korean_fonts(root)
     frozen_report = json.loads(str(packet['report_json']))
     tk.Label(root, text='FROZEN '+frozen_report['observed_at']+'\nfront-left -> front-right -> back-right -> back-left\n'
                        'Click FLOOR corners inside walls. No robot motion.').pack()

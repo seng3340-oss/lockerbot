@@ -5,6 +5,7 @@ must not share a mutually-exclusive callback group with these service clients.
 """
 
 import math
+import os
 from numbers import Real
 import threading
 import time
@@ -120,6 +121,23 @@ class _RosServiceTransport:
                 if remaining <= 0:raise TimeoutError("새 OnRobot 폭·파지 상태 대기 시간 초과")
                 self._condition.wait(remaining)
 
+    def timeout_message(self, key, phase):
+        suffix = {**SERVICE_SUFFIXES, **DIGITAL_OUTPUT_SUFFIXES}.get(key, key)
+        name = getattr(self.clients[key], 'srv_name', self.settings.namespace+'/'+suffix)
+        return (f'서비스 {phase} 시간 초과: {key}; 경로={name}; '
+                f'ROS_DOMAIN_ID={os.getenv("ROS_DOMAIN_ID", "0")}; '
+                f'RMW={os.getenv("RMW_IMPLEMENTATION", "기본값")}. '
+                'sessions.sh diagnose로 드라이버·서비스 발견·응답 단계를 확인하세요.')
+
+    def wait_for_services(self, keys, timeout=8.):
+        """최초 조회 서비스 발견만 기다린다. 요청 전송·재실행은 하지 않는다."""
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('서비스 발견 대기 시간은 양수여야 합니다.')
+        deadline = self.clock()+timeout
+        for key in keys:
+            if not self.clients[key].wait_for_service(timeout_sec=max(0., deadline-self.clock())):
+                raise TimeoutError(self.timeout_message(key, '발견 대기'))
+
     def call(self,key,fields,timeout):
         if type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0:
             raise TimeoutError("서비스 호출 제한 시간이 없습니다.")
@@ -130,7 +148,7 @@ class _RosServiceTransport:
         for name,value in fields.items():setattr(request,name,value)
         client=self.clients[key]
         if not client.wait_for_service(timeout_sec=max(0.,deadline-self.clock())):
-            raise TimeoutError(f"서비스 대기 시간 초과: {key}")
+            raise TimeoutError(self.timeout_message(key, '발견 대기'))
         if self.clock() >= deadline:raise TimeoutError(f"요청 전 제한 시간 초과: {key}")
         future=client.call_async(request)
         done=threading.Event();future.add_done_callback(lambda _:done.set())
@@ -138,7 +156,7 @@ class _RosServiceTransport:
             # Cancels the local wait only, NOT a physical motion. The backend
             # requests MoveStop and latches uncertainty after a motion timeout.
             future.cancel()
-            raise TimeoutError(f"서비스 응답 대기 시간 초과: {key}")
+            raise TimeoutError(self.timeout_message(key, '응답 대기'))
         result=future.result()
         if result is None:raise RuntimeError(f"빈 서비스 응답: {key}")
         return result

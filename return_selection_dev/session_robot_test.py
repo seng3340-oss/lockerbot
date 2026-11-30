@@ -332,6 +332,9 @@ def main():
         with robot(config) as driver:
             trial = CVTrialSession(folder, config, driver, confirm, cv=cv) if cv_mode else TrialSession(folder, config, driver, confirm)
             if args.command == 'watch':
+                print('실제 자세 조회 서비스 발견을 기다립니다. 이동·그리퍼 요청은 보내지 않습니다.', flush=True)
+                driver.transport.wait_for_services(('get_current_tcp', 'get_robot_state', 'check_motion',
+                                                     'get_current_pose', 'get_flange_pose'), timeout=8.)
                 samples = deque(maxlen=150)
                 output = ROOT / 'terminal_runtime/output/robot_pose_history.json'
                 last_print = 0.

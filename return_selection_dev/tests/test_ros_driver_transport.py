@@ -157,6 +157,20 @@ class RosDriverTransportTests(unittest.TestCase):
         with self.assertRaises(ValueError):backend.transport.call("move_line",{"unknown":1},.01)
         self.assertEqual([],self.node.requests)
 
+    def test_startup_discovery_wait_sends_no_requests(self):
+        backend=self.connect()
+        backend.transport.wait_for_services(('get_current_tcp','get_robot_state'),timeout=.1)
+        self.assertEqual([],self.node.requests)
+
+    def test_discovery_error_identifies_phase_and_full_service_path(self):
+        backend=self.connect()
+        self.node.unavailable_key='get_current_tcp'
+        with self.assertRaisesRegex(TimeoutError, '발견 대기.*get_current_tcp') as caught:
+            backend.transport.wait_for_services(('get_current_tcp',),timeout=.1)
+        self.assertIn(self.settings.namespace+'/tcp/get_current_tcp',str(caught.exception))
+        self.assertIn('ROS_DOMAIN_ID=',str(caught.exception))
+        self.assertEqual([],self.node.requests)
+
     def test_joint_feedback_requires_correct_joint_and_new_receipt(self):
         backend=self.connect();callback=self.node.subscription[1]
         callback(SimpleNamespace(name=["wrong"],position=[0.]))

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import queue
 import signal
+import sys
 import threading
 import time
 import tkinter as tk
@@ -11,9 +12,11 @@ from tkinter import ttk
 
 from object_probe import analyze, camera_devices, verified_weights
 from geometry_preview import preview
+from camera_runtime import CameraRuntime, camera_error_message
+from ui_fonts import configure_korean_fonts
 
 
-def capture(args, messages, stop):
+def capture(args, messages, stop, runtime):
     """All camera/inference work stays off Tk's main thread."""
     pipeline = None
     started = False
@@ -32,12 +35,13 @@ def capture(args, messages, stop):
         import cv2
         import numpy as np
         import pyrealsense2 as rs
+        device = camera_devices(rs, args.serial)
+        publish(('status', 'D435i 인식 완료. 학습 모델을 불러오고 있습니다.'))
         import torch
         from ultralytics import YOLO
         cv2.setNumThreads(1)
         torch.set_num_threads(2)
         torch.set_num_interop_threads(1)
-        device = camera_devices(rs, args.serial)
         model = YOLO(str(verified_weights()))
         geometry_settings=json.loads((Path(__file__).parent/'camera_robot_geometry.json').read_text())
         pipeline, config = rs.pipeline(), rs.config()
@@ -141,14 +145,20 @@ def capture(args, messages, stop):
                 temporary.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
                 temporary.replace(args.output/'latest_status.json')
                 last_saved = time.monotonic()
+                runtime.update('running', '실제 D435i 영상 수신 중', frame=index, serial=device['serial'])
             if index == 0:
-                print('Live RealSense frame received; native window running; robot motion disabled.',flush=True)
+                print('실제 D435i 영상 수신 시작. 카메라 창은 로봇 명령을 보내지 않습니다.',flush=True)
             publish(('frame', cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB), report))
             index += 1
     except Exception as exc:
         if not stop.is_set():
-            publish(('error', str(exc)))
-            print('Camera window error:', exc, flush=True)
+            message = camera_error_message(exc)
+            try:
+                runtime.update('error', message)
+            except OSError as log_error:
+                print('카메라 오류 상태 파일 저장 실패: ' + str(log_error), flush=True)
+            publish(('error', message))
+            print('카메라 오류: ' + message, flush=True)
     finally:
         if started:
             pipeline.stop()
@@ -168,11 +178,19 @@ def main():
     if not 0 < args.conf <= 1 or not 0 < args.depth_min < args.depth_max:
         parser.error('Invalid confidence or depth range')
     from PIL import Image, ImageTk
-    root = tk.Tk()
+    root = None
+    try:
+        root = tk.Tk()
+        family = configure_korean_fonts(root)
+    except (tk.TclError, RuntimeError) as exc:
+        if root is not None:
+            root.destroy()
+        print('카메라 창 준비 실패: ' + str(exc), file=sys.stderr, flush=True)
+        return 2
     root.title('Lockerbot - 소지품 CV 카메라')
     root.minsize(660, 650)
     label_names={'car_key':'차 키','candy_can':'사탕통','ear_phone_case':'이어폰 케이스','lip_balm':'립밤'}
-    ttk.Label(root, text='RealSense / '+label_names[args.label], font=('sans',16)).pack(pady=8)
+    ttk.Label(root, text='RealSense / '+label_names[args.label], font=(family,16)).pack(pady=8)
     ttk.Label(root, text='인식·깊이 미리보기 / 실제 로봇 이동은 단계 실행 터미널에서 요청합니다.').pack()
     canvas = ttk.Label(root)
     canvas.pack(padx=10, pady=10)
@@ -184,11 +202,13 @@ def main():
         canvas.configure(image=canvas.image)
         status.set('화면 표시 검사 / 카메라·로봇에 연결하지 않습니다.')
         root.update()
-        print('Standalone Tk window / ImageTk: PASS; no camera/robot access',flush=True)
+        print('한국어 화면·ImageTk 표시 검사 통과. 카메라·로봇 연결 없음.',flush=True)
         root.destroy()
         return 0
+    runtime = CameraRuntime(args.output)
+    runtime.update('starting', '카메라 장치와 학습 모델을 확인 중입니다.')
     stop, messages = threading.Event(), queue.Queue(maxsize=1)
-    worker = threading.Thread(target=capture, args=(args,messages,stop), daemon=False)
+    worker = threading.Thread(target=capture, args=(args,messages,stop,runtime), daemon=False)
     closing = False
 
     def close():
@@ -197,6 +217,7 @@ def main():
             return
         closing = True
         stop.set()
+        runtime.update('closing', '카메라 종료 대기 중')
         status.set('카메라를 종료하고 있습니다.')
 
         def finish():
@@ -212,7 +233,9 @@ def main():
             return
         try:
             message = messages.get_nowait()
-            if message[0] == 'error':
+            if message[0] == 'status':
+                status.set(message[1])
+            elif message[0] == 'error':
                 status.set('카메라 오류: '+message[1])
             else:
                 _, rgb, report = message
@@ -260,7 +283,8 @@ def main():
     root.mainloop()
     stop.set()
     worker.join()
-    return 0
+    runtime.update('closed', '카메라 창 종료')
+    return 1 if runtime.failed else 0
 
 
 if __name__ == '__main__':

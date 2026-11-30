@@ -8,6 +8,7 @@ from tkinter import simpledialog
 import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 from cv_grasp_bridge import point_from_pixel, surface_from_pixels, transform_id, validate_camera_checks
+from ui_fonts import configure_korean_fonts
 
 
 def save(path, value):
@@ -31,6 +32,7 @@ def main():
     if args.check_camera:
         (args.output/'camera_check_pending').write_text('기준점 검증을 진행 중입니다.\n')
     root = tk.Tk()
+    configure_korean_fonts(root)
     root.title('카메라→BASE 기준점 확인' if args.check_camera else 'CV 작업 영역 지정')
     tk.Label(root, text='촬영 시각: ' + report['observed_at']).pack()
     instructions = ('서로 떨어진 실제 기준점 3개를 선택하고, 각 점의 실측 BASE X Y Z(mm)를 입력하세요.\n'

@@ -1,6 +1,6 @@
 {
   "hardware_commands_sent": false,
-  "cv_tests_passed": 38,
+  "cv_tests_passed": 41,
   "session_tests_passed": 26,
   "pendant_teaching": "PC 드라이버 종료 상태에서 펜던트 BASE·grip 표시값을 입력. ROS·제어권 요청 없음.",
   "ros_flange_service_type_smoke": "실제 타입·클라이언트 생성·종료 확인. 서비스 호출 없음.",
@@ -19,7 +19,7 @@
     "현장 경로·작업 범위·기존 DO 프리셋 확인",
     "실제 grip 툴 좌표 기준 그리퍼 개폐 축 확인"
   ],
-  "project_tests_passed": 570,
+  "project_tests_passed": 572,
   "project_tests_skipped": 0,
   "ros_shutdown_unhandled_exceptions": 0,
   "verification_scope": "이 검증 실행은 네트워크·장치 없이 수행. 이전 현장 작업의 전체 이력을 의미하지 않음.",
@@ -59,5 +59,12 @@
     "automatic_drawer_runtime_connected": false
   },
   "latest_test_execution": "Docker에서 최신 소스 읽기 전용 마운트, 외부 네트워크·장치 없음. 코드 검사 종료 0.",
-  "image_build_verification_scope": "이미지 4종 빌드는 이전 코드에서 검증. 원본155 수정은 최신 소스 마운트로 검사·실행하며 이번 변경으로 이미지를 재빌드하지 않음."
+  "image_build_verification_scope": "이전 이미지 4종 의존성 빌드 기록 유지. 최신 소스·기존 호스트 글꼴을 읽기 전용 마운트하여 검사. fonts-noto-cjk 추가 Dockerfile의 새 이미지 빌드는 이번에는 실행하지 않음.",
+  "gui_font_validation": "기존 노트북 한국어 글꼴을 Docker 읽기 전용 연결. 실제 Tk 창에서 Noto Sans CJK KR 선택·표시 검사 통과. 카메라·로봇 연결 없음.",
+  "camera_no_device_validation": "장치 없는 Docker에서 한글 오류와 failed=true/camera_stream_live=false 확인. torch 모델을 불러오거나 스트림을 시작하지 않음.",
+  "read_service_probe_validation": "실제 ROS 타입과 오프라인 가짜 읽기 서버 5개로 진단기 호출·응답 확인. 실제 로봇이나 드라이버 시작 없음.",
+  "hardware_retest_pending": [
+    "실제 드라이버의 get_current_tcp 및 플랜지 조회 응답",
+    "USB 연결 후 실제 D435i 영상 수신"
+  ]
 }

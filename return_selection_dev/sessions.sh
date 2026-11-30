@@ -23,6 +23,9 @@ TASK_SESSION_COMMON=(--rm --init --cap-drop ALL --user "$(id -u):$(id -g)"
   --mount "type=bind,source=$TASK_SESSION_DEV/cv_realsense_test/output/window,target=/opt/lockerbot/return_selection_dev/cv_realsense_test/output/window"
   -w /opt/lockerbot/return_selection_dev --entrypoint /bin/bash)
 case "$TASK_SESSION_MODE" in
+  diagnose)
+    python3 "$TASK_SESSION_DEV/diagnose_runtime.py" 2>&1 | tee -a "$TASK_SESSION_LOGS/diagnose.log"
+    ;;
   build)
     bash "$TASK_SESSION_DEV/docker_project.sh" build
     bash "$TASK_SESSION_DEV/terminal_runtime/run.sh" build
@@ -102,6 +105,7 @@ case "$TASK_SESSION_MODE" in
   *)
     echo '단계별 시험: bash sessions.sh 명령'
     echo '다른 노트북 최초 준비: bash sessions.sh build'
+    echo '읽기 전용 환경·기존 드라이버 진단: diagnose'
     echo '화면/드라이버/로그: camera | driver | watch | logs | stop-driver'
     echo '처음 교시(PC 드라이버 종료): init | teach park/transit/drawer_view'
     echo '연결 후 확인: inspect | configure | check | plan'

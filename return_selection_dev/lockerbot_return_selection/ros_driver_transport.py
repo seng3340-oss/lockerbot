@@ -9,7 +9,7 @@ from numbers import Real
 import threading
 import time
 
-from .doosan_driver import DoosanRG2Backend, GripperSample
+from .doosan_driver import DoosanRG2Backend, GripperSample, OnRobotSample
 from .selection import Code, SelectionError
 
 
@@ -36,20 +36,27 @@ def driver_service_types(*,gripper):
 
 
 class _RosServiceTransport:
-    def __init__(self,node,settings,types,callback_group,*,joint_type=None,clock=time.monotonic,use_ros_gripper=True):
+    def __init__(self,node,settings,types,callback_group,*,joint_type=None,status_type=None,clock=time.monotonic,use_ros_gripper=True):
         self.node,self.settings,self.types,self.clock=node,settings,dict(types),clock
         self.clients={};self.subscription=None
-        self._condition=threading.Condition();self._sample=None
+        self._condition=threading.Condition();self._sample=None;self._feedback_error=None
         try:
             for key,service_type in self.types.items():
                 name=settings.gripper_service if key=="gripper_command" else settings.namespace+"/"+SERVICE_SUFFIXES[key]
                 self.clients[key]=node.create_client(service_type,name,callback_group=callback_group)
             if settings.gripper_enabled and use_ros_gripper:
-                if joint_type is None:
-                    from sensor_msgs.msg import JointState
-                    joint_type=JointState
-                self.subscription=node.create_subscription(joint_type,settings.gripper_topic,self._joint_state,10,
+                if settings.feedback_source=="onrobot":
+                    if status_type is None:
+                        from onrobot_rg_msgs.msg import OnRobotRGInput
+                        status_type=OnRobotRGInput
+                    self.subscription=node.create_subscription(status_type,settings.status_topic,self._onrobot_status,1,
                                                            callback_group=callback_group)
+                else:
+                    if joint_type is None:
+                        from sensor_msgs.msg import JointState
+                        joint_type=JointState
+                    self.subscription=node.create_subscription(joint_type,settings.gripper_topic,self._joint_state,10,
+                                                               callback_group=callback_group)
         except Exception:
             self.close();raise
 
@@ -78,6 +85,32 @@ class _RosServiceTransport:
                 self._condition.wait(remaining)
             return self._sample
 
+    def _onrobot_status(self,message):
+        # Keep actual packed status/width. JointState effort cannot prove a grip.
+        with self._condition:
+            try:
+                values=tuple(getattr(message,key) for key in ("gfof","ggwd","gsta","gwdf"))
+                offset,raw_width,bits,width=values
+                if (any(type(v) is not int for v in values) or not 0 <= offset <= 65535
+                        or not 0 <= raw_width <= 1100 or not 0 <= width <= 1100
+                        or not 0 <= bits <= 255 or bits & ~3):
+                    raise RuntimeError("RG2 폭·안전 회로·상태 비트 오류")
+                if offset >= 32768:offset-=65536
+                self._sample=OnRobotSample(width/10,raw_width/10,offset/10,bits,self.clock())
+            except Exception as exc:
+                self._feedback_error=exc  # A safety/error sample stays latched for this transport.
+            self._condition.notify_all()
+
+    def gripper_status(self,since,timeout):
+        deadline=self.clock()+timeout
+        with self._condition:
+            while True:
+                if self._feedback_error is not None:raise RuntimeError("OnRobot 상태 피드백 오류") from self._feedback_error
+                if self._sample is not None and self._sample.received_at >= since:return self._sample
+                remaining=deadline-self.clock()
+                if remaining <= 0:raise TimeoutError("새 OnRobot 폭·파지 상태 대기 시간 초과")
+                self._condition.wait(remaining)
+
     def call(self,key,fields,timeout):
         if type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0:
             raise TimeoutError("서비스 호출 제한 시간이 없습니다.")
@@ -103,7 +136,7 @@ class _RosServiceTransport:
 
 
 def connect_doosan_backend(node,teaching,policy,settings,*,validate_path=None,allow_real_robot=False,
-                           service_types=None,callback_group=None,joint_type=None,gripper_controller=None):
+                           service_types=None,callback_group=None,joint_type=None,status_type=None,gripper_controller=None):
     """Only explicit real enablement may create ROS clients/subscriptions.
 
     Unit tests pass a recording FakeNode and fake/native message classes only.
@@ -125,8 +158,11 @@ def connect_doosan_backend(node,teaching,policy,settings,*,validate_path=None,al
         callback_group=ReentrantCallbackGroup()
     types=driver_service_types(gripper=settings.gripper_enabled and use_ros_gripper) if service_types is None else service_types
     required=tuple(SERVICE_SUFFIXES)+(("gripper_command",) if settings.gripper_enabled and use_ros_gripper else ())
+    if settings.feedback_source=="onrobot" and use_ros_gripper:
+        required=tuple(key for key in required if key not in ("get_tool_digital_input","get_ctrl_box_digital_input"))
     if not set(required) <= set(types):raise ValueError("필수 드라이버 서비스 타입이 누락되었습니다.")
     types={key:types[key] for key in required}
-    transport=_RosServiceTransport(node,settings,types,callback_group,joint_type=joint_type,use_ros_gripper=use_ros_gripper)
+    transport=_RosServiceTransport(node,settings,types,callback_group,joint_type=joint_type,status_type=status_type,
+                                   use_ros_gripper=use_ros_gripper)
     return DoosanRG2Backend(teaching,policy,settings,transport=transport,validate_path=validate_path,
                             gripper_controller=gripper_controller)

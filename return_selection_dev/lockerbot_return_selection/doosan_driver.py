@@ -12,6 +12,7 @@ from numbers import Real
 from pathlib import Path
 import threading
 import time
+from decimal import Decimal
 
 from .demo_config import _object, _unique_pairs, _invalid_number
 from .selection import Code, OperationStatus, SelectionError, require_text
@@ -46,6 +47,9 @@ class DriverSettings:
     busy_active_value: int
     grip_active_value: int
     feedback_max_age_seconds: float
+    status_topic: str = "/onrobot/status"
+    open_width_mm: float | None = None
+    width_tolerance_mm: float | None = None
 
     def require_ready(self,teaching,policy,*,gripper=False):
         if self.enabled is not True or policy.execution_enabled is not True:
@@ -59,10 +63,19 @@ class DriverSettings:
         for value in (*self.velocity,*self.acceleration,self.position_tolerance_m,self.orientation_tolerance_deg):
             if type(value) not in (int,float) or not math.isfinite(value) or value <= 0:
                 raise SelectionError(Code.STATE_UNKNOWN,"실측 이동 속도·가속도·도달 허용 오차가 필요합니다.")
-        if gripper and (not self.gripper_enabled or not self.force_limit_confirmed or not self.joint_name
-                or self.open_joint_rad is None or self.joint_tolerance_rad is None
-                or self.close_command is None or self.busy_index is None or self.grip_index is None):
-            raise SelectionError(Code.STATE_UNKNOWN,"RG2 파지력 확인·개방 자세·완료 피드백 설정이 필요합니다.")
+        if gripper:
+            if not self.gripper_enabled or not self.force_limit_confirmed or self.close_command is None:
+                raise SelectionError(Code.STATE_UNKNOWN,"RG2 파지력 확인·파지 폭 설정이 필요합니다.")
+            if self.feedback_source == "onrobot":
+                if (type(self.open_width_mm) not in (int,float) or not math.isfinite(self.open_width_mm)
+                        or not 0 < self.open_width_mm <= 110
+                        or Decimal(str(self.open_width_mm))*10 != (Decimal(str(self.open_width_mm))*10).to_integral_value()
+                        or type(self.width_tolerance_mm) not in (int,float) or not math.isfinite(self.width_tolerance_mm)
+                        or not 0 < self.width_tolerance_mm <= 5):
+                    raise SelectionError(Code.STATE_UNKNOWN,"RG2 실측 개방 폭·폭 허용 오차가 필요합니다.")
+            elif (not self.joint_name or self.open_joint_rad is None or self.joint_tolerance_rad is None
+                  or self.busy_index is None or self.grip_index is None):
+                raise SelectionError(Code.STATE_UNKNOWN,"RG2 개방 자세·디지털 완료 피드백 설정이 필요합니다.")
 
 
 def _number(value,field,*,positive=False,nullable=False):
@@ -101,14 +114,22 @@ def load_driver_settings(path):
     grip_keys=("enabled","service","joint_state_topic","joint_name","open_joint_rad","joint_tolerance_rad",
                "close_command","force_limit_confirmed","feedback_source","busy_index","grip_index",
                "busy_active_value","grip_active_value","feedback_max_age_seconds")
-    _object(grip,"gripper",grip_keys,grip_keys)
+    _object(grip,"gripper",grip_keys+("status_topic","open_width_mm","width_tolerance_mm"),grip_keys)
     for key in ("enabled","force_limit_confirmed"):
         if type(grip[key]) is not bool:raise ValueError(f"gripper.{key}는 bool이어야 합니다.")
     for key in ("service","joint_state_topic"):
         require_text(grip[key],key)
         if not grip[key].startswith("/"):raise ValueError(f"{key}: 절대 ROS 이름이 필요합니다.")
     if grip["joint_name"] is not None:require_text(grip["joint_name"],"joint_name")
-    if grip["feedback_source"] not in ("tool","control_box"):raise ValueError("feedback_source는 tool/control_box여야 합니다.")
+    if grip["feedback_source"] not in ("tool","control_box","onrobot"):raise ValueError("feedback_source는 tool/control_box/onrobot이어야 합니다.")
+    status_topic=grip.get("status_topic","/onrobot/status")
+    require_text(status_topic,"status_topic")
+    if not status_topic.startswith("/"):raise ValueError("status_topic: 절대 ROS 이름이 필요합니다.")
+    open_width=_number(grip.get("open_width_mm"),"open_width_mm",positive=True,nullable=True)
+    width_tolerance=_number(grip.get("width_tolerance_mm"),"width_tolerance_mm",positive=True,nullable=True)
+    if open_width is not None and (open_width > 110 or Decimal(str(open_width))*10 != (Decimal(str(open_width))*10).to_integral_value()):
+        raise ValueError("open_width_mm은 0.1mm 단위의 0 초과~110 값이어야 합니다.")
+    if width_tolerance is not None and width_tolerance > 5:raise ValueError("width_tolerance_mm은 5 이하여야 합니다.")
     limit=6 if grip["feedback_source"]=="tool" else 16
     for key in ("busy_index","grip_index"):
         if grip[key] is not None and (type(grip[key]) is not int or not 1 <= grip[key] <= limit):raise ValueError(f"{key}: 올바른 디지털 입력 핀이 필요합니다.")
@@ -126,7 +147,8 @@ def load_driver_settings(path):
         _number(grip["joint_tolerance_rad"],"joint_tolerance_rad",positive=True,nullable=True),command,
         grip["force_limit_confirmed"],grip["feedback_source"],grip["busy_index"],grip["grip_index"],
         grip["busy_active_value"],grip["grip_active_value"],
-        _number(grip["feedback_max_age_seconds"],"feedback_max_age_seconds",positive=True))
+        _number(grip["feedback_max_age_seconds"],"feedback_max_age_seconds",positive=True),
+        status_topic,open_width,width_tolerance)
 
 
 def rotation_from_quaternion(quaternion):
@@ -174,6 +196,21 @@ class DriverCommand:
 class GripperSample:
     position: float
     received_at: float
+
+
+@dataclass(frozen=True)
+class OnRobotSample:
+    width_mm: float
+    raw_width_mm: float
+    fingertip_offset_mm: float
+    status_bits: int
+    received_at: float
+
+    @property
+    def busy(self):return bool(self.status_bits & 1)
+
+    @property
+    def grip_detected(self):return bool(self.status_bits & 2)
 
 
 class DoosanRG2Backend:
@@ -249,6 +286,9 @@ class DoosanRG2Backend:
         if self.gripper_controller is not None:
             status=self.gripper_controller.read_status(self._remaining(deadline))
             return status.busy,status.grip_detected
+        if self.settings.feedback_source == "onrobot":
+            status=self._sample(self.clock(),deadline)
+            return status.busy,status.grip_detected
         s=self.settings
         busy=self._digital(s.busy_index,deadline)==s.busy_active_value
         grip=self._digital(s.grip_index,deadline)==s.grip_active_value
@@ -261,7 +301,8 @@ class DoosanRG2Backend:
             commands=self.commands(step)
             if not callable(self.validate_path):raise SelectionError(Code.STATE_UNKNOWN,"실제 TF·IK·경로·권한 검사 연결이 필요합니다.")
             if (step.operation in ("OPEN_DRAWER","CLOSE_DRAWER") and self.gripper_controller is None
-                    and not callable(getattr(self.transport,"gripper_sample",None))):
+                    and not callable(getattr(self.transport,
+                        "gripper_status" if self.settings.feedback_source=="onrobot" else "gripper_sample",None))):
                 raise SelectionError(Code.STATE_UNKNOWN,"실제 RG2 관절 피드백 연결이 필요합니다.")
             result=self.validate_path(step,commands)
             if not isinstance(result,OperationStatus) or not result.success:
@@ -311,6 +352,14 @@ class DoosanRG2Backend:
         if self.gripper_controller is not None:
             # Direct measured width/status. Do not invent a joint angle or digital input.
             return self.gripper_controller.read_status(self._remaining(deadline))
+        if self.settings.feedback_source == "onrobot":
+            sample=self.transport.gripper_status(since,min(self._remaining(deadline),self.settings.service_timeout_seconds))
+            now=self.clock()
+            if (not isinstance(sample,OnRobotSample) or sample.status_bits & ~3
+                    or not since <= sample.received_at <= now
+                    or now-sample.received_at > self.settings.feedback_max_age_seconds):
+                raise RuntimeError("새로운 RG2 폭·파지 상태 피드백이 필요합니다.")
+            return sample
         sample=self.transport.gripper_sample(since,min(self._remaining(deadline),self.settings.service_timeout_seconds))
         now=self.clock()
         if (not isinstance(sample,GripperSample) or type(sample.position) not in (int,float)
@@ -345,14 +394,26 @@ class DoosanRG2Backend:
                 self._command_attempted=True
                 controller.release(timeout=self._remaining(deadline),check_state=check_state)
             return
-        busy,_=self._grip(deadline)
+        busy,grip=self._grip(deadline)
         if busy:raise RuntimeError("RG2가 이미 동작 중입니다.")
-        since=self.clock()
-        self._action("gripper_command",{"command":(self.settings.close_command if close_command is None else close_command) if close else "o"},deadline)
+        if close and grip:raise RuntimeError("RG2가 이미 물체를 잡고 있어 새 집기를 차단합니다.")
+        command=(self.settings.close_command if close_command is None else close_command) if close else "o"
+        if not close and self.settings.feedback_source=="onrobot":
+            command=str(int(Decimal(str(self.settings.open_width_mm))*10))
+        self._action("gripper_command",{"command":command},deadline)
+        since=self.clock()  # Completion requires feedback received AFTER the service acknowledgement.
         while True:
             self._remaining(deadline)
             state=self._call("get_robot_state",{},deadline)
             if state.robot_state != 1:raise RuntimeError("그리퍼 대기 중 로봇이 STANDBY 상태를 벗어났습니다.")
+            if self.settings.feedback_source=="onrobot":
+                sample=self._sample(since,deadline)
+                busy,grip=sample.busy,sample.grip_detected
+                if not busy and (grip if close else
+                        not grip and abs(sample.width_mm-self.settings.open_width_mm) <= self.settings.width_tolerance_mm):return
+                since=self.clock()
+                self.sleep(min(self.settings.poll_seconds,self._remaining(deadline)))
+                continue
             busy,grip=self._grip(deadline)
             if close:
                 if not busy and grip:return

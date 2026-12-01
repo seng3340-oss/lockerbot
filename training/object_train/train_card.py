@@ -22,6 +22,11 @@
   runs/segment/<name>/test_metrics.json ← test 점수
   runs/segment/<name>/viz/              ← 시각화 그림 (train_viz.py 가 있을 때)
 
+[물체(dummy_object) 학습 추천]
+  python augment_mild.py --data ./dummy_object --out ./dummy_object_aug_v2 --bg-dir ./bg_images
+  python train_card.py --data ./dummy_object_aug_v2/data.yaml --name dummy_object_v2 \
+      --epochs 80 --patience 20 --fliplr 0.5 --degrees 10 --scale 0.5 --mosaic 1.0 --copy-paste 0.3
+
 [증강 관련 중요 포인트]
   데이터는 이미 augment_mild.py 로 회전/원근/블러/노이즈/반사광을 넣어 둔 상태예요.
   그래서 YOLO가 학습 중에 추가로 하는 증강은 "약하게" 맞췄습니다.
@@ -135,17 +140,17 @@ def train(args, data_yaml: Path, device: str):
         hsv_h=0.005,     # 색조: 카드 색이 바뀌지 않게 아주 작게 (기본 0.015)
         hsv_s=0.3,       # 채도 (기본 0.7)
         hsv_v=0.3,       # 밝기 (기본 0.4)
-        degrees=0.0,     # 회전: augment_mild.py 에서 이미 했으므로 0
+        degrees=args.degrees,  # 회전 (카드: augment_mild.py 에서 이미 했으므로 0)
         translate=0.1,   # 위치 이동 ±10%
-        scale=0.3,       # 크기 ±30% (카메라 거리 변화 흉내, 기본 0.5)
+        scale=args.scale,      # 크기 변화 (카메라 거리 변화 흉내)
         shear=0.0,
         perspective=0.0, # 원근: 이미 했으므로 0
-        fliplr=0.0,      # 좌우 뒤집기 끔: 실제 카메라에 거울처럼 뒤집힌 카드는 안 나와요
+        fliplr=args.fliplr,    # 좌우 뒤집기 (카드는 글자가 뒤집히니 0, 물체는 0.5 추천)
         flipud=0.0,
-        mosaic=0.5,      # 사진 4장 이어 붙이기. 절반 확률로만 (기본 1.0)
+        mosaic=args.mosaic,    # 사진 4장 이어 붙이기 (배경/크기 다양화)
         close_mosaic=10, # 마지막 10 epoch 는 mosaic 끄고 실제 사진 그대로 학습
         mixup=0.0,       # 사진 두 장 겹치기: 카드에는 부자연스러워서 끔
-        copy_paste=0.0,
+        copy_paste=args.copy_paste,  # 물체를 다른 학습 사진에 붙이기 (세그멘테이션 전용)
     )
     save_dir = Path(results.save_dir) if results is not None else Path(model.trainer.save_dir)
     return save_dir
@@ -245,6 +250,12 @@ def main():
     ap.add_argument("--allow-cpu", action="store_true", help="GPU가 없어도 CPU로 진행")
     ap.add_argument("--project", default="runs/segment", help="결과 저장 상위 폴더")
     ap.add_argument("--name", default="card", help="이번 학습 이름 (runs/segment/card)")
+    # --- YOLO 학습 중 증강 (기본값은 카드 학습용. 물체 학습은 docstring 의 추천값 참고) ---
+    ap.add_argument("--fliplr", type=float, default=0.0, help="좌우 뒤집기 확률 (물체 추천 0.5)")
+    ap.add_argument("--degrees", type=float, default=0.0, help="회전 각도 범위 (물체 추천 10)")
+    ap.add_argument("--scale", type=float, default=0.3, help="크기 변화 범위 (물체 추천 0.5)")
+    ap.add_argument("--mosaic", type=float, default=0.5, help="mosaic 확률 (물체 추천 1.0)")
+    ap.add_argument("--copy-paste", type=float, default=0.0, help="copy-paste 확률 (물체 추천 0.3)")
     ap.add_argument("--viz-dir", default=None, help="train_viz.py 가 있는 폴더")
     ap.add_argument("--no-viz", action="store_true", help="시각화 건너뛰기")
     args = ap.parse_args()

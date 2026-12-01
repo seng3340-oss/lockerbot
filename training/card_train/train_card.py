@@ -130,6 +130,7 @@ def train(args, data_yaml: Path, device: str):
         seed=0,
         workers=args.workers,      # 사진 읽는 일꾼 수. 도커에서 에러 나면 0~2로
         plots=True,                # 학습 곡선, 예측 예시 그림 저장
+        single_cls=args.single_cls,  # True 면 4개 클래스를 "카드" 하나로 합쳐 학습 (주인 구분은 OCR 이 함)
 
         # ---- YOLO 자체 증강: 이미 증강된 데이터라 약하게 ----
         hsv_h=0.005,     # 색조: 카드 색이 바뀌지 않게 아주 작게 (기본 0.015)
@@ -247,6 +248,8 @@ def main():
     ap.add_argument("--name", default="card", help="이번 학습 이름 (runs/segment/card)")
     ap.add_argument("--viz-dir", default=None, help="train_viz.py 가 있는 폴더")
     ap.add_argument("--no-viz", action="store_true", help="시각화 건너뛰기")
+    ap.add_argument("--single-cls", action="store_true",
+                    help="클래스를 카드 1개로 합쳐 학습 (누구 카드인지는 card_ocr.py 로 판단)")
     args = ap.parse_args()
 
     device = check_gpu(args.device, args.allow_cpu)

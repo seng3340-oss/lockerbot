@@ -22,7 +22,16 @@
   mosaic 등). 여기서는 YOLO가 "안 해 주는 것"(회전, 원근, 블러, 노이즈, 반사광)
   위주로 넣고, YOLO와 겹치는 밝기/색은 아주 약하게만 넣었어요.
 
+[과적합 줄이기 (2026-11 추가)]
+  - 같은 장면(__dupN)이 train/valid/test 에 섞여 있으면 valid 점수가 가짜로 높게 나와요.
+    → 기본으로 "장면 단위"로 다시 나눕니다. (원래 나눔을 쓰려면 --keep-split)
+  - 흰 종이 위 사진만 있으면 "흰 바탕 위 덩어리 = 물체"로 외워서 아무 물건이나 잡아요.
+    → --bg-dir 로 배경 사진(찾을 물체 없음)을 넣으면 라벨 없는 음성 샘플로 추가되고,
+      물체를 오려서 그 배경들 위에 붙인 사진(--paste)도 만듭니다.
+      배경 폴더가 없으면 가짜 배경(단색/질감+도형)에 붙여요.
+
 [사용법]
+  python augment_mild.py --data ./dummy_object --out ./dummy_object_aug_v2 --bg-dir ./bg_images --preview
   python augment_mild.py --data ./card_merged --n 5 --preview
 
   결과: ./card_merged_aug 폴더가 생기고, 그 안의 data.yaml 로 바로 학습하면 됩니다.
@@ -31,8 +40,11 @@
 from __future__ import annotations
 
 import argparse
+import random
+import re
 import shutil
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 import albumentations as A   # 사진 증강 라이브러리
@@ -319,13 +331,203 @@ def write_data_yaml(out_dir: Path, names: dict):
 
 
 # =============================================================================
-# 7. 메인
+# 7. split 다시 나누기 (데이터 누수 방지)
 # =============================================================================
+# Roboflow 내보내기에서는 같은 장면(예: object_D10_T15_A0_01)을 여러 번 찍은
+# "__dup1, __dup2 ..." 사진이 train / valid / test 에 흩어져 들어가 있어요.
+# 그러면 valid 점수가 "이미 본 사진"으로 매겨져서 0.98 처럼 높게 나오지만,
+# 실제 카메라에서는 성능이 안 나옵니다 (과적합이 안 보이게 됨).
+# 그래서 같은 장면 묶음은 반드시 한 split 에만 들어가도록 다시 나눕니다.
+
+def scene_key(stem: str) -> str:
+    """파일 이름에서 Roboflow 해시와 __dupN 을 떼어 '같은 장면' 이름만 남김"""
+    stem = re.sub(r"_(png|jpg|jpeg)\.rf\.[0-9a-f]+$", "", stem)
+    return re.sub(r"__dup\d+", "", stem)
+
+
+def group_key(stem: str) -> str:
+    """class 별로 고르게 나누기 위한 묶음 (예: candy_can, car_key, object ...)"""
+    return re.split(r"_D\d+_", scene_key(stem))[0]
+
+
+def collect_all(data_dir: Path):
+    """train/valid/test 의 (사진, 라벨) 쌍을 전부 모읍니다."""
+    pairs = []
+    for split in ("train", "valid", "test"):
+        img_dir = data_dir / split / "images"
+        if not img_dir.exists():
+            continue
+        for p in sorted(img_dir.iterdir()):
+            if p.suffix.lower() in IMG_EXTS:
+                pairs.append((p, data_dir / split / "labels" / f"{p.stem}.txt", split))
+    return pairs
+
+
+def resplit(pairs, ratios, seed):
+    """장면 단위로 묶어서 train/valid/test 로 나눔. 묶음 종류(group_key)별로 비율을 맞춤."""
+    rng = random.Random(seed)
+    by_group = defaultdict(lambda: defaultdict(list))
+    for img, lbl, _ in pairs:
+        by_group[group_key(img.stem)][scene_key(img.stem)].append((img, lbl))
+
+    out = {"train": [], "valid": [], "test": []}
+    for g in sorted(by_group):
+        scenes = sorted(by_group[g])
+        rng.shuffle(scenes)
+        n = len(scenes)
+        n_val = max(1, round(n * ratios[1])) if n >= 3 else 0
+        n_test = max(1, round(n * ratios[2])) if n >= 3 else 0
+        for i, s in enumerate(scenes):
+            split = "valid" if i < n_val else "test" if i < n_val + n_test else "train"
+            out[split].extend(by_group[g][s])
+    return out
+
+
+def keep_split(pairs):
+    out = {"train": [], "valid": [], "test": []}
+    for img, lbl, split in pairs:
+        out[split].append((img, lbl))
+    return out
+
+
+# =============================================================================
+# 8. 배경 사진 + 물체 붙이기 (copy-paste)
+# =============================================================================
+# 원본은 전부 "흰 종이 위 물체" 사진이라 모델이 "흰 바탕 위에 있는 덩어리 = 물체"
+# 라고 외워 버리기 쉬워요. 그래서 실제 환경에서 다른 물건도 다 잡아 버립니다.
+#  (1) 배경 사진(찾을 물체가 없는 사진)을 라벨 없이 넣어서 "이건 아니야"를 가르치고
+#  (2) 물체만 오려서 다양한 배경 위에 붙인 사진을 만들어 흰 종이 의존을 줄입니다.
+
+def load_backgrounds(bg_dirs):
+    files = []
+    for d in bg_dirs or []:
+        d = Path(d)
+        if not d.exists():
+            sys.exit(f"[오류] 배경 폴더 {d} 가 없어요.")
+        # realsense_card_test.py 의 s 키 저장 결과(*_vis.jpg)는 그림이 그려져 있으니 제외
+        files += [p for p in sorted(d.rglob("*"))
+                  if p.suffix.lower() in IMG_EXTS and not p.stem.endswith("_vis")]
+    return files
+
+
+def synthetic_background(w, h, rng: np.random.Generator):
+    """배경 사진이 없을 때 쓰는 가짜 배경: 단색/그라데이션/질감 + 아무 도형(방해물)"""
+    kind = rng.integers(3)
+    base = rng.integers(0, 256, 3).astype(np.float32)
+    if kind == 0:
+        img = np.ones((h, w, 3), np.float32) * base
+    elif kind == 1:
+        other = rng.integers(0, 256, 3).astype(np.float32)
+        t = np.linspace(0, 1, w if rng.random() < 0.5 else h, dtype=np.float32)
+        t = t[None, :, None] if len(t) == w else t[:, None, None]
+        img = np.broadcast_to(base * (1 - t) + other * t, (h, w, 3)).copy()
+    else:
+        small = rng.integers(0, 256, (h // 16 + 1, w // 16 + 1, 3)).astype(np.uint8)
+        img = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        img = img * 0.5 + base * 0.5
+    img = img + rng.normal(0, 6, img.shape)
+    img = np.clip(img, 0, 255).astype(np.uint8)
+    # 방해물: 사각형/원/타원 몇 개 (물체처럼 보이는 덩어리를 "물체 아님"으로 배우게)
+    for _ in range(rng.integers(0, 6)):
+        color = tuple(int(c) for c in rng.integers(0, 256, 3))
+        cx, cy = int(rng.integers(0, w)), int(rng.integers(0, h))
+        a, b = int(rng.integers(10, w // 6)), int(rng.integers(10, h // 6))
+        if rng.random() < 0.5:
+            cv2.rectangle(img, (cx - a, cy - b), (cx + a, cy + b), color, -1)
+        else:
+            cv2.ellipse(img, (cx, cy), (a, b), float(rng.integers(0, 180)), 0, 360, color, -1)
+    return img
+
+
+def fit_background(bg_bgr, w, h, rng: np.random.Generator):
+    """배경 사진을 (w,h) 크기로 랜덤하게 잘라/늘려 맞춤"""
+    bh, bw = bg_bgr.shape[:2]
+    s = max(w / bw, h / bh) * rng.uniform(1.0, 1.4)
+    bg = cv2.resize(bg_bgr, (int(np.ceil(bw * s)), int(np.ceil(bh * s))))
+    y0 = int(rng.integers(0, bg.shape[0] - h + 1))
+    x0 = int(rng.integers(0, bg.shape[1] - w + 1))
+    bg = bg[y0:y0 + h, x0:x0 + w]
+    if rng.random() < 0.5:
+        bg = bg[:, ::-1]
+    return np.ascontiguousarray(bg)
+
+
+def paste_objects(src_bgr, objects, bg_bgr, rng: np.random.Generator):
+    """
+    src 사진의 물체들(폴리곤 영역)만 오려서 bg 위에 붙입니다.
+    여러 물체는 서로의 배치를 유지한 채 한 덩어리로 옮겨요 (겹침 관계가 안 깨지게).
+    """
+    h, w = bg_bgr.shape[:2]
+    sh, sw = src_bgr.shape[:2]
+    if (sw, sh) != (w, h):
+        bg_bgr = cv2.resize(bg_bgr, (sw, sh))
+        h, w = sh, sw
+
+    mask = np.zeros((h, w), np.uint8)
+    for _, pts in objects:
+        cv2.fillPoly(mask, [np.round(pts).astype(np.int32)], 255)
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None
+    x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+    cw, ch = x1 - x0, y1 - y0
+
+    # 크기: 0.6~1.4배 (카메라 거리 변화). 화면을 넘지 않게 제한
+    s = rng.uniform(0.6, 1.4)
+    s = min(s, 0.95 * w / cw, 0.95 * h / ch)
+    nw, nh = max(2, int(cw * s)), max(2, int(ch * s))
+    crop = cv2.resize(src_bgr[y0:y1, x0:x1], (nw, nh), interpolation=cv2.INTER_LINEAR)
+    cmask = cv2.resize(mask[y0:y1, x0:x1], (nw, nh), interpolation=cv2.INTER_LINEAR)
+
+    # 경계를 살짝 부드럽게 (오려 붙인 티가 덜 나게; 너무 크면 마스크 경계가 흐려짐)
+    alpha = cv2.GaussianBlur(cmask, (3, 3), 0).astype(np.float32)[..., None] / 255.0
+
+    px = int(rng.integers(0, w - nw + 1))
+    py = int(rng.integers(0, h - nh + 1))
+    out = bg_bgr.copy()
+    roi = out[py:py + nh, px:px + nw].astype(np.float32)
+    out[py:py + nh, px:px + nw] = (crop * alpha + roi * (1 - alpha)).astype(np.uint8)
+
+    new_objs = []
+    for cls, pts in objects:
+        q = pts.copy()
+        q[:, 0] = (q[:, 0] - x0) * (nw / cw) + px
+        q[:, 1] = (q[:, 1] - y0) * (nh / ch) + py
+        new_objs.append((cls, q))
+    return out, new_objs
+
+
+# =============================================================================
+# 9. 메인
+# =============================================================================
+def copy_pair(img: Path, lbl: Path, out_dir: Path, split: str):
+    (out_dir / split / "images").mkdir(parents=True, exist_ok=True)
+    (out_dir / split / "labels").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(img, out_dir / split / "images" / img.name)
+    dst = out_dir / split / "labels" / f"{img.stem}.txt"
+    if lbl.exists():
+        shutil.copy2(lbl, dst)
+    else:
+        dst.write_text("")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="카드 세그멘테이션 데이터셋 적당한 증강")
+    ap = argparse.ArgumentParser(description="세그멘테이션 데이터셋 증강 (과적합 줄이기 버전)")
     ap.add_argument("--data", required=True, help="데이터셋 폴더 (train/ valid/ test/ 가 있는 곳)")
     ap.add_argument("--out", default=None, help="결과 폴더 (기본: <data>_aug)")
-    ap.add_argument("--n", type=int, default=5, help="train 원본 1장당 만들 증강 사진 수 (기본 5)")
+    ap.add_argument("--n", type=int, default=2,
+                    help="train 원본 1장당 만들 '살짝 변형' 사진 수 (기본 2; 많으면 같은 사진을 외워요)")
+    ap.add_argument("--bg-dir", action="append", default=[],
+                    help="찾을 물체가 없는 배경 사진 폴더 (여러 번 지정 가능). "
+                         "실제 RealSense 로 사물함/책상/다른 물건을 찍은 사진을 강력 추천")
+    ap.add_argument("--paste", type=int, default=2,
+                    help="train 원본 1장당 '물체를 다른 배경에 붙인' 사진 수 (기본 2, 0 = 끔)")
+    ap.add_argument("--bg-val-ratio", type=float, default=0.2,
+                    help="배경 사진 중 valid 로 보낼 비율 (잘못 잡는지 점수에 반영됨, 기본 0.2)")
+    ap.add_argument("--keep-split", action="store_true",
+                    help="원래 train/valid/test 나눔을 그대로 사용 (기본은 장면 단위로 다시 나눔)")
+    ap.add_argument("--split", type=float, nargs=3, default=(0.75, 0.15, 0.10),
+                    metavar=("TRAIN", "VAL", "TEST"), help="다시 나눌 비율 (기본 0.75 0.15 0.10)")
     ap.add_argument("--min-area", type=float, default=0.002,
                     help="사진 넓이 대비 이 비율보다 작아진 폴리곤은 버림 (기본 0.002 = 0.2%%)")
     ap.add_argument("--min-visible", type=float, default=0.5,
@@ -337,77 +539,121 @@ def main():
     data_dir = Path(args.data).resolve()
     if not (data_dir / "train" / "images").exists():
         sys.exit(f"[오류] {data_dir}/train/images 폴더가 없어요. --data 경로를 확인하세요.")
-
-    # --- (1) 원본을 통째로 새 폴더에 복사 (원본 보호) ---
     out_dir = Path(args.out).resolve() if args.out else data_dir.with_name(data_dir.name + "_aug")
     if out_dir.exists():
         sys.exit(f"[오류] {out_dir} 가 이미 있어요. 지우거나 --out 으로 다른 이름을 주세요.")
-    shutil.copytree(data_dir, out_dir)
-    print(f"원본 복사 완료 → {out_dir}")
 
+    rng = np.random.default_rng(args.seed)
     names = read_class_names(data_dir / "data.yaml")
+    backgrounds = load_backgrounds(args.bg_dir)
+
+    # --- (1) split 정하기 + 원본 복사 (원본 폴더는 건드리지 않음) ---
+    pairs = collect_all(data_dir)
+    splits = keep_split(pairs) if args.keep_split else resplit(pairs, args.split, args.seed)
+    for split, items in splits.items():
+        for img, lbl in items:
+            copy_pair(img, lbl, out_dir, split)
+    if not args.keep_split:
+        tr = {scene_key(i.stem) for i, _ in splits["train"]}
+        leak = sum(scene_key(i.stem) in tr for s in ("valid", "test") for i, _ in splits[s])
+        print(f"장면 단위로 다시 나눔 → train {len(splits['train'])} / valid {len(splits['valid'])} "
+              f"/ test {len(splits['test'])}  (train 과 겹치는 valid/test 장면: {leak}개)")
+
+    # --- (2) 배경 사진: 라벨 없는 음성 샘플로 추가 ---
+    bg_order = list(rng.permutation(len(backgrounds))) if backgrounds else []
+    n_bg_val = int(len(bg_order) * args.bg_val_ratio)
+    bg_train = [backgrounds[i] for i in bg_order[n_bg_val:]]
+    for k, i in enumerate(bg_order):
+        split = "valid" if k < n_bg_val else "train"
+        p = backgrounds[i]
+        stem = f"bg{k:04d}_{p.stem}"      # 다른 폴더의 같은 이름과 안 겹치게
+        shutil.copy2(p, out_dir / split / "images" / f"{stem}{p.suffix}")
+        (out_dir / split / "labels" / f"{stem}.txt").write_text("")   # 빈 라벨 = 물체 없음
+    if backgrounds:
+        print(f"배경 사진 {len(backgrounds)}장 추가 (train {len(bg_train)} / valid {n_bg_val})")
+    elif args.paste:
+        print("[알림] --bg-dir 이 없어서 붙여넣기는 가짜 배경(단색/질감+도형)으로 합니다.\n"
+              "       실제 RealSense 배경 사진을 넣으면 '쓸데없는 물건 인식'이 훨씬 줄어요.")
+
+    # --- (3) train 원본마다 증강 + 붙여넣기 ---
     img_dir = out_dir / "train" / "images"
     lbl_dir = out_dir / "train" / "labels"
-    lbl_dir.mkdir(parents=True, exist_ok=True)
     preview_dir = out_dir / "preview"
     if args.preview:
         preview_dir.mkdir()
 
-    originals = sorted(p for p in img_dir.iterdir() if p.suffix.lower() in IMG_EXTS)
-    print(f"train 원본 {len(originals)}장 × {args.n} = {len(originals) * args.n}장을 새로 만듭니다.")
+    originals = [img_dir / i.name for i, _ in splits["train"]]
+    print(f"train 원본 {len(originals)}장 × (변형 {args.n} + 붙여넣기 {args.paste})장을 새로 만듭니다.")
 
-    augs = {}           # 사진 크기별로 증강 레시피를 하나씩 만들어 재사용
-    made = removed_total = 0
+    augs = {}
+    made = pasted = removed_total = 0
+
+    def save(stem, bgr, objs, src_bgr, src_objs):
+        nh, nw = bgr.shape[:2]
+        cv2.imwrite(str(img_dir / f"{stem}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        write_labels(lbl_dir / f"{stem}.txt", objs, nw, nh)
+        if args.preview:
+            saved = read_labels(lbl_dir / f"{stem}.txt", nw, nh)
+            vis = side_by_side(draw_polygons(src_bgr, src_objs, names),
+                               draw_polygons(bgr, saved, names))
+            cv2.imwrite(str(preview_dir / f"{stem}.jpg"), vis)
 
     for i, img_path in enumerate(originals, 1):
-        img_bgr = cv2.imread(str(img_path))          # OpenCV는 BGR 순서로 읽어요
+        img_bgr = cv2.imread(str(img_path))
         if img_bgr is None:
             print(f"  [건너뜀] 읽을 수 없는 사진: {img_path.name}")
             continue
         h, w = img_bgr.shape[:2]
-        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)   # albumentations는 RGB 기준
         objects = read_labels(lbl_dir / f"{img_path.stem}.txt", w, h)
-
         if (w, h) not in augs:
             augs[(w, h)] = build_augmentation(w, h, args.seed + len(augs))
         aug = augs[(w, h)]
 
-        for k in range(1, args.n + 1):
-            # 카드가 전부 화면 밖으로 나가 버린 결과면 최대 5번까지 다시 뽑기
-            for _ in range(5):
+        def augment(bgr, objs):
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            for _ in range(5):      # 물체가 전부 화면 밖으로 나가면 다시 뽑기
                 new_rgb, new_objs, removed = augment_one(
-                    img_rgb, objects, aug, args.min_area, args.min_visible)
-                if not objects or new_objs:
+                    rgb, objs, aug, args.min_area, args.min_visible)
+                if not objs or new_objs:
                     break
-            removed_total += removed
+            return cv2.cvtColor(new_rgb, cv2.COLOR_RGB2BGR), new_objs, removed
 
-            # 저장: 원본이름_aug1.jpg, 원본이름_aug1.txt ...
-            stem = f"{img_path.stem}_aug{k}"
-            new_bgr = cv2.cvtColor(new_rgb, cv2.COLOR_RGB2BGR)
-            nh, nw = new_bgr.shape[:2]
-            cv2.imwrite(str(img_dir / f"{stem}.jpg"), new_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
-            write_labels(lbl_dir / f"{stem}.txt", new_objs, nw, nh)
+        # (3-1) 살짝 변형
+        for k in range(1, args.n + 1):
+            new_bgr, new_objs, removed = augment(img_bgr, objects)
+            removed_total += removed
+            save(f"{img_path.stem}_aug{k}", new_bgr, new_objs, img_bgr, objects)
             made += 1
 
-            if args.preview:
-                # 방금 저장한 txt 를 다시 읽어서 그림 → 파일 내용이 진짜 맞는지 확인하는 효과
-                saved = read_labels(lbl_dir / f"{stem}.txt", nw, nh)
-                vis = side_by_side(draw_polygons(img_bgr, objects, names),
-                                   draw_polygons(new_bgr, saved, names))
-                cv2.imwrite(str(preview_dir / f"{stem}.jpg"), vis)
+        # (3-2) 다른 배경에 붙이기 → 그 위에 살짝 변형까지
+        if objects:
+            for k in range(1, args.paste + 1):
+                if bg_train and rng.random() < 0.8:
+                    bg = cv2.imread(str(bg_train[int(rng.integers(len(bg_train)))]))
+                    bg = fit_background(bg, w, h, rng) if bg is not None else None
+                else:
+                    bg = None
+                if bg is None:
+                    bg = synthetic_background(w, h, rng)
+                res = paste_objects(img_bgr, objects, bg, rng)
+                if res is None:
+                    continue
+                new_bgr, new_objs, removed = augment(*res)
+                removed_total += removed
+                save(f"{img_path.stem}_paste{k}", new_bgr, new_objs, img_bgr, objects)
+                pasted += 1
 
-        if i % 10 == 0 or i == len(originals):
+        if i % 50 == 0 or i == len(originals):
             print(f"  진행 {i}/{len(originals)}")
 
     write_data_yaml(out_dir, names)
 
-    # --- 결과 요약 ---
     def count(split):
         d = out_dir / split / "images"
         return len(list(d.iterdir())) if d.exists() else 0
 
     print("\n========== 완료 ==========")
-    print(f"새로 만든 사진: {made}장")
+    print(f"새로 만든 사진: 변형 {made}장 + 붙여넣기 {pasted}장")
     print(f"화면 밖으로 나가거나 너무 작아서 뺀 폴리곤: {removed_total}개")
     print(f"train {count('train')}장 / valid {count('valid')}장 / test {count('test')}장")
     print(f"학습할 때 쓸 파일: {out_dir / 'data.yaml'}")

@@ -36,7 +36,7 @@ MAX_PLANE_SLOPE = 0.15  # about 8.5 degrees; a drawer floor is nearly horizontal
 OCCUPIED_HEIGHT_MM = 12.  # above the floor plane = something is there (noise is below 6 mm RMS)
 MIN_COVERAGE = 0.6
 
-WALL_MARGIN_MM = 4.  # item outline to wall
+WALL_MARGIN_MM = 6.  # item outline to wall
 ITEM_CLEARANCE_MM = 8.  # item outline to a neighbouring item
 FINGER_THICKNESS_MM = 12.  # RG2 finger pad thickness along the closing axis
 FINGER_LENGTH_MM = 30.  # pad length across the closing axis
@@ -44,6 +44,8 @@ FINGER_WALL_MARGIN_MM = 2.
 FINGER_ITEM_CLEARANCE_MM = 3.
 ANGLE_STEP_DEG = 15.
 ROTATION_PENALTY_MM_PER_DEG = 0.05
+OFF_AXIS_PENALTY_MM = 10.  # prefer outlines parallel to the drawer walls (tighter packing)
+PACK_Y_WEIGHT = 0.35  # fill along the back wall first, then the next row
 MAX_ACCEPT_CHECKS = 40
 
 
@@ -354,8 +356,12 @@ def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
         finger_fits |= bool((~finger_bad).any())
         rows, cols = np.nonzero(~item_bad & ~finger_bad)
         wrapped = abs(math.remainder(rotation, 360.))
+        off_axis = OFF_AXIS_PENALTY_MM if abs(math.remainder(rotation, 90.)) > 1e-6 else 0.
         for row, col in zip(rows, cols):
-            score = float(clearance[row, col]) - ROTATION_PENALTY_MM_PER_DEG * wrapped
+            # Compact packing: slide toward the back-left corner (BASE low x = drawer back, low y) so the free space
+            # stays in one piece for later items. Centering each item in the largest gap would waste the drawer.
+            x, y = col * grid.step, row * grid.step
+            score = -(x + PACK_Y_WEIGHT * y) - ROTATION_PENALTY_MM_PER_DEG * wrapped - off_axis
             candidates.append((score, int(row), int(col), float(rotation)))
     if not candidates:
         if not item_fits:

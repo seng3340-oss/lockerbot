@@ -63,7 +63,18 @@ TEACH_POINTS = CARD_POINTS + TRAY_POINTS + DRAWER_POINTS
 MODEL_ANCHOR_LEVEL = 2  # cabinet_positions()/REFERENCE_UPPER_GRIP 이 2층 닫힌 손잡이 기준
 DRAWER_VIEW_POINTS = ("drawer_view_1", "drawer_view_2")  # 열린 서랍 안쪽 관측 자세(--teach-floor 가 사용)
 SPACE_FILE = Path.home() / ".config/lockerbot/lab-drawer-space.json"
-PLACE_GAP_MM = 4.  # 놓을 때 물품 바닥과 서랍 바닥 사이 간격
+PLACE_GAP_MM = 2.  # 놓을 때 물품 바닥과 서랍 바닥 사이 간격(살포시)
+PLACE_HOVER_MM = 12.  # 이 높이까지는 보통 속도, 그 아래는 천천히 내려 놓는다
+PLACE_FINAL_SPEED_MM_S = 8.
+PLACE_SETTLE_SECONDS = 0.6  # 내려놓은 뒤 손가락을 열기 전/후 안정 시간
+# RG2 파지력(N). 드라이버는 처음에 최대 40 N 이라 너무 세다. 접촉 힘으로 닫고, 잡혔다고 보면 조금만 더 준다.
+# 'i'/'d' 명령이 2.5 N 씩 올리고 내린다. (닫기 전 힘, 잡은 뒤 최종 힘)
+GRIP_FORCE_N = {"car_key": (20., 30.)}  # 차키는 무거워 더 단단히
+GRIP_FORCE_DEFAULT_N = (12.5, 20.)
+CARD_GRIP_FORCE_N = 40.  # 카드는 실물에서 검증된 기본(최대)을 그대로 쓴다
+GRIP_FORCE_STEP_N = 2.5
+GRIP_MAX_FORCE_N = 40.
+GRIP_CONTACT_SECONDS = 0.8
 PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
 DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
 
@@ -522,6 +533,8 @@ def item_grasp_angles(short_axis_deg, taught_angles):
 class LabMotion:
     card_reach_mm = CARD_REACH_MM
     card_entry = "movej"
+    soft_grip = True
+    _grip_tenths = None  # 드라이버가 기억하는 RG2 힘(0.1 N). 모르면 None
 
     def __init__(self, robot, teaching, drawer_io):
         self.robot, self.teaching, self.drawer_io = robot, teaching, drawer_io
@@ -536,6 +549,40 @@ class LabMotion:
         if not client.wait_for_service(timeout_sec=3):
             raise RuntimeError(f"서랍 그리퍼 출력 서비스 없음: {client.srv_name}")
         robot.client["drawer_out"] = client, service
+
+    def set_grip_force(self, force_n):
+        """RG2 파지력을 force_n 근처로 맞춘다(2.5 N 단위). 열려 있을 때만 호출한다: 'i'/'d'는 현재 폭 명령을 다시 보낸다."""
+        target = int(round(min(force_n, GRIP_MAX_FORCE_N) / GRIP_FORCE_STEP_N)) * 25
+        if self._grip_tenths is None:
+            for _ in range(int(GRIP_MAX_FORCE_N / GRIP_FORCE_STEP_N)):  # 바닥(0 N)까지 내려 기준을 만든다
+                self.robot.gripper("d")
+            self._grip_tenths = 0
+        while self._grip_tenths > target:
+            self.robot.gripper("d")
+            self._grip_tenths -= 25
+        while self._grip_tenths < target:
+            self.robot.gripper("i")
+            self._grip_tenths += 25
+
+    def open_for_item(self, opening, label):
+        """물품 폭에 맞춰 열고, 닫을 때 쓸 접촉 힘을 미리 맞춘다."""
+        self.robot.gripper(str(opening))
+        if self.soft_grip:
+            self.set_grip_force(GRIP_FORCE_N.get(label, GRIP_FORCE_DEFAULT_N)[0])
+
+    def grip_item(self, label):
+        """접촉 힘으로 닫고, 잡혔다고 보면 힘을 조금만 더 올린다(세게 쥐지 않는다)."""
+        self.robot.gripper("c")
+        time.sleep(GRIP_CONTACT_SECONDS if self.soft_grip else 1.)
+        if not self.soft_grip:
+            return
+        contact, final = GRIP_FORCE_N.get(label, GRIP_FORCE_DEFAULT_N)
+        for _ in range(int(round((final - contact) / GRIP_FORCE_STEP_N))):
+            self.robot.gripper("i")  # 닫힌 상태에서 힘만 올린다
+            self._grip_tenths += 25
+            time.sleep(0.2)
+        print(f"[파지력] {label}: {contact:g} N 접촉 → {final:g} N", flush=True)
+        time.sleep(0.4)
 
     def joint(self, label, target):
         from track_card_v5 import view_joint_angles
@@ -723,6 +770,9 @@ class LabMotion:
         if plan is None:
             raise RuntimeError("카드 집기점이 v5 접근 범위 밖입니다.")
         # v5는 접촉 보정 없이 계획 자세를 그대로 쓴다(correction 0).
+        if self.soft_grip:
+            self.robot.gripper("o")
+            self.set_grip_force(CARD_GRIP_FORCE_N)  # 카드는 검증된 최대 힘(이전 물품 파지로 낮아진 힘을 되돌린다)
         approach, grasp, retreat = self.choose_card_route(tracker, view, plan, 0.)
         if self.card_reach_mm:
             # grip TCP를 J6 쪽으로 card_reach_mm 짧게 잡은 것과 같다: 접근점은 그대로 두고 진입점과 들기점만 더 깊이.
@@ -800,11 +850,10 @@ class LabMotion:
             self.taught("tray_scan")
             current, _ = self.robot.tcp()
             self.robot.move_camera_view(current, above)
-            self.robot.gripper(str(opening))
+            self.open_for_item(opening, label)
             time.sleep(1.)
             self.line(pick, speed=25.)
-            self.robot.gripper("c")
-            time.sleep(1.)
+            self.grip_item(label)
             operator(f"{label} 물품이 그리퍼에 정상적으로 잡혔습니다.")
             self.line(above)
             self.joint("서랍 Safe Point", SAFE)
@@ -961,20 +1010,23 @@ class LabMotion:
                 self.taught("tray_scan")
                 current, _ = self.robot.tcp()
                 self.robot.move_camera_view(current, pick["above"])
-                self.robot.gripper(str(pick["opening"]))
+                self.open_for_item(pick["opening"], pick["label"])
                 time.sleep(1.)
                 self.line(pick["pick"], speed=25.)
-                self.robot.gripper("c")
-                time.sleep(1.)
+                self.grip_item(pick["label"])
                 operator(f"{pick['label']} 물품이 그리퍼에 정상적으로 잡혔습니다.")
                 self.line(pick["above"])
                 self.joint("서랍 Safe Point", SAFE)
                 current, _ = self.robot.tcp()
                 self.robot.move_camera_view(current, slot_above)
-                self.line(slot_place, speed=25.)
+                # 살포시 놓기: 접근은 보통 속도로 놓을 높이 위 PLACE_HOVER_MM 까지, 마지막은 천천히 내려 바닥 위 PLACE_GAP_MM 에서 놓는다.
+                hover = [*slot_place[:2], slot_place[2] + PLACE_HOVER_MM, *slot_place[3:]]
+                self.line(hover, speed=35.)
+                self.line(slot_place, speed=PLACE_FINAL_SPEED_MM_S)
+                time.sleep(PLACE_SETTLE_SECONDS)
                 # 계획은 이 벌림 폭의 손가락 스윕 기준이다. 전체 개방("o")은 이웃·벽에 닿을 수 있어 쓰지 않는다.
                 self.robot.gripper(str(pick["opening"]))
-                time.sleep(1.)
+                time.sleep(PLACE_SETTLE_SECONDS)
                 self.line(slot_above)
             self.drawer(level, False)
             for index in order:
@@ -1063,6 +1115,7 @@ def run(args):
                     robot.view_joints[tuple(poses[name])] = joints
         motion = LabMotion(robot, teaching, args.drawer_io)
         motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
+        motion.soft_grip = not args.no_soft_grip
         print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
         listen_for_wake_word(120.)
         dialog.say("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.")
@@ -1171,6 +1224,8 @@ def main():
                         help="카드 쪽으로 손끝을 더 깊이 넣는 거리. grip TCP z를 이만큼 줄인 것과 같음(기본 25)")
     parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
+    parser.add_argument("--no-soft-grip", action="store_true",
+                        help="물품 파지력을 낮추지 않고 예전처럼 최대 힘으로 닫음")
     parser.add_argument("--no-preview", action="store_true", help="카드 인식 미리보기 창을 열지 않음")
     parser.add_argument("--accept-any-card", action="store_true",
                         help="교육장 시험 전용: 카드가 보이면 종류와 무관하게 인식된 사용자 본인 출입증으로 처리")

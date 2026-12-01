@@ -262,7 +262,7 @@ class LabVision:
         try:
             if load_face:
                 self._load_face(face_models)
-            self._card_model = self._load_yolo(card_weights)
+            self._card_model = self._load_card_model(card_weights)
             self._item_model = self._load_yolo(item_weights)
             self._source = SharedSource(self._vision.RealSenseSource(width=camera_size[0], height=camera_size[1]))
             if self._preview_enabled:
@@ -302,6 +302,15 @@ class LabVision:
             raise LabVisionError(f"YOLO weights not found: {path}")
         from ultralytics import YOLO
         return YOLO(str(path))
+
+    def _load_card_model(self, weights):
+        """Card YOLO weights; class names are normalised to '<user>_card' (the EXP03 release names them just '<user>')."""
+        model = self._load_yolo(weights)
+        names = _model_names(model)
+        fixed = {index: name if name.endswith("_card") else f"{name}_card" for index, name in names.items()}
+        if fixed != names:
+            model.model.names = fixed
+        return model
 
     def _load_face(self, spec):
         config = dict(spec) if isinstance(spec, dict) else {"db": spec}

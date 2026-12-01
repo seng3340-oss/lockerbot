@@ -11,18 +11,28 @@ class TestGrip(unittest.TestCase):
     def check(self, name, width, grip=True, busy=False, **kw):
         return check_grip(P, name, RG2Sample(width,busy,grip,0,10), now=10, safety_ok=True, **kw)
     def test_bounds(self):
-        for name,lo,hi in [('candy_can',36,44),('lip_balm',16.2,19.8),('ear_phone_case',48.6,59.4),('car_key',36,44),('card',0.5,1.5)]:
+        for name,lo,hi in [('candy_can',48,52),('lip_balm',26,32),('ear_phone_case',48.6,59.4),('car_key',36,44)]:
             with self.subTest(name=name):
                 self.assertEqual(self.check(name,lo),GripCode.OK)
-                self.assertEqual(self.check(name,hi),GripCode.WRONG)
                 self.assertEqual(self.check(name,lo-0.1,False),GripCode.NO_GRIP)
                 self.assertEqual(self.check(name,lo-0.1),GripCode.NARROW)
+        self.assertEqual(self.check('candy_can',52),GripCode.OK)
+        self.assertEqual(self.check('candy_can',52.1),GripCode.WRONG)
+        self.assertEqual(self.check('lip_balm',32),GripCode.OK)
+        self.assertEqual(self.check('lip_balm',32.1),GripCode.WRONG)
+        self.assertEqual(self.check('ear_phone_case',59.4),GripCode.WRONG)
+        self.assertEqual(self.check('car_key',44),GripCode.WRONG)
+    def test_card_closed_success(self):
+        self.assertEqual(self.check('card',1),GripCode.OK)
+        self.assertEqual(self.check('card',0),GripCode.OK)
+        self.assertEqual(self.check('card',0,False),GripCode.NO_GRIP)
+        self.assertEqual(self.check('card',0,False,transporting=True),GripCode.LOST)
     def test_handle(self):
         self.assertEqual(self.check('drawer_handle',14),GripCode.OK)
         self.assertEqual(self.check('drawer_handle',0,False),GripCode.NO_GRIP)
         self.assertEqual(self.check('drawer_handle',14.1),GripCode.WRONG)
     def test_other(self):
-        self.assertEqual(self.check('lip_balm',18,False),GripCode.UNCONFIRMED)
+        self.assertEqual(self.check('lip_balm',28,False),GripCode.UNCONFIRMED)
         self.assertEqual(self.check('lip_balm',18,busy=True),GripCode.WAIT)
         self.assertEqual(self.check('lip_balm',18,False,transporting=True),GripCode.LOST)
         self.assertEqual(self.check('lip_balm',20,transporting=True),GripCode.LOST)

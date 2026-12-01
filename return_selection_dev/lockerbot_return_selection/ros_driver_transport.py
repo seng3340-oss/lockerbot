@@ -194,9 +194,12 @@ def connect_doosan_backend(node,teaching,policy,settings,*,validate_path=None,al
     transport=_RosServiceTransport(node,settings,types,callback_group,joint_type=joint_type,
                                    stop_settings=stop_settings,notify_admin=notify_admin,record_stop=record_stop)
     backend = DoosanRG2Backend(teaching,policy,settings,transport=transport,validate_path=validate_path)
+    # 실제/가상 모든 경로에서 정책이 제공되면 실행 시점 안전예외 판정을 상시 사용한다.
+    manager = None if exception_policy is None else ExceptionManager(exception_policy, clock=backend.clock)
+    backend.exception_manager = manager
     if monitor_enabled:
         backend.motion_monitor = MotionMonitor(
-            transport, motion_policy, grip_policy, ExceptionManager(exception_policy),
+            transport, motion_policy, grip_policy, manager or ExceptionManager(exception_policy),
             transport.safety_stop, read_grip=read_grip, record=record_monitor,
         )
     return backend

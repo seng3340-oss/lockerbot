@@ -16,7 +16,7 @@ import threading
 
 from .demo_config import _object, _unique_pairs, _invalid_number
 from .doosan_driver import DriverCommand, doosan_posx, rotation_from_quaternion
-from .exception_manager import Context
+from .exception_manager import Action, Context
 from .perception import Observation, Pose, _pose_problem
 from .robot_connection import ConnectionReport, GuardedRobotConnection
 from .selection import Code, OperationStatus, SelectionError, require_text, require_time
@@ -24,6 +24,18 @@ from .teaching import TaughtPose, _coordinates
 
 
 OPERATIONS = ("STORE_ITEM", "RETURN_ITEM", "TEMP_MOVE_ITEM", "RESTORE_ITEM")
+
+
+class SafetyFault(SelectionError):
+    """실행 시점 물리 상태 불확실 → STEP 6-3 안전예외 ID로 분류한다.
+
+    기존 SelectionError 계약(코드·메시지)은 그대로 유지하고, 실행기 catch에서만
+    ExceptionManager/SafetyStop으로 연결한다. 계획 단계 오류는 이 예외를 쓰지 않는다.
+    """
+
+    def __init__(self, exception_id, message, code=Code.STATE_UNKNOWN):
+        self.exception_id = exception_id
+        super().__init__(code, message)
 
 
 @dataclass(frozen=True)
@@ -426,6 +438,52 @@ class ItemTransferExecutor:
         finally:
             self._lock.release()
 
+    def _apply_safety_exception(self, step, exc, deadline, moving):
+        """B 실패를 STEP 6-3 판정과 STEP 6-4 정지/잠금으로 연결한다.
+
+        정책이 없는 기존 시험·단독 경로에서는 이전과 같은 보수적 정지 요청을 쓴다.
+        RETRY 판정이어도 실행기는 이미 실패했으므로 다음 명령으로 진행하지 않는다.
+        """
+        eid = getattr(exc, 'exception_id', None)
+        manager = getattr(self.driver, 'exception_manager', None)
+        stop = getattr(getattr(self.driver, 'transport', None), 'safety_stop', None)
+        if eid is None or manager is None:
+            if not self.driver._command_attempted:
+                return ""
+            try:
+                return self.driver._request_stop()
+            except Exception:
+                return "; 팔 정지 요청 결과 미확인"
+        context = Context(step.task_id, step.item_id, step.operation, deadline,
+                          moving=moving, physical_state_known=False, stopped_confirmed=False,
+                          safe_to_retry_motion=False, safe_to_skip=False)
+        try:
+            decision = manager.handle_exception(eid, context)
+        except Exception as policy_error:
+            note = f"; {eid} 정책 판정 실패: {policy_error}"
+            if self.driver._command_attempted:
+                note += self.driver._request_stop()
+            return note
+        note = f"; 안전예외 {decision.exception_id}={decision.action.value}"
+        try:
+            if stop is None:
+                if decision.stop_required or decision.lock_required:
+                    note += self.driver._request_stop()
+                return note
+            result = stop.snapshot()
+            if decision.stop_required or decision.lock_required:
+                result = stop.apply_decision(decision)
+            if decision.action == Action.DIAGNOSE:
+                result = stop.diagnose_once()
+            if result is not None:
+                note += f", 정지={getattr(result.state, 'value', result.state)}"
+                note += ", 확인됨" if getattr(result, 'stop_confirmed', False) else ", 미확인"
+                if result.admin_required:
+                    note += ", 관리자 확인 필요"
+        except Exception as stop_error:
+            note += f"; 안전 정지/잠금 적용 실패: {stop_error}"
+        return note
+
     def execute(self, step):
         if not self._lock.acquire(blocking=False):
             return TransferReport(OperationStatus(Code.BUSY, "소지품 실행 중입니다."))
@@ -433,6 +491,7 @@ class ItemTransferExecutor:
         started = False
         confirmed = False
         payload = None
+        deadline = None
         try:
             # Fingerprint the original ROS-equivalent request before any live lookup.
             key = json.dumps([step.session_id, step.task_id, step.step_id])
@@ -460,11 +519,11 @@ class ItemTransferExecutor:
             self._path(step, commands, deadline)
             self.driver._ready(deadline)
             if self.driver._grip(deadline) != (False, False):
-                raise SelectionError(Code.STATE_UNKNOWN, "그리퍼가 이미 물체를 잡았거나 동작 중입니다.")
+                raise SafetyFault("GR-04", "그리퍼가 이미 물체를 잡았거나 동작 중입니다.")
             self.driver._sample(self.driver.clock(), deadline)
             # Re-read after planning/status waits: no stale observation reaches the first command.
             if context != self._context(step):
-                raise SelectionError(Code.STALE_STATE, "실행 준비 중 인식·상태·적치 조건이 바뀌었습니다.")
+                raise SafetyFault("CV-07", "실행 준비 중 인식·상태·적치 조건이 바뀌었습니다.", Code.STALE_STATE)
             self.driver._remaining(deadline)
             self.journal.begin(key, fingerprint, step.result_event_id)
             started = True
@@ -484,13 +543,13 @@ class ItemTransferExecutor:
                                               profile=profile, object_class=context.observation.label)
                     elif command.kind == "GRIPPER_CLOSE":
                         if context != self._context(step):
-                            raise SelectionError(Code.STALE_STATE, "집기 직전 상태·인식이 바뀌었습니다.")
+                            raise SafetyFault("CV-07", "집기 직전 상태·인식이 바뀌었습니다.", Code.STALE_STATE)
                         self.driver._gripper(True, deadline, close_command=context.close_command)
                     elif command.kind == "GRIPPER_OPEN":
                         if index > 0:
                             now = self.now()
                             if now >= context.slot.valid_until or now >= context.session.expires_at:
-                                raise SelectionError(Code.STATE_UNKNOWN, "적치 공간 확인 또는 인증이 만료되어 자동 해제를 차단합니다.")
+                                raise SafetyFault("OR-08", "적치 공간 확인 또는 인증이 만료되어 자동 해제를 차단합니다.")
                         self.driver._gripper(False, deadline)
                         if index > 0:
                             released_at = self.now()
@@ -503,21 +562,20 @@ class ItemTransferExecutor:
                         if (not isinstance(observation, Observation) or observation.item_id != step.item_id
                                 or not observation.detection_id or _pose_problem(observation, self.now())
                                 or observation.grasp_pose.observed_at < confirmation_since):
-                            raise SelectionError(Code.STATE_UNKNOWN, "놓은 뒤 목적지의 새 물품 인식을 확인하지 못했습니다.")
+                            raise SafetyFault("OR-08", "놓은 뒤 목적지의 새 물품 인식을 확인하지 못했습니다.")
                         actual = self._base_pose(observation.grasp_pose, "confirmed_destination")
                         planned = self._base_pose(step.place_pose, "destination")
                         if math.dist(actual.position, planned.position) > self.policy.placement_tolerance_m:
-                            raise SelectionError(Code.STATE_UNKNOWN, "물품이 확인된 목적지 범위에 없습니다.")
+                            raise SafetyFault("OR-08", "물품이 확인된 목적지 범위에 없습니다.")
                         confirmed = True
                 status = OperationStatus(Code.OK, "파지·이동·해제·목적지 물품 확인을 완료했습니다.")
             except Exception as exc:
                 self._faulted = self.driver._faulted = True
-                stop_note = ""
-                if self.driver._command_attempted:
-                    try:
-                        stop_note = self.driver._request_stop()
-                    except Exception:
-                        stop_note = "; 팔 정지 요청 결과 미확인"
+                # B 게이트 실패는 물리 상태 미확정 안전예외로 판정·정지·잠금한다.
+                context_deadline = (deadline if deadline is not None
+                                    else self.driver.clock() + step.timeout_seconds)
+                stop_note = self._apply_safety_exception(
+                    step, exc, context_deadline, moving=bool(self.driver._command_attempted))
                 status = OperationStatus(Code.TIMEOUT if isinstance(exc, TimeoutError) else Code.STATE_UNKNOWN,
                                          f"물품 동작 완료 확인 실패: {exc}{stop_note}. 자동 재집기·해제·복원하지 않습니다.")
             outcome = "SUCCESS" if confirmed else "UNKNOWN"

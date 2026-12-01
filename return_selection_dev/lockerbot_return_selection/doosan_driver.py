@@ -185,6 +185,8 @@ class DoosanRG2Backend:
         self._faulted=False;self._completed={};self._lock=threading.Lock()
         self._command_attempted=False
         self.motion_monitor = None
+        # 실행 시점 안전예외 판정(STEP 6-3). 정책이 연결된 경우 item_transfer가 사용한다.
+        self.exception_manager = None
 
     def commands(self,step):
         for field in ("session_id","task_id","step_id"):require_text(getattr(step,field,None),field)

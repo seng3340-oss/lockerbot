@@ -43,7 +43,7 @@ class TestMonitor(unittest.TestCase):
                                notify_admin=lambda r: self.notices.append(r) or True)
         self.policy = load_motion_policy(ROOT/'config/motion_monitor_test.yaml')
         with open(ROOT/'config/safety_policy.yaml', encoding='utf-8') as f: self.grip_policy = yaml.safe_load(f)
-        self.width, self.grip, self.busy, self.safe, self.age = 40, True, False, True, 0
+        self.width, self.grip, self.busy, self.safe, self.age = 50, True, False, True, 0
         self.monitor = MotionMonitor(self.tr,self.policy,self.grip_policy,self.manager,self.stop,
                                      read_grip=self.read_grip, record=self.logs.append,clock=self.clock.now)
         self.ctx = Context('task','item','transport',deadline=20.)

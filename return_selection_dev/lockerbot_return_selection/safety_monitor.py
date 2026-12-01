@@ -58,6 +58,9 @@ def read_rg2_sample(client, unit_id=65, clock=time.monotonic):
 def grip_bounds(policy, object_class):
     """비율 경계에서 부동소수점 오판정을 피하기 위해 Decimal을 사용한다."""
     obj = policy['objects'][object_class]
+    if obj.get('close_only') is True:
+        # 카드는 폭 측정 없이 닫힘 완료(Grip 비트)로만 성공을 판정한다.
+        return None, None, None
     dec = lambda v: Decimal(str(v))
     if 'min_width_mm' in obj:
         low, high = dec(obj['min_width_mm']), dec(obj['max_width_mm'])
@@ -66,7 +69,7 @@ def grip_bounds(policy, object_class):
         ref = dec(obj['grip_width_mm'])
         low, high = ref * dec(policy['grip_policy']['lower_ratio']), ref * dec(policy['grip_policy']['upper_ratio'])
         inclusive = False
-    if not (low.is_finite() and high.is_finite() and 0 <= low < high <= 110):
+    if not (low.is_finite() and high.is_finite() and 0 <= low < high <= dec(policy['gripper']['max_opening_mm'])):
         raise ValueError('파지 허용 범위 오류')
     return low, high, inclusive
 
@@ -91,6 +94,11 @@ def check_grip(policy, object_class, sample, *, now=None, transporting=False, sa
         return GripCode.INVALID
     if sample.busy:
         return GripCode.INVALID if transporting else GripCode.WAIT
+    if low is None:
+        # 카드: 닫힘 완료 + Grip 비트면 폭과 무관하게 성공.
+        if transporting and not sample.grip:
+            return GripCode.LOST
+        return GripCode.OK if sample.grip else GripCode.NO_GRIP
     width = Decimal(str(sample.width_mm))
     too_wide = width > high if inclusive else width >= high
     if transporting and (not sample.grip or width < low or too_wide):

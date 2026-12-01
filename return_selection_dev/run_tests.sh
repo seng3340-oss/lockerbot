@@ -3,6 +3,7 @@
 set -eo pipefail
 TASK_DEV_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$TASK_DEV_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 TASK_REFERENCE_ROOT="$(python3 "$TASK_DEV_ROOT/lockerbot_return_selection/reference.py")"
 
 case "${1:-}" in

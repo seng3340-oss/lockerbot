@@ -437,6 +437,7 @@ class NativeRobotExecutorTests(unittest.TestCase):
 
     def test_unavailable_service_never_sends_motion(self):
         self.stop_spin()
+        self.server._closing.clear()  # stop_spin closes admission for shutdown; this test keeps using the server
         self.fake_node.destroy_service(self.services.pop("get_current_tcp"))
         self.start_spin()
         self.assertFalse(self.send().result.status.success)

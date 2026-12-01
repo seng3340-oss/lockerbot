@@ -204,7 +204,16 @@ class _FakeGripperServer:
 
 
 class _StubBase:
-    """OnRobotRGNode 대신 쓰는 최소 객체(단위 변환만 제공, ROS 노드 생성 없음)."""
+    """OnRobotRGNode 대신 쓰는 RG2 테스트 객체. ROS 노드를 만들지 않는다."""
+
+    max_force = 400
+    max_width = 1100
+
+    @staticmethod
+    def get_logger():
+        import logging
+
+        return logging.getLogger("lockerbot.modbus.selftest")
 
     @staticmethod
     def jointValueToWidth(value):

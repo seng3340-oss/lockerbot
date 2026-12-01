@@ -1,7 +1,7 @@
-"""Voice helper that runs inside the WakeupWord_STT_LLM virtual environment.
+"""Voice helper (microphone STT, GPT intent, text-to-speech) using the modules in scripts/voice/.
 
-lab_entry.py starts it as a subprocess (``<voice venv python> lab_voice_worker.py <command>``) so the
-robot environment does not need sherpa-onnx / openai. Results are printed as single marker lines:
+lab_entry.py starts it as a subprocess (``python lab_voice_worker.py <command>``) so an audio or network
+failure never takes the robot process down. Results are printed as single marker lines:
 
   listen  : microphone -> streaming Korean STT          -> LOCKERBOT_VOICE=["result"|"timeout", "text"]
   intent  : JSON on stdin {transcript, employee, attendance, pending_offer?}
@@ -22,7 +22,8 @@ import subprocess
 import sys
 import tempfile
 
-VOICE_DIR = Path(os.environ.get("LOCKERBOT_VOICE_DIR", Path.home() / "협동2_단위_테스트/WakeupWord_STT_LLM"))
+VOICE_DIR = Path(__file__).resolve().parent / "voice"
+ENV_FILE = Path(__file__).resolve().parents[1] / ".env"  # OPENAI_API_KEY (optional; never committed)
 sys.path.insert(0, str(VOICE_DIR))
 
 TTS_MODEL = os.environ.get("LOCKERBOT_TTS_MODEL", "gpt-4o-mini-tts")
@@ -63,7 +64,7 @@ def interpret(payload: dict) -> dict:
     from decision import ITEMS, ONTOLOGY
     from openai_intent import openai_interpreter
 
-    interpreter = openai_interpreter(VOICE_DIR / ".env")
+    interpreter = openai_interpreter(ENV_FILE)
     pending = payload.get("pending_offer")
     context = {
         "transcript": payload["transcript"],
@@ -85,7 +86,7 @@ def speak_openai(text: str) -> bool:
     from dotenv import load_dotenv
     from openai import OpenAI
 
-    load_dotenv(VOICE_DIR / ".env")
+    load_dotenv(ENV_FILE)
     if not os.environ.get("OPENAI_API_KEY", "").strip():
         return False
     client = OpenAI(timeout=10.0, max_retries=0)

@@ -15,8 +15,11 @@ from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TRACKER = Path.home() / "card_tcp_tracking_test"
-VOICE = Path.home() / "협동2_단위_테스트/WakeupWord_STT_LLM"
+# Everything the demo needs lives in this repository (set up once with `bash scripts/lockerbot.sh setup`).
+TRACKER = ROOT / "scripts/card_tracker"  # track_card*.py: robot services, hand-eye, card pose
+VOICE = ROOT / "scripts/voice"  # wake word, Korean STT, GPT intent
+LAB_CONFIG = ROOT / "config/lab"  # taught poses and drawer floors of the lab cell
+PERCEPTION_CONFIG = ROOT / "ws_cobot2/src/lockerbot_perception/config"
 FACE_MODELS = ROOT / "training/face_recognition_test/models"
 CARD_WEIGHTS = ROOT / "training/card_train/runs/segment/team_card/weights/best.pt"
 ITEM_WEIGHTS = ROOT / "training/object_train/runs/segment/dummy_object/weights/best.pt"
@@ -61,7 +64,7 @@ DRAWER_POINTS = ("drawer_center_above", "drawer_center_place")
 TEACH_POINTS = CARD_POINTS + TRAY_POINTS + DRAWER_POINTS
 MODEL_ANCHOR_LEVEL = 2  # cabinet_positions()/REFERENCE_UPPER_GRIP 이 2층 닫힌 손잡이 기준
 DRAWER_VIEW_POINTS = ("drawer_view_1", "drawer_view_2")  # 열린 서랍 안쪽 관측 자세(--teach-floor 가 사용)
-SPACE_FILE = Path.home() / ".config/lockerbot/lab-drawer-space.json"
+SPACE_FILE = LAB_CONFIG / "lab-drawer-space.json"
 PLACE_GAP_MM = 2.  # 놓을 때 물품 바닥과 서랍 바닥 사이 간격(살포시)
 PLACE_HOVER_MM = 12.  # 이 높이까지는 보통 속도, 그 아래는 천천히 내려 놓는다
 PLACE_FINAL_SPEED_MM_S = 8.
@@ -131,7 +134,7 @@ def voice_worker():
 
 
 def listen_for_wake_word(timeout):
-    python = VOICE / ".venv/bin/python"
+    python = sys.executable
     try:
         result = subprocess.run([str(python), "-u", str(Path(__file__).resolve()), "--voice-worker", "wake"],
                                 stdout=subprocess.PIPE, check=True, text=True, timeout=timeout)
@@ -745,7 +748,7 @@ class LabMotion:
         self.joint_pose(tracker, approach, "접근점 복귀")
 
     def store_badge(self, tracker, view, target, correction):
-        # 집기 순서는 card_tcp_tracking_test의 v5 execute_card_grasp 와 같다:
+        # 집기 순서는 scripts/card_tracker/track_card_v5.py 의 execute_card_grasp 와 같다:
         # MoveJ 접근 → 직선 구간 IK 사전 검사 → 저속 MoveJ 진입(특이점 회피) → RG2 닫기 → 들기 → 접근점 복귀.
         # 달라지는 점은 마지막에 카드를 홀더가 아니라 수납함 고정 상판에 놓는 것뿐이다.
         from track_card_v5 import GRIPPER_SETTLE_SECONDS, make_approach_plan
@@ -1308,10 +1311,10 @@ def main():
     parser.add_argument("--card-view-tilt", type=float, default=15., metavar="DEG",
                         help="카드 관측 카메라 광축을 수직에 가깝게 세우는 각도(기본 15, 0이면 원래 자세)")
     parser.add_argument("--contact-z", type=float, default=-10., metavar="MM")
-    parser.add_argument("--teaching", type=Path, default=Path.home() / ".config/lockerbot/lab-teaching.json")
+    parser.add_argument("--teaching", type=Path, default=LAB_CONFIG / "lab-teaching.json")
     parser.add_argument("--db", type=Path, default=Path.home() / ".local/state/lockerbot/lab.sqlite3")
-    parser.add_argument("--poses", type=Path, default=TRACKER / "poses_v5.json")
-    parser.add_argument("--calibration", type=Path, default=TRACKER / "hand_eye.json")
+    parser.add_argument("--poses", type=Path, default=PERCEPTION_CONFIG / "handover_poses_v5.json")
+    parser.add_argument("--calibration", type=Path, default=PERCEPTION_CONFIG / "handover_hand_eye.json")
     parser.add_argument("--face-models", type=Path, default=FACE_MODELS)
     parser.add_argument("--card-weights", type=Path, default=CARD_WEIGHTS)
     parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
@@ -1362,7 +1365,7 @@ def main():
         print(json.dumps(teaching, ensure_ascii=False, indent=2))
         return
     for path in (args.poses, args.calibration, args.card_weights, args.item_weights,
-                 VOICE / ".venv/bin/python"):
+                 VOICE / "hello_rokey_8332_32.tflite"):
         if not path.is_file():
             parser.error(f"파일을 찾을 수 없습니다. {path}")
     teaching = load_teaching(args.teaching)

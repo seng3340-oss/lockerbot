@@ -1,0 +1,5 @@
+experiment,model,precision_pct,recall_pct,box_map50_95_pct,mask_map50_95_pct,epochs,train_time_s,inference_ms,fused_gflops,fused_parameters
+EXP00,YOLO11n-seg,73.43,72.42,70.71,65.95,72,583.312,3.741248,9.6,2835348
+EXP01,YOLO11n-seg,99.43,100,99.35,95.09,100,670.187,3.156926,9.7,2850196
+EXP02,YOLO11n-seg,100,100,98.27,96.48,100,743.333,2.980484,9.7,2850196
+EXP03,YOLO26n-seg,99.19,100,99.25,97.08,98,999.141,4.258837,9.1,2704512

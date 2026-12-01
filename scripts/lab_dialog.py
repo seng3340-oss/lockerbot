@@ -3,9 +3,9 @@
 * ``say``      prints the robot's line and speaks it (OpenAI TTS -> edge-tts -> spd-say, see lab_voice_worker).
 * ``hear``     listens on the microphone (sherpa-onnx streaming Korean STT); falls back to typing.
 * ``understand`` sends the sentence to the same GPT-4o interpreter that server_hybrid.py uses
-               (``WakeupWord_STT_LLM``); if that is unavailable a small keyword fallback is used.
+               (scripts/voice/); if that is unavailable (no API key / no network) a small keyword fallback is used.
 
-Everything voice-related runs in the WakeupWord_STT_LLM virtual environment through
+Everything voice-related runs in the project virtual environment (.venv) through
 ``lab_voice_worker.py`` so the robot environment needs no extra packages.
 """
 
@@ -56,7 +56,7 @@ def keyword_intent(text):
 class Dialog:
     def __init__(self, voice_dir, *, speak=True, typed=False, input_fn=input, runner=None):
         self.voice_dir = Path(voice_dir)
-        self.python = self.voice_dir / ".venv/bin/python"
+        self.python = sys.executable  # same virtual environment as the demo (scripts/requirements-lab.txt)
         self.speak, self.typed, self.input_fn = speak, typed, input_fn
         self._runner = runner or self._subprocess
         self._mic_failed = False
@@ -65,7 +65,7 @@ class Dialog:
     def _subprocess(self, args, stdin=None, timeout=60):
         return subprocess.run([str(self.python), "-u", str(WORKER), *args], input=stdin, text=True,
                               stdout=subprocess.PIPE, stderr=None, timeout=timeout, check=False,
-                              env={**os.environ, "LOCKERBOT_VOICE_DIR": str(self.voice_dir)}).stdout
+                              env=os.environ.copy()).stdout
 
     @staticmethod
     def _marker(output, name):

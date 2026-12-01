@@ -48,9 +48,16 @@ PUSH_MAX_MM = 60.  # never push farther than this in one go
 PUSH_MIN_MM = 8.  # a shorter push does not free useful space
 PUSH_STEP_MM = 2.  # sweep resolution when checking the path
 PUSH_NEIGHBOR_CLEARANCE_MM = 6.  # the pushed item must stay this far from other items
-PUSHER_WIDTH_MM = 40.  # closed RG2 tip block seen from the push direction (conservative)
-PUSHER_BEHIND_MM = 35.  # gripper body that trails behind the contact point at a tilt
-PUSH_APPROACH_GAP_MM = 15.  # the tip starts this far behind the item
+PUSH_TILT_DEG = 20.  # keep equal to lab_entry.PUSH_TILT_DEG (the gripper leans this far into the push)
+PUSHER_WIDTH_MM = 30.  # closed RG2 finger pads seen from the push direction
+PUSH_TIP_DEPTH_MM = 12.  # pad thickness behind the contact point
+PUSH_APPROACH_GAP_MM = 8.  # the tip starts this far behind the item
+PUSH_HEIGHT_FRACTION = 0.4  # contact height = this fraction of the item height ...
+PUSH_CONTACT_MIN_MM = 8.  # ... but within these limits (keep equal to lab_entry)
+PUSH_CONTACT_MAX_MM = 25.
+PUSH_DEFAULT_NEIGHBOR_HEIGHT_MM = 30.  # assumed height of unlabeled neighbours
+PUSH_MAX_PER_ITEM = 2  # pushes that may be planned in a row to make room for one new item
+PUSH_BEAM_WIDTH = 4  # candidates kept per search level
 PUSHER_WALL_MARGIN_MM = 3.
 PUSH_AREA_SLACK = 1.2  # free area must exceed the new item's outline area by this factor before a push is considered
 PUSH_DIRECTIONS = ((1., 0.), (-1., 0.), (0., 1.), (0., -1.))
@@ -378,6 +385,26 @@ def _blocked_overlap(blocked, kernel, half):
     return overlap[half:-half, half:-half] > 0.5
 
 
+def _maps(occupancy):
+    occupied = occupancy.occupied.astype(np.uint8)
+    quad = occupancy.quad
+    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | (cv2.dilate(occupied, _disc(ITEM_CLEARANCE_MM)) > 0)
+    finger_blocked = (cv2.erode(quad, _disc(FINGER_WALL_MARGIN_MM)) == 0) | \
+                     (cv2.dilate(occupied, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0)
+    return item_blocked.astype(np.float32), finger_blocked.astype(np.float32)
+
+
+def _fits(occupancy, shape, rotation):
+    """(row, col) positions where outline and finger sweep both fit at this rotation."""
+    item_map, finger_map = _maps(occupancy)
+    item_kernel, item_half = _kernel([rotate(np.asarray(shape.outline, dtype=float), rotation)])
+    pads = finger_polygons(shape.opening_mm, shape.closing_axis_deg + rotation, shape.grip_width_mm)
+    finger_kernel, finger_half = _kernel(pads)
+    ok = ~_blocked_overlap(item_map, item_kernel, item_half) & ~_blocked_overlap(finger_map, finger_kernel, finger_half)
+    rows, cols = np.nonzero(ok)
+    return list(zip(rows.tolist(), cols.tolist()))
+
+
 def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
     """Best free position/rotation for one item, or (None, reason).
 
@@ -466,17 +493,44 @@ def _blocked_by_walls(occupancy, margin_mm):
     return cv2.erode(occupancy.quad, _disc(margin_mm)) == 0
 
 
-def plan_push(occupancy, index, direction):
+def contact_height_mm(height_mm):
+    return min(max(PUSH_HEIGHT_FRACTION * height_mm, PUSH_CONTACT_MIN_MM), PUSH_CONTACT_MAX_MM)
+
+
+def pusher_depth_mm(occupancy, index):
+    """How far behind the contact point the leaning gripper reaches at the height of the other items.
+
+    The tip block is PUSH_TIP_DEPTH_MM thick; the tool leans back by tan(tilt) for every millimetre above the
+    contact point, so only neighbours taller than the contact height matter.
+    """
+    contact = contact_height_mm(occupancy.objects[index].height_mm)
+    tallest = max([o.height_mm for i, o in enumerate(occupancy.objects) if i != index] or [PUSH_DEFAULT_NEIGHBOR_HEIGHT_MM])
+    return PUSH_TIP_DEPTH_MM + math.tan(math.radians(PUSH_TILT_DEG)) * max(0., tallest - contact)
+
+
+def plan_push(occupancy, index, direction, explain=None):
     """Largest straight push of object `index` along `direction` that stays clear of walls and neighbours.
 
-    Returns a Push or None when it cannot move at least PUSH_MIN_MM, when the pusher (the gripper tip block and
-    the body trailing behind it) would hit a wall or another item, or when the object is already at the wall.
+    Returns a Push, or None when it cannot move at least PUSH_MIN_MM or when the pusher (tip block plus the
+    body leaning behind it) would hit a wall or another item. `explain` (a list) receives the reason.
     """
     obj = occupancy.objects[index]
     direction = np.asarray(direction, dtype=float)
+
+    def refuse(reason):
+        if explain is not None:
+            explain.append(f"{obj.label} {tuple(int(v) for v in direction)}: {reason}")
+        return None
     grid, polygon = occupancy.grid, obj.polygon
     others = occupancy.occupied.astype(np.uint8)
-    others[cv2.dilate(grid.fill(polygon), _disc(6.)) > 0] = 0  # without the object itself
+    own = cv2.dilate(grid.fill(polygon), _disc(6.)) > 0
+    # the object's own depth cells can stick out of its outline (side faces): drop the blob that touches it
+    count, labels = cv2.connectedComponents(others, connectivity=8)
+    touching = {int(v) for v in np.unique(labels[own & (others > 0)]) if v}
+    near = cv2.dilate(grid.fill(polygon), _disc(12.)) > 0
+    for component in touching:
+        others[(labels == component) & near] = 0
+    others[own] = 0
     item_blocked = _blocked_by_walls(occupancy, WALL_MARGIN_MM) | (cv2.dilate(others, _disc(PUSH_NEIGHBOR_CLEARANCE_MM)) > 0)
     reach = 0.
     for distance in np.arange(PUSH_STEP_MM, PUSH_MAX_MM + 1e-9, PUSH_STEP_MM):
@@ -484,22 +538,20 @@ def plan_push(occupancy, index, direction):
             break
         reach = float(distance)
     if reach < PUSH_MIN_MM:
-        return None
+        return refuse(f"벽·이웃에 막혀 {reach:.0f} mm밖에 못 움직입니다(최소 {PUSH_MIN_MM:.0f})")
     centroid = polygon.mean(axis=0)
     along = (polygon - centroid) @ direction
     contact = centroid + direction * along.min()  # rear face point on the line through the centroid
     start = contact - direction * PUSH_APPROACH_GAP_MM
     end = start + direction * reach
     side = np.array([-direction[1], direction[0]])
-    # Swept area of the pusher: tip block plus the trailing body, from the start to the end of the push.
-    behind = PUSHER_BEHIND_MM
-    sweep = np.array([start - direction * behind - side * PUSHER_WIDTH_MM / 2., end + side * 0 - side * PUSHER_WIDTH_MM / 2.,
-                      end + side * PUSHER_WIDTH_MM / 2., start - direction * behind + side * PUSHER_WIDTH_MM / 2.])
-    sweep_mask = grid.fill(sweep).astype(bool)
+    behind = pusher_depth_mm(occupancy, index)
+    half = PUSHER_WIDTH_MM / 2.
+    sweep = np.array([start - direction * behind - side * half, end - side * half,
+                      end + side * half, start - direction * behind + side * half])
     pusher_blocked = _blocked_by_walls(occupancy, PUSHER_WALL_MARGIN_MM) | (cv2.dilate(others, _disc(3.)) > 0)
-    # the object's own current outline lies in front of the tip, never inside the trailing body
-    if (sweep_mask & pusher_blocked).any():
-        return None
+    if (grid.fill(sweep).astype(bool) & pusher_blocked).any():
+        return refuse(f"그리퍼가 들어갈 뒤쪽 공간 {behind + PUSH_APPROACH_GAP_MM:.0f} mm가 벽·다른 물품에 막힙니다")
     return Push(index, obj.label, tuple(float(v) for v in direction), reach, tuple(float(v) for v in contact),
                 tuple(float(v) for v in start), tuple(float(v) for v in end), obj.height_mm)
 
@@ -510,9 +562,43 @@ def free_area_mm2(occupancy):
     return float(free.sum()) * RASTER_MM * RASTER_MM
 
 
-def plan_with_push(occupancy, shape, *, pushable_labels=(), accept=None, accept_push=None):
-    """Place `shape` where it fits; if it does not fit but enough area is free, nudge one item toward a wall first.
+def _candidate_pushes(occupancy, pushable_labels, accept_push, explain):
+    result = []
+    for index, obj in enumerate(occupancy.objects):
+        if obj.label not in pushable_labels:
+            continue
+        for direction in PUSH_DIRECTIONS:
+            push = plan_push(occupancy, index, direction, explain)
+            if push is None:
+                continue
+            if accept_push is not None and not accept_push(push):
+                explain.append(f"{obj.label} {tuple(int(v) for v in direction)}: 로봇이 그 자세로 밀 수 없습니다(도달 불가)")
+                continue
+            result.append(push)
+    return result
 
+
+def proxy_fit(occupancy, shape):
+    """Cheap measure of room for `shape`: number of positions where it fits at 0/90/180/270 degrees."""
+    count = 0
+    for rotation in (0., 90., 180., 270.):
+        count += len(_fits(occupancy, shape, rotation))
+    return count
+
+
+def describe_shape(shape):
+    """One line about the size the planner must find room for (outline box and finger span)."""
+    outline = np.asarray(shape.outline, dtype=float)
+    span = np.ptp(outline, axis=0) if len(outline) else np.zeros(2)
+    fingers = shape.opening_mm + 2. * FINGER_THICKNESS_MM
+    return (f"{shape.label}: 윤곽 {span[0]:.0f}×{span[1]:.0f} mm(면적 {polygon_area(outline) if len(outline) >= 3 else 0:.0f} mm²), "
+            f"손가락 개방 {shape.opening_mm:.0f} mm → 집는 방향으로 약 {fingers:.0f} mm 폭이 필요")
+
+
+def plan_with_push(occupancy, shape, *, pushable_labels=(), accept=None, accept_push=None):
+    """Place `shape` where it fits; if it does not fit but enough area is free, nudge pushable items toward walls first.
+
+    Up to PUSH_MAX_PER_ITEM pushes are searched (beam search ranked by how much room each push creates).
     Returns (pushes, placement, reason). pushes is [] when no push is needed.
     """
     placement, reason = plan_slot(occupancy, shape, accept=accept)
@@ -520,26 +606,36 @@ def plan_with_push(occupancy, shape, *, pushable_labels=(), accept=None, accept_
         return [], placement, ""
     outline = np.asarray(shape.outline, dtype=float)
     need = polygon_area(outline) * PUSH_AREA_SLACK if len(outline) >= 3 else 0.
-    if free_area_mm2(occupancy) < need:
-        return [], None, reason + " 남은 면적도 부족해 물품을 밀어도 들어가지 않습니다."
-    candidates = []
-    for index, obj in enumerate(occupancy.objects):
-        if obj.label not in pushable_labels:
-            continue
-        for direction in PUSH_DIRECTIONS:
-            push = plan_push(occupancy, index, direction)
-            if push is not None and (accept_push is None or accept_push(push)):
-                candidates.append(push)
-    for push in sorted(candidates, key=lambda candidate: candidate.distance_mm):
-        trial = occupancy.moved(push.object_index, np.asarray(push.direction) * push.distance_mm)
-        placement, _ = plan_slot(trial, shape, accept=accept)
-        if placement is not None:
-            return [push], placement, ""
-    return [], None, reason + " 밀 수 있는 물품을 밀어도 들어갈 자리가 생기지 않습니다."
+    free = free_area_mm2(occupancy)
+    if free < need:
+        return [], None, reason + f" 남은 면적 {free:.0f} mm²가 필요 면적 {need:.0f} mm²보다 작아 밀어도 들어가지 않습니다."
+    explain = []
+    pushable_seen = [o.label for o in occupancy.objects if o.label in pushable_labels]
+    if not pushable_seen:
+        others = sorted({o.label for o in occupancy.objects}) or ["(인식된 물품 없음)"]
+        return [], None, reason + f" 서랍 안 물품 {others} 중 밀 수 있는 물품이 없습니다(허용: {sorted(pushable_labels)})."
+    frontier = [([], occupancy)]
+    for _ in range(PUSH_MAX_PER_ITEM):
+        scored = []
+        for pushes, state in frontier:
+            for push in _candidate_pushes(state, pushable_labels, accept_push, explain):
+                trial = state.moved(push.object_index, np.asarray(push.direction) * push.distance_mm)
+                chain = pushes + [push]
+                if proxy_fit(trial, shape) > 0:
+                    found, _ = plan_slot(trial, shape, accept=accept)
+                    if found is not None:
+                        return chain, found, ""
+                scored.append((proxy_fit(trial, shape), -sum(p.distance_mm for p in chain), chain, trial))
+        scored.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+        frontier = [(chain, trial) for _, _, chain, trial in scored[:PUSH_BEAM_WIDTH]]
+        if not frontier:
+            break
+    detail = "; ".join(list(dict.fromkeys(explain))[:6]) if explain else "밀 수 있는 방향이 없습니다"
+    return [], None, reason + f" 밀기 검토 결과 — {detail}"
 
 
 def plan_items_with_push(occupancy, shapes, *, pushable_labels=(), accept=None, accept_push=None):
-    """Like plan_items, but may add a Push before a placement. Returns (steps, failed).
+    """Like plan_items, but may add Pushes before a placement. Returns (steps, failed).
 
     steps: list of ("push", Push) / ("place", index, Placement) in execution order.
     """

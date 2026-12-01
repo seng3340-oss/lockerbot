@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 
-MEMBERS = {"jihwan": "유지환", "seungmuk": "강승묵", "hojin": "호진", "soeun": "소은"}
+MEMBERS = {"jihwan": "유지환", "seungmuk": "강승묵", "hojin": "소호진", "soeun": "이소은"}
 WORKER = Path(__file__).resolve().with_name("lab_voice_worker.py")
 CONSENT_QUESTION = "로봇이 출입증과 맡길 물품을 가져가도 되는지"
 TASK_INTENTS = {"CHECK_IN", "RESUME", "ARRIVAL", "GO_OUT", "CHECK_OUT", "RETURN", "NEED"}

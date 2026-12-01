@@ -117,6 +117,7 @@ class PlannedStoreTests(unittest.TestCase):
         motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
         motion.line, motion.robot = self.activity.line, self.activity.robot
         motion.pose_reachable = lambda pose: True
+        motion.save_observation = Mock()
         motion.save_occupancy_image = Mock()  # never overwrite the operator's real occupancy pictures
         motion.robot.tcp.return_value = ([0.] * 6, 0)
         self.motion = motion

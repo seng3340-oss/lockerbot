@@ -74,6 +74,11 @@ CARD_GRIP_FORCE_N = 40.  # 카드는 실물에서 검증된 기본(최대)을 �
 GRIP_FORCE_STEP_N = 2.5
 GRIP_MAX_FORCE_N = 40.
 GRIP_CONTACT_SECONDS = 0.8
+# 카드 꽂이(교시 펜던트 좌표): 놓기 전 상공으로 관절 이동 → 곧게 내려 꽂기 → 조금만 열어 놓기 → 곧게 올라가기
+CARD_INSERT_SPEED_MM_S = 15.
+CARD_RETREAT_SPEED_MM_S = 25.
+CARD_RELEASE_OPENING = 450  # 0.1 mm 단위(45 mm). 카드 두께보다 충분히 열되 옆 꽂이에는 닿지 않게
+CARD_RELEASE_SETTLE_SECONDS = 0.8
 # 벽 밀기(--wall-push): 닫은 그리퍼를 미는 방향으로 기울여 '살짝' 옆에서 천천히 민다
 PUSH_TILT_DEG = 20.  # 툴 Z를 미는 방향으로 기울이는 각도
 PUSH_SPEED_MM_S = 8.
@@ -171,7 +176,8 @@ def load_teaching(path):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def model_teaching(robot, card_view, calibration, level=MODEL_ANCHOR_LEVEL, *, include_drawer_center=True):
+def model_teaching(robot, card_view, calibration, level=MODEL_ANCHOR_LEVEL, *, include_drawer_center=True,
+                   include_card_drop=True):
     # 카드 상판·테이블 모델은 항상 2층 닫힌 손잡이(REFERENCE_UPPER_GRIP)에 맞춘 값이다. 물품 층 우선순위(--level)와 무관하다.
     if level != MODEL_ANCHOR_LEVEL:
         raise ValueError("모델 좌표의 기준 손잡이는 2층입니다.")
@@ -195,12 +201,13 @@ def model_teaching(robot, card_view, calibration, level=MODEL_ANCHOR_LEVEL, *, i
         break
     else:
         raise RuntimeError("카드 관측 방향을 유지하며 테이블 중앙을 볼 수 있는 IK 자세가 없습니다.")
-    for name in (*CARD_POINTS, *(DRAWER_POINTS if include_drawer_center else ())):
+    for name in (*(CARD_POINTS if include_card_drop else ()), *(DRAWER_POINTS if include_drawer_center else ())):
         pose = teaching[name]["tcp"]
         target = robot.camera_target_joints(pose, joints, solution)
         teaching[name]["joints"] = target.tolist()
     print(f"[모델 기준 · BASE mm] 2층 닫힌 손잡이 FK: {list(closed_handle)[:3]}", flush=True)
-    for name in ("tray_scan", "card_drop_release", *(("drawer_center_place",) if include_drawer_center else ())):
+    for name in ("tray_scan", *(("card_drop_release",) if include_card_drop else ()),
+                 *(("drawer_center_place",) if include_drawer_center else ())):
         print(f"[모델 기준 · 확인 필요] {name}: {[round(v, 1) for v in teaching[name]['tcp']]}", flush=True)
     return teaching
 
@@ -519,6 +526,9 @@ class LabMotion:
     soft_grip = True
     wall_push = False
     pushable_labels = PUSHABLE_LABELS
+    card_holder = None  # lab_card_holder.CardHolder: 교시한 카드 꽂이 자세. None 이면 수납함 상판에 놓는 예전 동작
+    card_user = None
+    visit_card_holder_view = False
     _grip_tenths = None  # 드라이버가 기억하는 RG2 힘(0.1 N). 모르면 None
 
     def __init__(self, robot, teaching, drawer_io):
@@ -744,13 +754,29 @@ class LabMotion:
         self.joint_pose(tracker, retreat, "카드 들기")
         self.joint_pose(tracker, approach, "접근점 복귀")
 
+    def insert_card(self, slot):
+        """교시 펜던트로 측정한 카드 꽂이 자세로 카드를 실제로 꽂는다(그리퍼는 카드를 쥔 채 닫혀 있음)."""
+        print(f"[카드] 파지 완료. {slot.name} 카드 꽂이에 꽂습니다.", flush=True)
+        self.joint(f"{slot.name} 카드 놓기 전 상공", list(slot.pre_place.posj))
+        self.line(list(slot.place.posx), speed=CARD_INSERT_SPEED_MM_S)  # 곧게 내려 꽂기
+        time.sleep(0.5)
+        self.robot.gripper(str(CARD_RELEASE_OPENING))
+        time.sleep(CARD_RELEASE_SETTLE_SECONDS)
+        self.line(list(slot.pre_place.posx), speed=CARD_RETREAT_SPEED_MM_S)  # 곧게 올라가기
+        print(f"[카드] {slot.name} 카드 꽂이에 꽂았습니다.", flush=True)
+        if self.visit_card_holder_view:
+            self.joint("카드 꽂이 관측 자세", list(self.card_holder.view.posj))
+
     def store_badge(self, tracker, view, target, correction):
         # 집기 순서는 card_tcp_tracking_test의 v5 execute_card_grasp 와 같다:
         # MoveJ 접근 → 직선 구간 IK 사전 검사 → 저속 MoveJ 진입(특이점 회피) → RG2 닫기 → 들기 → 접근점 복귀.
         # 달라지는 점은 마지막에 카드를 홀더가 아니라 수납함 고정 상판에 놓는 것뿐이다.
         from track_card_v5 import GRIPPER_SETTLE_SECONDS, make_approach_plan
 
-        above, release = require_vertical_teaching(self.teaching, CARD_POINTS)
+        slot = self.card_holder.slot(self.card_user) if self.card_holder is not None else None
+        above = release = None
+        if slot is None:
+            above, release = require_vertical_teaching(self.teaching, CARD_POINTS)
         plan = make_approach_plan(view, target)
         if plan is None:
             raise RuntimeError("카드 집기점이 v5 접근 범위 밖입니다.")
@@ -776,6 +802,9 @@ class LabMotion:
         except RuntimeError as error:  # PathRejected 포함. 이동 중 오류는 move_with_recovery 가 처리한다.
             print(f"[경고] 최종 직선 경로 사전 검사에 걸렸지만 집기를 계속합니다: {error}", flush=True)
         self.enter_card(tracker, approach, grasp, retreat, GRIPPER_SETTLE_SECONDS)
+        if slot is not None:
+            self.insert_card(slot)
+            return
         print("[카드] 파지 완료. 수납함 고정 상판으로 이동합니다.", flush=True)
         self.taught("card_drop_above")
         self.line(release, speed=25.)
@@ -894,6 +923,19 @@ class LabMotion:
         except (OSError, ValueError, cv2.error) as error:
             print(f"[서랍 계획] 점유 지도 저장 실패(무시): {error}", flush=True)
 
+    def save_observation(self, level, observation):
+        """서랍 관측 원자료(깊이 점·물품 윤곽·종류)를 저장한다. 같은 상황을 오프라인에서 다시 계획해 볼 수 있다."""
+        import numpy as np
+
+        try:
+            folder = Path.home() / ".local/state/lockerbot"
+            folder.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(folder / f"drawer_{level}F_observation.npz", points=np.asarray(observation.points, dtype=np.float32),
+                                polygons=np.array([np.asarray(p, dtype=float) for p in observation.item_polygons], dtype=object),
+                                labels=np.array(observation.item_labels, dtype=str), unprojected=observation.unprojected)
+        except (OSError, ValueError) as error:
+            print(f"[서랍 계획] 관측 원자료 저장 실패(무시): {error}", flush=True)
+
     def prepare_picks(self, detections, correction):
         """Items inside the taught table area -> pick data (shared by default and planned storing)."""
         corners = [self.teaching[name]["tcp"] for name in ("tray_corner_a", "tray_corner_b")]
@@ -937,7 +979,7 @@ class LabMotion:
         base = Rotation.from_euler("ZYZ", [math.remainder(closing - 180., 360.), 180., 0.], degrees=True)
         lean = Rotation.from_rotvec(np.array([-direction[1], direction[0], 0.]) * -math.radians(PUSH_TILT_DEG))
         angles = (lean * base).as_euler("ZYZ", degrees=True).tolist()
-        contact_height = min(max(PUSH_CONTACT_FRACTION * push.height_mm, PUSH_CONTACT_MIN_MM), PUSH_CONTACT_MAX_MM)
+        contact_height = space.contact_height_mm(push.height_mm)
 
         def pose(xy, lift=0.):
             return [float(xy[0]), float(xy[1]), plane[0] * xy[0] + plane[1] * xy[1] + plane[2] + contact_height + lift, *angles]
@@ -1011,6 +1053,7 @@ class LabMotion:
                 occupancy = space.build_occupancy(floor, observation)
                 print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
                 self.save_occupancy_image(level, floor, occupancy)
+                self.save_observation(level, observation)
                 current_picks = list(todo)
                 if not occupancy.trusted:
                     for pick in current_picks:
@@ -1047,6 +1090,7 @@ class LabMotion:
                 for index, reason in failed.items():
                     rejected[current_picks[index]["label"]] = f"{level}층: {reason}"
                     print(f"[서랍 계획] {current_picks[index]['label']} {level}층 불가: {reason}", flush=True)
+                    print(f"[서랍 계획]   필요한 공간 — {space.describe_shape(shapes[index])}", flush=True)
                 for step in steps:
                     if step[0] == "push":
                         print(f"[서랍 계획] {step[1].label}를 {step[1].distance_mm:.0f} mm 벽 쪽으로 밀어 자리를 만듭니다.", flush=True)
@@ -1137,6 +1181,11 @@ def run(args):
     teaching = load_teaching(args.teaching)
     poses = load_views(args.poses)
     calibration = load_calibration(args.calibration)
+    import lab_card_holder
+
+    holder = None
+    if not args.card_drop_top:  # 교시 펜던트로 측정한 카드 꽂이 자세. 파일이 잘못됐으면 로봇이 움직이기 전에 멈춘다
+        holder = lab_card_holder.load_card_holder(args.card_holder_file)
     floors = None
     if args.drawer_plan:  # 로봇이 움직이기 전에 클릭으로 교시한 서랍 바닥을 확인한다
         import lab_drawer_space as space
@@ -1168,7 +1217,7 @@ def run(args):
         robot.require_path_start(poses["waiting"])
         if args.model_layout:
             teaching = model_teaching(robot, poses["card_view"], calibration, MODEL_ANCHOR_LEVEL,
-                                      include_drawer_center=not args.drawer_plan)
+                                      include_drawer_center=not args.drawer_plan, include_card_drop=holder is None)
             operator("표시된 모델 추정 좌표가 실제 고정 상판, 2층 서랍, 테이블과 맞고 이동 경로가 비어 있습니다.")
         if set(poses.get("joint_positions", ())) >= {"waiting", "greeting", "card_view"}:
             for name, joints in poses["joint_positions"].items():
@@ -1179,6 +1228,7 @@ def run(args):
         motion.soft_grip = not args.no_soft_grip
         motion.wall_push = args.wall_push
         motion.pushable_labels = ITEMS if args.push_all else PUSHABLE_LABELS
+        motion.card_holder, motion.visit_card_holder_view = holder, args.card_holder_view
         print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
         listen_for_wake_word(120.)
         dialog.say("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.")
@@ -1203,7 +1253,15 @@ def run(args):
         session = AuthenticatedSession(str(uuid4()), user, now + timedelta(minutes=10), True)
         storage = open_storage(args.db, user, display)
         if task == "CHECK_IN":
-            require_vertical_teaching(teaching, CARD_POINTS)
+            if holder is None:
+                require_vertical_teaching(teaching, CARD_POINTS)
+            else:
+                try:
+                    holder.slot(user)
+                except lab_card_holder.CardHolderError as error:
+                    dialog.say(f"{display}님의 카드 꽂이 자세가 아직 등록되지 않았어요.")
+                    raise RuntimeError(str(error)) from error
+                motion.card_user = user
             dialog.say(f"출근을 도와드릴게요. {display}님의 출입증을 카메라에 보여 주세요.")
             label = vision.get_badge()
             print(f"[카드 인식] {label}" + (" (교육장 테스트: 아무 카드나 수락)" if args.accept_any_card else ""), flush=True)
@@ -1227,7 +1285,8 @@ def run(args):
                                         min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
             current, _ = robot.tcp()
             motion.store_badge(robot, current, target, args.contact_z)
-            record_store(storage, user, badge_class, "ACCESS_CARD", "cabinet-top:temporary")
+            record_store(storage, user, badge_class, "ACCESS_CARD",
+                         f"badge-slot:{user}" if holder is not None else "cabinet-top:temporary")
         else:
             validate_entry(EntryRequest(session.session_id, str(uuid4()), task),
                            session, now, {}, "tray:1")
@@ -1289,6 +1348,12 @@ def main():
                         help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
     parser.add_argument("--push-all", action="store_true",
                         help="--wall-push 에서 캔·립밤 같은 굴러가거나 쓰러질 수 있는 물품도 밀기 허용")
+    parser.add_argument("--card-drop-top", action="store_true",
+                        help="카드를 꽂이에 꽂지 않고 예전처럼 수납함 상판에 놓는다(card_drop_* 교시 또는 모델 좌표 사용)")
+    parser.add_argument("--card-holder-file", type=Path, default=None,
+                        help="교시 펜던트로 측정한 카드 꽂이 자세 YAML(기본 return_selection_dev/config/card_holder_poses.yaml)")
+    parser.add_argument("--card-holder-view", action="store_true",
+                        help="카드를 꽂은 뒤 카드 꽂이 관측 자세로 가서 4개 꽂이를 화면에 보여 준다")
     parser.add_argument("--no-soft-grip", action="store_true",
                         help="물품 파지력을 낮추지 않고 예전처럼 최대 힘으로 닫음")
     parser.add_argument("--no-preview", action="store_true", help="카드 인식 미리보기 창을 열지 않음")
@@ -1317,6 +1382,10 @@ def main():
     parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
     args = parser.parse_args()
     args.prefix = args.prefix.rstrip("/")
+    if args.card_holder_file is None:
+        import lab_card_holder
+
+        args.card_holder_file = lab_card_holder.DEFAULT_PATH
     global DIALOG
     if args.voice_worker:
         voice_worker()
@@ -1425,11 +1494,21 @@ def main():
             parser.error(str(error))
     elif args.model_layout and args.level != 2:
         parser.error("모델 기반 실물 시험은 2층 서랍만 지원합니다.")
-    required = [name for name in TEACH_POINTS if not (args.drawer_plan and name in DRAWER_POINTS)]
+    import lab_card_holder
+
+    use_holder = not args.card_drop_top
+    if use_holder:  # 카드 꽂이 교시 파일이 잘못됐으면 카메라·로봇 확인 전에 알린다
+        try:
+            lab_card_holder.load_card_holder(args.card_holder_file)
+        except lab_card_holder.CardHolderError as error:
+            parser.error(str(error))
+    required = [name for name in TEACH_POINTS
+                if not (args.drawer_plan and name in DRAWER_POINTS) and not (use_holder and name in CARD_POINTS)]
     if not args.model_layout and [name for name in required if name not in teaching]:
         parser.error("실물 교시 누락: " + ", ".join(name for name in required if name not in teaching) + ". --teach로 먼저 기록하세요.")
     if not args.model_layout:
-        require_vertical_teaching(teaching, CARD_POINTS)
+        if not use_holder:
+            require_vertical_teaching(teaching, CARD_POINTS)
         if not args.drawer_plan:
             require_vertical_teaching(teaching, DRAWER_POINTS, level=args.level)
     run(args)

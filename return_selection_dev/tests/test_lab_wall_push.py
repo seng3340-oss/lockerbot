@@ -150,6 +150,7 @@ class PushExecutionTests(unittest.TestCase):
         motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
         motion.line, motion.robot = self.activity.line, self.activity.robot
         motion.pose_reachable = lambda pose: True
+        motion.save_observation = Mock()
         motion.save_occupancy_image = Mock()
         motion.robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)
         motion.wall_push, motion.pushable_labels = True, ("car_key", "ear_phone_case")

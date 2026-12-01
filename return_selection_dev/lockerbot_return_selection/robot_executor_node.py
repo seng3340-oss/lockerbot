@@ -66,6 +66,7 @@ class RobotExecutorServer:
         self._action_type = ExecuteRobotStep
         self._goal_response, self._cancel_response = GoalResponse, CancelResponse
         self._reservation = threading.Lock()
+        self._closing = threading.Event()
         self._faulted = False
         self.server = ActionServer(
             node, ExecuteRobotStep, action_name, execute_callback=self._execute,
@@ -74,7 +75,14 @@ class RobotExecutorServer:
 
     def destroy(self):
         """Caller must finish active callbacks before destroying the server."""
+        self.close_admission()
+        if self._reservation.locked():
+            raise RuntimeError("실행 중인 목표의 결과를 확인한 뒤 액션 서버를 해제해야 합니다.")
         self.server.destroy()
+
+    def close_admission(self):
+        """종료 접수만 막는다. 실행 중인 물품 동작을 취소하거나 재실행하지 않는다."""
+        self._closing.set()
 
     def _live_status(self, goal):
         status = self.validate_goal(goal)
@@ -85,10 +93,14 @@ class RobotExecutorServer:
 
     def _accept(self, goal):
         # Reserve at ACCEPT time, not when execution eventually starts.
+        if self._closing.is_set():
+            return self._goal_response.REJECT
         if not self._reservation.acquire(blocking=False):
             return self._goal_response.REJECT
         accepted = False
         try:
+            if self._closing.is_set():
+                raise SelectionError(Code.STATE_UNKNOWN, "ROS 실행 노드 종료 중입니다.")
             validate_request(goal)
             if self._faulted:
                 raise SelectionError(Code.STATE_UNKNOWN, "실행부 예외 후 상태 확인이 필요합니다.")
@@ -165,10 +177,10 @@ class RobotExecutorServer:
             self._reservation.release()
 
 
-def create_robot_executor_node(*, context=None, **server_options):
+def create_robot_executor_node(*, context=None, node_name="robot_executor_node", **server_options):
     """Create a node only after the caller initializes rclpy; no driver factory."""
     from rclpy.node import Node
-    node = Node("robot_executor_node", context=context)
+    node = Node(node_name, context=context)
     try:
         node.robot_executor_server = RobotExecutorServer(node, **server_options)
     except BaseException:
@@ -178,23 +190,51 @@ def create_robot_executor_node(*, context=None, **server_options):
 
 
 def main(args=None):
+    import signal
     import rclpy
-    from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+    from rclpy.executors import ExternalShutdownException
+    from rclpy.signals import SignalHandlerOptions
+    from .ros_executor_lifecycle import create_draining_executor
 
-    rclpy.init(args=args)
-    node = create_robot_executor_node()
-    executor = MultiThreadedExecutor(num_threads=4, context=node.context)
-    executor.add_node(node)
-    node.get_logger().info("ExecuteRobotStep 대기 중; 실행 비활성, 로봇·그리퍼 클라이언트 없음.")
+    # SIGINT/SIGTERM이 context를 먼저 종료하면 아직 돌아오는 콜백이 객체를
+    # 사용할 수 없다. 신호는 종료 요청으로 받고 context는 마지막에 닫는다.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    node = None
+    executor = None
+    previous_handlers = {}
+    stop_requested = threading.Event()
+
+    def request_stop(signum, frame):
+        if not stop_requested.is_set():
+            stop_requested.set()
+            executor.wake()
+
     try:
-        executor.spin()
+        node = create_robot_executor_node()
+        executor = create_draining_executor(num_threads=4, context=node.context)
+        executor.add_node(node)
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers[signum] = signal.signal(signum, request_stop)
+        node.get_logger().info("ExecuteRobotStep 대기 중; 실행 비활성, 로봇·그리퍼 클라이언트 없음.")
+        while node.context.ok() and not stop_requested.is_set():
+            executor.spin_once(timeout_sec=.1)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        executor.shutdown()
-        node.robot_executor_server.destroy()
-        node.destroy_node()
-        rclpy.try_shutdown()
+        stop_requested.set()
+        try:
+            if node is not None:
+                node.robot_executor_server.close_admission()
+            if executor is not None and not executor.shutdown(timeout_sec=5.):
+                raise RuntimeError("ROS 종료 대기 시간 초과: 콜백이 남아 있어 객체를 강제 해제하지 않습니다.")
+        finally:
+            if executor is None or executor.resources_stopped:
+                if node is not None:
+                    node.robot_executor_server.destroy()
+                    node.destroy_node()
+                rclpy.try_shutdown()
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

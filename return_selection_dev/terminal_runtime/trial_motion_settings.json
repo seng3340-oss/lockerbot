@@ -1,0 +1,8 @@
+{
+  "general_linear_speed_mm_s": 30.0,
+  "general_linear_acc_mm_s2": 60.0,
+  "near_object_linear_speed_mm_s": 10.0,
+  "near_object_linear_acc_mm_s2": 20.0,
+  "execution_enabled": false,
+  "note": "Operator requested faster motion after the first 10mm/s hover. Speeds alone do not validate grasp geometry or authorize an unchecked path."
+}

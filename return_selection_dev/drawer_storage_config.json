@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "execution_enabled": false,
+  "controller_tcp": "grip",
+  "tcp_offset_mm_zyz_deg": [
+    0,
+    0,
+    250,
+    0,
+    0,
+    0
+  ],
+  "recording_tcp_confirmed": true,
+  "model_fk_checked_against_controller": false,
+  "base_frame": null,
+  "reported_full_extension_mm": 160,
+  "recorded_command_extension_mm": 155,
+  "dimensions_source": "https://app.notion.com/p/428a73dff8f58112b4d0c5d3344daaa2",
+  "drawers": {
+    "1": {
+      "interior_width_mm": 259,
+      "interior_depth_mm": 161,
+      "interior_height_mm": 60,
+      "edge_margin_mm": 5,
+      "position_uncertainty_mm": 10,
+      "open_front_floor_center_base_mm": null,
+      "floor_anchor_confirmed": false,
+      "top_access_confirmed": false,
+      "opening_profile_confirmed": true,
+      "floor_anchor_opening_command_mm": null
+    },
+    "2": {
+      "interior_width_mm": 259,
+      "interior_depth_mm": 161,
+      "interior_height_mm": 60,
+      "edge_margin_mm": 5,
+      "position_uncertainty_mm": 10,
+      "open_front_floor_center_base_mm": null,
+      "floor_anchor_confirmed": false,
+      "top_access_confirmed": false,
+      "opening_profile_confirmed": true,
+      "floor_anchor_opening_command_mm": null
+    }
+  },
+  "tool": {
+    "width_along_drawer_width_mm": 149,
+    "depth_along_drawer_depth_mm": 36,
+    "lowest_point_below_tcp_mm": 0,
+    "geometry_confirmed": false
+  },
+  "held_item": {
+    "tcp_above_item_bottom_mm": null,
+    "confirmed": false,
+    "centered_grasp_confirmed": false,
+    "item_label": "car_key"
+  },
+  "release_gap_mm": 2,
+  "rim_clearance_mm": 20,
+  "items": {
+    "car_key": {
+      "width_mm": 40,
+      "depth_mm": 83,
+      "height_mm": 17
+    },
+    "candy_can": {
+      "width_mm": 40,
+      "depth_mm": 76,
+      "height_mm": 20
+    },
+    "lip_balm": {
+      "width_mm": 18,
+      "depth_mm": 75,
+      "height_mm": 18
+    },
+    "ear_phone_case": {
+      "width_mm": 54,
+      "depth_mm": 54,
+      "height_mm": 22
+    }
+  },
+  "command_extension_mm": 155.0,
+  "extension_confirmed_by_user": true,
+  "motion_policy": "사용자 원본 47단계 기준. 개폐 ±155mm, 관절값·재파지·UP·DO·대기 변경 없음. 추가 5mm 보정 금지."
+}

@@ -1,0 +1,170 @@
+{
+  "tcp_name": "grip",
+  "max_time_skew_seconds": 0.25,
+  "calibration_confirmed": true,
+  "T_flange_color_optical": [
+    [
+      -0.9986934966269481,
+      0.04753182064033192,
+      0.018762351176100377,
+      0.02488711388051756
+    ],
+    [
+      -0.047428868680876736,
+      -0.9988572240915543,
+      0.0058947685082957,
+      0.07524493106589242
+    ],
+    [
+      0.019021099092643125,
+      0.004997189883280494,
+      0.9998065942383947,
+      0.022585830608345393
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "nominal_mount_chain": [
+    {
+      "name": "UNVERIFIED_flange_to_URDF_link6_identity",
+      "xyz_m": [
+        0,
+        0,
+        0
+      ],
+      "rpy_rad": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "repository_URDF_link6_to_tool0",
+      "xyz_m": [
+        0,
+        0,
+        0
+      ],
+      "rpy_rad": [
+        3.141592653589793,
+        -1.5707963267948966,
+        0
+      ]
+    },
+    {
+      "name": "URDF_tool0_to_bracket",
+      "xyz_m": [
+        -0.002,
+        0,
+        -0.01
+      ],
+      "rpy_rad": [
+        0,
+        -1.5708,
+        1.5708
+      ]
+    },
+    {
+      "name": "URDF_bracket_to_camera_bottom_screw",
+      "xyz_m": [
+        0,
+        -0.015,
+        0.05
+      ],
+      "rpy_rad": [
+        3.1416,
+        3.1416,
+        1.5708
+      ]
+    },
+    {
+      "name": "D435_nominal_bottom_screw_to_camera_link",
+      "xyz_m": [
+        0.0106,
+        0.0175,
+        0.0125
+      ],
+      "rpy_rad": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "D435_nominal_color_offset",
+      "xyz_m": [
+        0,
+        0.015,
+        0
+      ],
+      "rpy_rad": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "D435_color_frame_to_color_optical",
+      "xyz_m": [
+        0,
+        0,
+        0
+      ],
+      "rpy_rad": [
+        -1.5707963267948966,
+        0,
+        -1.5707963267948966
+      ]
+    }
+  ],
+  "grasp_profile": {
+    "confirmed": false,
+    "tcp_z_m": 0.25,
+    "tip_z_m": 0.232,
+    "reported_closed_tip_z_m": 0.25,
+    "opening_width_mm": null,
+    "contact_depth_from_tip_m": null,
+    "orientation_zyz_deg": null
+  },
+  "reference_T_flange_color_optical": [
+    [
+      -0.9986934966269481,
+      0.04753182064033192,
+      0.018762351176100377,
+      0.02488711388051756
+    ],
+    [
+      -0.047428868680876736,
+      -0.9988572240915543,
+      0.0058947685082957,
+      0.07524493106589242
+    ],
+    [
+      0.019021099092643125,
+      0.004997189883280494,
+      0.9998065942383947,
+      0.022585830608345393
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "reference_calibration_metadata": {
+    "sample_count": 12,
+    "validation_max_mm": 7.773039305332472,
+    "validation_max_deg": 1.4968846305308865,
+    "source": "calibration/reference_hand_eye.json",
+    "source_sha256": "9983c61e0b90159079dd03b87430d2ba2ffecb2d41cfced7c7afe1ca7488927a",
+    "current_mount_validated": true,
+    "current_mount_confirmation": "User confirmed unchanged D435i mounting position, bracket and orientation on 2026-11-30",
+    "current_workcell_accuracy_validated": false
+  },
+  "calibration_accuracy_validated": false
+}

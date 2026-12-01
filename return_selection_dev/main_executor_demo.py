@@ -28,7 +28,8 @@ def make_request(config, session_id, task_id):
         return StoreRequest(session_id, task_id, tuple(config["item_ids"]))
     return ReturnRequest(session_id, task_id, config["operation"],
                          tuple(config.get("include_item_ids", [])),
-                         tuple(config.get("exclude_item_ids", [])))
+                         tuple(config.get("exclude_item_ids", [])),
+                         config.get("return_access_card", False))
 
 
 def run_scenario(path, name, *, replay=False, retry_records=False):

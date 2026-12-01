@@ -156,12 +156,8 @@ def selection_feedback(plan):
     return feedback
 
 
-def mock_item_result_message(payload):
-    """Encode a simulated RETURN payload as the existing ItemResult type.
-
-    This helper neither publishes nor writes records. Simulations stay in the
-    executor-owned temporary DB and are identified by their sim-return event IDs.
-    """
+def item_result_message(payload):
+    """Encode an exact STORE/RETURN payload; this only serializes, never sends."""
     from lockerbot_interfaces.msg import ItemResult
 
     message = ItemResult()
@@ -170,3 +166,8 @@ def mock_item_result_message(payload):
         setattr(message, field, getattr(payload, field))
     _set_time(message.occurred_at, payload.occurred_at)
     return message
+
+
+def mock_item_result_message(payload):
+    """Backward-compatible serializer for temporary simulation fixtures."""
+    return item_result_message(payload)

@@ -1,6 +1,25 @@
+**현장 실행 준비:** `bash sessions.sh ready`로 누락 목록, `commission`으로 이동 없는 실제 TCP·FK/IK 조회를 제공합니다. [작업자 준비·터미널 순서](return_selection_dev/ORIGINAL_DRAWER_NEXT_STEPS.md)를 따라 현장 실측값을 입력하세요. 원본 서랍은 ±155mm이며 추가 5mm를 사용하지 않습니다. Docker 검증: 프로젝트 593개·CV 42개 통과. 실제 장비 성공은 미검증입니다.
+
 # ROKEY 협동2
 
+## 소지품 CV 단계 실행과 다른 노트북 이관
+
+**조회·화면 진단:** `bash sessions.sh diagnose`로 현재 환경과 실행 중인 드라이버의 읽기 서비스만 확인할 수 있습니다. 한글 창만 검사하려면 `bash sessions.sh camera --display-check`를 사용합니다. 실제 TCP 조회와 카메라 영상 재검증은 남아 있습니다.
+
+**서랍 기준 변경:** 원본의 열기 +155mm·닫기 −155mm와 관절값·재파지·UP·대기를 유지합니다. 추가 5mm 보정은 사용하지 않습니다. [지금 준비할 일](return_selection_dev/ORIGINAL_DRAWER_NEXT_STEPS.md)을 참고하세요.
+
+현재 PR 브랜치에는 **최신 CV로 물품 집기·수납 → 새로 인식해 반환 → 종료**하는 Docker 실행 경로가 있습니다. 기본 서랍 개폐는 작업자가 하며 각 과정에 최소 10초 대기와 완료 확인을 둡니다. 원본 자동 서랍은 선택 모드로 연결했습니다. 펜던트 교시는 PC 드라이버를 종료한 상태에서 진행합니다.
+
+- **새 노트북 준비:** [이관·Docker 빌드 안내](return_selection_dev/NEW_LAPTOP_GUIDE.md)
+- **터미널 A~E 실행 순서:** [단계별 안내](return_selection_dev/STAGED_ROBOT_TEST_GUIDE.md)
+- **현재 교시값:** [실행 비활성 프로필](return_selection_dev/station_profiles/m0609_rg2_20261130.json)
+
+**현재 제한:** `watch`의 `get_current_tcp` 조회 시간 초과 후, B/D를 A와 같은 컨테이너에서 실행하도록 통신 구조를 변경했습니다. 실장비 재검증·트레이/서랍 CV 영역·카메라 독립 기준점 확인이 남아 있습니다. 실제 파지 성공 또는 자동 충돌 회피 완료로 표시하지 않습니다. `feat/safety-exception`은 병합하지 않았습니다.
+
+
 얼굴과 출입증을 확인하고, 개인 소지품을 보관하거나 음성 요청에 따라 돌려주는 협동로봇 프로젝트입니다.
+
+그리퍼 연결·Docker 실행과 현재 가능한 범위는 [RG2 V2 그리퍼와 Docker 실행](#rg2-v2-그리퍼와-docker-실행)을 먼저 보세요.
 
 - `ws_dsr/` — 두산 M0609 및 OnRobot RG2 장비 워크스페이스
 - `ws_cobot2/` — 협동2 ROS 2 패키지를 개발할 워크스페이스
@@ -132,3 +151,46 @@ python3 return_selection_dev/main_executor_demo.py --scenario record_ack_lost --
 기록 복구가 끝나도 열린 서랍·미복원 물품이 남은 중단 작업을 자동 완료하거나 물리적으로 재개하지 않습니다.
 
 현재 검증은 가짜 환경 기준입니다. 기존 `robot_executor_node`의 ExecuteRobotStep 서버는 한 단계 요청을 받아 같은 물품 실행부로 연결하며, 메인은 내부 전체 작업 클래스입니다. 실제 작업관리·perception·빈 슬롯·TF/TCP·경로 검사 연결과 현장 검증은 후속 통합 대상입니다. 모든 배포 실행 설정은 비활성이며 실제 로봇을 움직이지 않았습니다.
+
+
+
+## RG2 V2 그리퍼와 Docker 실행
+
+같은 로봇·그리퍼·배선을 사용한다는 확인에 따라 **1차와 같은 DO2 열기·DO1 닫기·0.5초 펄스**를 기본 명령으로 사용합니다. 기존 ROS/Modbus 명령은 선택 모드로 남기고 DO 실패 시 자동 대체하지 않습니다.
+
+```text
+소지품 실행부 → 두산 제어박스 DO 출력 → 기존 그리퍼
+소지품 실행부 ← 실제 폭·동작 중·파지 상태 피드백
+```
+
+DO는 장치에 미리 설정된 동작을 트리거하므로 물품별 폭·힘을 코드에서 자동으로 바꾸지 않습니다. 실제 프리셋을 확인하고, 요청한 목표와 다르면 이동 전에 차단합니다. DO 펄스 응답만으로 파지 성공을 처리하지 않습니다.
+
+**연결만 하면 바로 전체 작업을 실행하는 단계는 아닙니다.** TCP·티칭 좌표·카메라→로봇 변환·경로·물품별 파지 조건·실제 피드백 연결과 현장 시험이 필요합니다. 실행 설정은 비활성이고 미확인 값은 비어 있습니다. 1차의 펜촉 TCP·케이크 좌표는 가져오지 않았습니다.
+
+### Docker 실행
+
+노트북에 Modbus를 설치하지 않습니다. 아래는 저장소 최상위에서 실행합니다.
+
+```bash
+bash return_selection_dev/docker_project.sh build
+bash return_selection_dev/docker_project.sh test
+# 새 rs_dev에 처음 설치할 때만(기존 /opt/lockerbot은 덮어쓰지 않음)
+bash return_selection_dev/docker_project.sh install-rs-dev
+# 준비된 컨테이너의 코드 폴더에서 셸 열기
+bash return_selection_dev/docker_project.sh shell
+```
+
+로컬 이미지는 `lockerbot-return-selection:jazzy-rs`입니다. 조원 이미지의 PyModbus 3.16.2를 사용하며 Docker Hub에는 게시하지 않습니다. 실제 로봇팔 bringup은 기존 장비 워크스페이스를 사용합니다.
+
+일반 rs_dev 터미널에서는 기존 로봇 환경을 source한 뒤 아래를 사용합니다.
+
+```bash
+source /opt/lockerbot/setup.bash
+cd /opt/lockerbot/return_selection_dev
+```
+
+- [DO 그리퍼 연결·설정](return_selection_dev/EXISTING_GRIPPER_GUIDE.md)
+- [1차 자료 활용·실물 설정과 시험 순서](return_selection_dev/FIRST_PROJECT_REUSE_GUIDE.md)
+- [선택적 직접 Modbus 연결](return_selection_dev/MODBUS_GRIPPER_GUIDE.md)
+
+실측 BASE 작업 좌표의 mm·ZYZ → m·쿼터니언 입력 도구는 `convert_taught_pose.py`입니다. 관절각·상대 좌표 입력은 거절하고 파일이나 로봇 설정을 바꾸지 않습니다. ROS 종료는 콜백 배출 → worker 종료 → 객체 해제 순서로 처리하며 테스트는 비동기 스레드/Future 예외도 실패로 검사합니다.

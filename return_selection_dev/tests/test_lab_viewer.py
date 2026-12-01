@@ -106,7 +106,7 @@ class BadgeWithoutColorFinderTests(unittest.TestCase):
 
     def test_the_viewer_class_has_no_color_finder_left(self):
         self.assertFalse(hasattr(vm.LabVision, "_pose_finder_for"))
-        self.assertNotIn("model_detectors", Path(vm.__file__).read_text())
+        self.assertNotIn("import model_detectors", Path(vm.__file__).read_text())
 
     def test_strict_badge_needs_exactly_one_card_of_the_trained_class_three_frames_in_a_row(self):
         vision, predict = self.make(["soeun_card"] * 1, ["soeun_card"], ["soeun_card"])

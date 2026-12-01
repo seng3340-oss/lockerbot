@@ -68,7 +68,7 @@ fi
 # ------------------------------------------------------------------ 2) 파이썬
 echo "== 2) 파이썬 환경(.venv) =="
 req_stamp="$venv/.requirements.sha256"
-req_sum="$(sha256sum "$requirements" | cut -d' ' -f1)"
+req_sum="$(cat "$requirements" "${BASH_SOURCE[0]}" | sha256sum | cut -d' ' -f1)"
 if [[ -x "$venv/bin/python" && -f "$req_stamp" && "$(cat "$req_stamp")" == "$req_sum" ]]; then
     ok ".venv 준비됨"
 else
@@ -132,6 +132,33 @@ for step in "${todo[@]}"; do
             python3 -m venv "$venv"
             "$venv/bin/python" -m pip install --upgrade pip wheel >/dev/null
             "$venv/bin/python" -m pip install -r "$requirements"
+            # openWakeWord 0.6 requires tflite-runtime, which has no Linux Python 3.12 wheel.
+            # Its other runtime dependencies are in requirements-lab.txt.
+            "$venv/bin/python" -m pip install --no-deps openwakeword==0.6.0
+            VIRTUAL_WAKE_MODEL="$project_root/scripts/voice/hello_rokey_8332_32.tflite" "$venv/bin/python" - <<'PY_WAKE'
+import os
+from pathlib import Path
+import sysconfig
+from urllib.request import urlopen
+
+from openwakeword import FEATURE_MODELS
+
+shim = Path(sysconfig.get_path("purelib")) / "tflite_runtime"
+shim.mkdir(exist_ok=True)
+(shim / "interpreter.py").write_text("from ai_edge_litert.interpreter import Interpreter\n")
+for feature in ("embedding", "melspectrogram"):
+    model = FEATURE_MODELS[feature]
+    path = Path(model["model_path"])
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with urlopen(model["download_url"], timeout=60) as response:
+            payload = response.read()
+        path.write_bytes(payload)
+
+from openwakeword.model import Model
+
+Model(wakeword_models=[os.environ["VIRTUAL_WAKE_MODEL"]], inference_framework="tflite")
+PY_WAKE
             echo "$req_sum" > "$req_stamp"
             ;;
         asr)

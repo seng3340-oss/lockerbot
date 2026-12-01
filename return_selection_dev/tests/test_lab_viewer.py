@@ -101,8 +101,11 @@ class BadgeWithoutColorFinderTests(unittest.TestCase):
         vision._any_card_as = any_card_as
         vision._read = lambda: (np.zeros((48, 64, 3), np.uint8), None)
         frames = iter(hits)
-        card = lambda label: {"label": label, "conf": .9, "box": [0, 0, 1, 1], "mask": np.zeros((4, 4), np.uint8)}
-        return vision, patch.object(vm, "_predict", side_effect=lambda *a, **k: [card(x) for x in next(frames)])
+        # separate cards sit at separate places (overlapping boxes would count as one physical card)
+        card = lambda index, label: {"label": label, "conf": .9, "box": [10 * index, 0, 10 * index + 5, 5],
+                                     "mask": np.zeros((4, 4), np.uint8)}
+        return vision, patch.object(vm, "_predict", side_effect=lambda *a, **k: [
+            card(index, x) for index, x in enumerate(next(frames))])
 
     def test_the_viewer_class_has_no_color_finder_left(self):
         self.assertFalse(hasattr(vm.LabVision, "_pose_finder_for"))

@@ -38,5 +38,15 @@ class CardModelNameTests(unittest.TestCase):
         self.assertTrue(WEIGHTS.is_file())
 
 
+class OnePerCardTests(unittest.TestCase):
+    def test_overlapping_detections_of_one_card_collapse_but_separate_cards_stay(self):
+        import lab_entry_vision as vision
+        same = [{"label": "jihwan_card", "conf": 0.9, "box": [100, 100, 300, 200]},
+                {"label": "soeun_card", "conf": 0.75, "box": [104, 98, 304, 202]}]
+        self.assertEqual(["jihwan_card"], [f["label"] for f in vision._one_per_card(same)])
+        apart = same + [{"label": "hojin_card", "conf": 0.8, "box": [400, 100, 600, 200]}]
+        self.assertEqual(["jihwan_card", "hojin_card"], [f["label"] for f in vision._one_per_card(apart)])
+
+
 if __name__ == "__main__":
     unittest.main()

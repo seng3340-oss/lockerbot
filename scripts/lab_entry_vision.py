@@ -153,6 +153,22 @@ def _predict(model, image, *, conf, imgsz, device):
     return found
 
 
+def _one_per_card(found, iou=0.5):
+    """One physical card can be reported under two classes; keep the strongest of each overlapping group."""
+    kept = []
+    for item in sorted(found, key=lambda f: -f["conf"]):
+        ax1, ay1, ax2, ay2 = item["box"]
+        for other in kept:
+            bx1, by1, bx2, by2 = other["box"]
+            inter = max(0., min(ax2, bx2) - max(ax1, bx1)) * max(0., min(ay2, by2) - max(ay1, by1))
+            union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+            if union > 0 and inter / union >= iou:
+                break
+        else:
+            kept.append(item)
+    return kept
+
+
 def _relaxed_depth_status(geometry, *, min_depth_mm=300):
     """v5 depth_status with looser coverage and plane-noise limits for a hand-held, tilted card."""
     if not geometry.get("ok3d"):
@@ -538,15 +554,16 @@ class LabVision:
             last_label, streak, reason = None, 0, "no card"
             while time.monotonic() < deadline:
                 image, _ = self._read()
-                found = _predict(self._card_model, image, conf=conf, imgsz=self._imgsz,
-                                 device=self._device)
+                found = _one_per_card(_predict(self._card_model, image, conf=conf, imgsz=self._imgsz,
+                                               device=self._device))
                 if self._preview_enabled:
                     self._preview(image, [f"CARD ID: cards={len(found)} (need exactly 1)"],
                                   boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
                                   outlines=[(f["mask"], "") for f in found])
                 if len(found) != 1:
                     last_label, streak = None, 0
-                    reason = "no card" if not found else f"{len(found)} cards"
+                    reason = "no card" if not found else f"{len(found)} cards: " + ", ".join(
+                        f"{f['label']} {f['conf']:.2f}" for f in found)
                     continue
                 label = self._any_card_as or found[0]["label"]
                 streak = streak + 1 if label == last_label else 1

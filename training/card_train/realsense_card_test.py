@@ -21,12 +21,19 @@
   python realsense_card_test.py --weights best.pt --conf 0.5 --width 848 --height 480
   python realsense_card_test.py --weights best.pt --source webcam --cam-index 0
   python realsense_card_test.py --weights best.pt --source test.mp4      # 동영상/사진으로도 가능
+  python realsense_card_test.py --weights best.pt --no-ocr               # OCR 끄고 YOLO 클래스만
+
+[카드 주인 분류 = OCR]  (card_ocr.py, pip install easyocr)
+  YOLO 는 카드 위치(마스크)만 쓰고, 누구 카드인지는 카드에 적힌 이름을 OCR 로 읽어 정합니다.
+  같은 카드를 여러 프레임 읽어서 투표 → 화면에 "OCR:이름 (표수/횟수)" 로 표시.
+  이름 목록은 card_names.json 에서 바꿉니다.
 
 [키]
   q / ESC : 종료
   s       : 스크린샷 저장 (원본, 결과 그림, 값 json)
   d       : 깊이 화면 옆에 같이 보기 켜기/끄기
   m       : 마스크 칠하기 켜기/끄기
+  o       : OCR 에 들어가는 펴진 카드 이미지 창 켜기/끄기 (#0 카드)
   p       : 일시정지 / 다시 재생
 
 [좌표계] RealSense 컬러 카메라 기준 (오른손 좌표계)
@@ -373,7 +380,11 @@ def draw(frame, cards, show_mask=True, intr=None):
                 pv = intr.fy * P[1] / P[2] + intr.ppy
                 cv2.arrowedLine(out, (int(cu), int(cv_)), (int(pu), int(pv)), (255, 255, 0), 2, tipLength=0.2)
 
-        lines = [f"#{i} {c.extra.get('name', 'card')} {c.conf:.2f}  rot {c.angle_deg:+.1f}deg"]
+        name = c.extra.get("name", "card")
+        if "ocr" in c.extra:                                               # OCR 켜져 있으면 OCR 결과 우선
+            lbl, votes, total = c.extra["ocr"]
+            name = f"OCR:{lbl} ({votes}/{total})" if lbl else f"OCR:? ({total}) yolo:{name}"
+        lines = [f"#{i} {name} {c.conf:.2f}  rot {c.angle_deg:+.1f}deg"]
         if c.xyz_m is not None:
             X, Y, Z = c.xyz_m
             lines.append(f"XYZ {X*100:+.1f} {Y*100:+.1f} {Z*100:.1f} cm")
@@ -428,6 +439,13 @@ def parse_args(argv=None):
     p.add_argument("--print-every", type=float, default=1.0, help="터미널에 값 출력 간격(초), 0 = 끔")
     p.add_argument("--no-show", action="store_true", help="창 없이 실행 (원격/테스트용)")
     p.add_argument("--max-frames", type=int, default=0, help="이 프레임 수 후 종료 (0 = 무한)")
+    # --- OCR ---
+    p.add_argument("--no-ocr", action="store_true", help="OCR 끄기 (YOLO 클래스로만 표시)")
+    p.add_argument("--names", default=None, help="클래스→이름 json (기본: card_names.json)")
+    p.add_argument("--ocr-every", type=int, default=3, help="카드마다 몇 프레임에 한 번 OCR 할지")
+    p.add_argument("--ocr-min-score", type=float, default=0.6, help="이름 유사도 최소 점수")
+    p.add_argument("--ocr-votes", type=int, default=2, help="이만큼 같은 결과가 나와야 확정")
+    p.add_argument("--ocr-cpu", action="store_true", help="OCR 을 CPU 로 (GPU 메모리 부족할 때)")
     return p.parse_args(argv)
 
 
@@ -441,13 +459,20 @@ def main(argv=None):
     model = YOLO(str(wpath))
     print(f"[모델] {wpath}  클래스: {model.names}")
 
+    ocr = voter = None
+    if not args.no_ocr:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from card_ocr import CardOCR, OCRVoter
+        ocr = CardOCR(args.names, gpu=False if args.ocr_cpu else None, min_score=args.ocr_min_score)
+        voter = OCRVoter(min_votes=args.ocr_votes)
+
     src = open_source(args)
     intr = getattr(src, "intr", None)
     print(f"[카메라] {src.name}  (깊이 {'있음' if intr is not None else '없음 → 3D 좌표 표시 안 함'})")
-    print("[키] q/ESC 종료 · s 저장 · d 깊이화면 · m 마스크 · p 일시정지")
+    print("[키] q/ESC 종료 · s 저장 · d 깊이화면 · m 마스크 · o OCR크롭 · p 일시정지")
 
     save_dir = Path(args.save_dir)
-    show_depth, show_mask, paused = False, True, False
+    show_depth, show_mask, paused, show_crop = False, True, False, False
     t_prev, fps_ema, t_print, n = time.time(), 0.0, 0.0, 0
     frame = depth = vis = None
     cards = []
@@ -459,6 +484,13 @@ def main(argv=None):
                     print("[알림] 더 이상 프레임이 없어요. 종료합니다.")
                     break
                 cards, _ = run_model(model, frame, args, depth, intr)
+                if ocr is not None:
+                    ids = voter.step([c.box_xyxy for c in cards])
+                    for c, tid in zip(cards, ids):
+                        if voter.due(tid, args.ocr_every):
+                            voter.add(tid, ocr.classify(frame, c.extra["poly"]))
+                        c.extra["ocr"] = voter.decision(tid)
+                        c.extra["ocr_last"] = voter.last(tid)
                 n += 1
 
                 now = time.time()
@@ -476,6 +508,12 @@ def main(argv=None):
                     t_print = now
                     for i, c in enumerate(cards):
                         s = f"  #{i} conf {c.conf:.2f} rot {c.angle_deg:+6.1f}° center_px ({c.center_px[0]:.0f},{c.center_px[1]:.0f})"
+                        if "ocr" in c.extra:
+                            lbl, votes, total = c.extra["ocr"]
+                            last = c.extra.get("ocr_last")
+                            s += f"  OCR {lbl or '?'} ({votes}/{total})"
+                            if last is not None:
+                                s += f" last: {last.short()} {last.ms:.0f}ms"
                         if c.xyz_m is not None:
                             s += f"  XYZ[m] ({c.xyz_m[0]:+.3f}, {c.xyz_m[1]:+.3f}, {c.xyz_m[2]:.3f})"
                             if c.tilt_deg is not None:
@@ -485,6 +523,10 @@ def main(argv=None):
             key = -1
             if not args.no_show:
                 cv2.imshow("soeun_card RealSense test", vis)
+                if show_crop:
+                    last = cards[0].extra.get("ocr_last") if cards else None
+                    if last is not None and last.crop is not None:
+                        cv2.imshow("OCR crop (#0)", last.crop)
                 key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
@@ -494,6 +536,13 @@ def main(argv=None):
                 show_mask = not show_mask
             elif key == ord("p"):
                 paused = not paused
+            elif key == ord("o"):
+                show_crop = not show_crop
+                if not show_crop:
+                    try:
+                        cv2.destroyWindow("OCR crop (#0)")
+                    except cv2.error:
+                        pass
             elif key == ord("s"):
                 save_dir.mkdir(parents=True, exist_ok=True)
                 stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -503,7 +552,12 @@ def main(argv=None):
                     np.save(save_dir / f"{stamp}_depth_m.npy", depth.astype(np.float32))
                 with open(save_dir / f"{stamp}.json", "w", encoding="utf-8") as f:
                     json.dump({"intrinsics": asdict(intr) if intr else None,
-                               "cards": [card_to_json(c) for c in cards]}, f, ensure_ascii=False, indent=2)
+                               "cards": [dict(card_to_json(c),
+                                              yolo_name=c.extra.get("name"),
+                                              ocr_label=(c.extra.get("ocr") or (None,))[0],
+                                              ocr_text=[t for t, _ in c.extra["ocr_last"].texts]
+                                              if c.extra.get("ocr_last") else None)
+                                         for c in cards]}, f, ensure_ascii=False, indent=2)
                 print(f"[저장] {save_dir}/{stamp}_*  (카드 {len(cards)}개)")
 
             if args.max_frames and n >= args.max_frames:

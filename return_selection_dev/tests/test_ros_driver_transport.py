@@ -15,7 +15,11 @@ from lockerbot_return_selection.exception_manager import load_policy
 from lockerbot_return_selection.motion_monitor import load_motion_policy
 from lockerbot_return_selection.safety_stop import MotionBlocked, StopSettings
 from lockerbot_return_selection.ros_driver_transport import (
-    SERVICE_SUFFIXES, TOOL_FORCE_SUFFIX, connect_doosan_backend, driver_service_types,
+    DIGITAL_OUTPUT_SUFFIXES,
+    SERVICE_SUFFIXES,
+    TOOL_FORCE_SUFFIX,
+    connect_doosan_backend,
+    driver_service_types,
 )
 
 
@@ -23,7 +27,8 @@ REQUEST_FIELDS={
     "get_current_tcp":(),"get_robot_state":(),"check_motion":(),"get_current_pose":("space_type",),
     "move_line":("pos","vel","acc","time","radius","ref","mode","blend_type","sync_type"),
     "move_stop":("stop_mode",),"get_tool_digital_input":("index",),"get_ctrl_box_digital_input":("index",),
-    "gripper_command":("command",), 'get_tool_force': ('ref',),
+    "gripper_command":("command",), "get_tool_force": ("ref",),
+    "get_ctrl_box_digital_output":("index",),"set_ctrl_box_digital_output":("index","value"),
 }
 
 
@@ -57,8 +62,14 @@ class FakeNode:
 
     def create_client(self,service_type,name,**kwargs):
         node=self
-        by_name={self.settings.namespace+"/"+suffix:key for key,suffix in SERVICE_SUFFIXES.items()}
-        by_name[self.settings.namespace + '/' + TOOL_FORCE_SUFFIX] = 'get_tool_force'
+        by_name = {
+            self.settings.namespace + "/" + suffix: key
+            for key, suffix in {
+                **SERVICE_SUFFIXES,
+                **DIGITAL_OUTPUT_SUFFIXES,
+                "get_tool_force": TOOL_FORCE_SUFFIX,
+            }.items()
+        }
         by_name[self.settings.gripper_service]="gripper_command"
         key=by_name[name]
         class Client:
@@ -134,7 +145,7 @@ class RosDriverTransportTests(unittest.TestCase):
         backend=self.connect()
         status=backend.execute_step(self.helper.step())
         self.assertTrue(status.success,status.message)
-        self.assertEqual(["/dsr01/"+suffix for suffix in SERVICE_SUFFIXES.values()]+[self.settings.gripper_service],
+        self.assertEqual([self.settings.namespace+"/"+suffix for suffix in SERVICE_SUFFIXES.values()]+[self.settings.gripper_service],
                          [name for name,_ in self.node.clients])
         request=next(r for key,r in self.node.requests if key=="move_line")
         self.assertEqual(1,request.sync_type)
@@ -171,49 +182,63 @@ class RosDriverTransportTests(unittest.TestCase):
         self.node.settings = self.settings
         backend = self.connect(stop_settings=StopSettings(1, poll_interval_sec=.001),
                                record_stop=records.append)
-        self.node.pending_key = 'move_line'
+        self.node.pending_key = "move_line"
         status = backend.execute_step(self.helper.step())
         self.assertEqual(Code.TIMEOUT, status.code)
         self.assertTrue(records[-1].stop_ack)
         self.assertFalse(records[-1].stop_confirmed)
-        self.assertIn('전송된 명령의 실행 여부가 미확정입니다.', records[-1].errors)
-        for key in ('move_line', 'gripper_command'):
+        self.assertIn("전송된 명령의 실행 여부가 미확정입니다.", records[-1].errors)
+        for key in ("move_line", "gripper_command"):
             with self.subTest(key=key), self.assertRaises(MotionBlocked):
                 backend.transport.call(key, {}, .1)
         backend._request_stop()
         keys = [key for key, _ in self.node.requests]
-        self.assertEqual(1, keys.count('move_line'))
-        self.assertEqual(1, keys.count('move_stop'))
-        self.assertNotIn('gripper_command', keys)
+        self.assertEqual(1, keys.count("move_line"))
+        self.assertEqual(1, keys.count("move_stop"))
+        self.assertNotIn("gripper_command", keys)
 
     def assert_force_limit_stops_motion(self, *, pending):
-        config = Path(__file__).resolve().parents[1] / 'config'
+        config = Path(__file__).resolve().parents[1] / "config"
         self.node.force = [10., 0., 0., 0., 0., 0.]
         if pending:
-            self.node.pending_key = 'move_line'
+            self.node.pending_key = "move_line"
         incidents = []
         backend = self.connect(
             stop_settings=StopSettings(1, poll_interval_sec=.001),
-            motion_policy=load_motion_policy(config / 'motion_monitor_test.yaml'),
-            grip_policy=yaml.safe_load((config / 'safety_policy.yaml').read_text(encoding='utf-8')),
-            exception_policy=load_policy(config / 'exception_policy.yaml'),
-            read_grip=lambda timeout: self.fail('파지 중이 아닌 이동에서 RG2 읽기를 호출했습니다.'),
+            motion_policy=load_motion_policy(config / "motion_monitor_test.yaml"),
+            grip_policy=yaml.safe_load((config / "safety_policy.yaml").read_text(encoding="utf-8")),
+            exception_policy=load_policy(config / "exception_policy.yaml"),
+            read_grip=lambda timeout: self.fail("파지 중이 아닌 이동에서 RG2 읽기를 호출했습니다."),
             notify_admin=lambda incident: incidents.append(incident) or True,
         )
         status = backend.execute_step(self.helper.step())
         self.assertEqual(Code.STATE_UNKNOWN, status.code)
-        self.assertIn('RB-06', status.message)
-        self.assertEqual('RB-06', incidents[0].exception_id)
+        self.assertIn("RB-06", status.message)
+        self.assertEqual("RB-06", incidents[0].exception_id)
         self.assertEqual(not pending, backend.transport.safety_stop.snapshot().stop_confirmed)
         keys = [key for key, _ in self.node.requests]
-        self.assertLess(keys.index('get_tool_force'), keys.index('move_stop'))
-        self.assertEqual(1, keys.count('move_stop'))
+        self.assertLess(keys.index("get_tool_force"), keys.index("move_stop"))
+        self.assertEqual(1, keys.count("move_stop"))
 
     def test_executor_motion_monitor_stops_on_force_limit(self):
         self.assert_force_limit_stops_motion(pending=False)
 
     def test_executor_motion_monitor_stops_before_move_reply(self):
         self.assert_force_limit_stops_motion(pending=True)
+
+    def test_startup_discovery_wait_sends_no_requests(self):
+        backend = self.connect()
+        backend.transport.wait_for_services(("get_current_tcp", "get_robot_state"), timeout=.1)
+        self.assertEqual([], self.node.requests)
+
+    def test_discovery_error_identifies_phase_and_full_service_path(self):
+        backend = self.connect()
+        self.node.unavailable_key = "get_current_tcp"
+        with self.assertRaisesRegex(TimeoutError, "발견 대기.*get_current_tcp") as caught:
+            backend.transport.wait_for_services(("get_current_tcp",), timeout=.1)
+        self.assertIn(self.settings.namespace + "/tcp/get_current_tcp", str(caught.exception))
+        self.assertIn("ROS_DOMAIN_ID=", str(caught.exception))
+        self.assertEqual([], self.node.requests)
 
     def test_joint_feedback_requires_correct_joint_and_new_receipt(self):
         backend=self.connect();callback=self.node.subscription[1]

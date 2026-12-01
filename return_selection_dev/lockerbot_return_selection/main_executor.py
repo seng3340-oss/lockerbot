@@ -16,6 +16,7 @@ from typing import Protocol
 from uuid import NAMESPACE_URL, uuid5
 
 from .item_transfer import ItemTransferResult, TransferStep
+from .card_holder import CardHolderReturnAdapter
 from .perception import DetectionQuery, Observation, Pose, assess_detection, _pose_problem
 from .search_input import SearchScan
 from .selection import (
@@ -124,12 +125,14 @@ class MainExecutor:
 
     def __init__(self, storage=None, item_executor=None, perception=None, *,
                  execution_enabled=False, tray="tray:1", buffer="buffer:1",
-                 max_blocker_moves=3, wall_clock=None, monotonic=time.monotonic):
+                 max_blocker_moves=3, wall_clock=None, monotonic=time.monotonic,
+                 card_return_handler=None):
         if type(execution_enabled) is not bool:
             raise ValueError("execution_enabled는 bool이어야 합니다.")
         if type(max_blocker_moves) is not int or max_blocker_moves < 1:
             raise ValueError("가림 물품 이동 횟수는 양의 정수여야 합니다.")
         self.storage, self.item_executor, self.perception = storage, item_executor, perception
+        self.card_returns = card_return_handler if card_return_handler is not None else CardHolderReturnAdapter()
         self.execution_enabled, self.tray, self.buffer = execution_enabled, tray, buffer
         self.max_blocker_moves = max_blocker_moves
         self.now = wall_clock or (lambda: datetime.now(timezone.utc))
@@ -316,6 +319,10 @@ class MainExecutor:
             run.target_ids = tuple(dict.fromkeys((*run.target_ids, *run.plan.blocked_item_ids)))
             run.issues.extend(run.plan.issues)
             raise SelectionError(run.plan.status.code, "반환 대상 선정에 미확인 항목이 있습니다.")
+        # Reject legacy card-in-drawer records before any motion.
+        for item in run.plan.targets:
+            if item.kind == "ACCESS_CARD":
+                self.card_returns.validate_item(item, self.item_executor.driver.teaching)
 
     def _do_open_drawers(self, run):
         drawers = self.item_executor.driver.teaching.drawer_locations
@@ -325,7 +332,7 @@ class MainExecutor:
             locations = tuple(location for location in drawers
                               if not all_explicit or int(location.rsplit(":", 1)[1]) in preferred)
         else:
-            locations = tuple(sorted({i.location for i in run.plan.targets}))
+            locations = tuple(sorted({i.location for i in run.plan.targets if i.kind == "BELONGING"}))
         if any(location not in drawers for location in locations):
             raise SelectionError(Code.INVALID_REQUEST, "명시적으로 설정된 1층·2층 서랍만 열 수 있습니다.")
         for location in locations:
@@ -333,6 +340,9 @@ class MainExecutor:
 
     def _do_find_and_return_items(self, run):
         for item in run.plan.targets:
+            if item.kind == "ACCESS_CARD":
+                self.card_returns.return_card(self, run, item)
+                continue
             observation = self._find_item(run, item.item_id)
             if observation is None:
                 run.issues.append(Issue(Code.NOT_FOUND, "측면 관측·확인된 가림 후보 수색 후에도 찾지 못했습니다.", item.item_id))
@@ -396,6 +406,7 @@ class MainExecutor:
         item = self._item(observation.item_id)
         if (candidate.target_item_id != target or candidate.location_id != location
                 or item.owner_id != run.session.user_id or observation.item_id == target
+                or item.kind != "BELONGING"
                 or item.status != "STORED" or self._physical_source(item.item_id) != location
                 or self.item_executor.journal.temporary(item.item_id) is not None
                 or _pose_problem(observation, self.now())):

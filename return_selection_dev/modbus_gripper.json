@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "host": null,
+  "port": 502,
+  "unit_id": null,
+  "mounting_confirmed": false,
+  "force_limit_n": null,
+  "grip_force_n": null,
+  "release_force_n": null,
+  "open_width_mm": null,
+  "width_tolerance_mm": null,
+  "fingertip_offset_mm": null,
+  "fingertip_offset_confirmed": false,
+  "io_timeout_seconds": 0.5,
+  "poll_seconds": 0.05
+}

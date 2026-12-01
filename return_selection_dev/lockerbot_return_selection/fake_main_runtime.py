@@ -126,6 +126,10 @@ class FakeMainRuntime:
 
     def _create_fixtures(self):
         teaching = json.loads((DEV_ROOT / "robot_teaching.json").read_text())
+        # Synthetic holder teaching exists only in this fake environment.
+        for item in self.config['items']:
+            if item['kind'] == 'ACCESS_CARD' and item['location'].startswith('badge-slot:'):
+                teaching['stations'][item['location']] = dict.fromkeys(('approach', 'place', 'retreat'))
         teaching["base_frame"], teaching["tcp_frame"] = "fixture_base", "fixture_tcp"
         index = 0
         for drawer in teaching["drawers"].values():
@@ -150,7 +154,7 @@ class FakeMainRuntime:
         settings["motion"].update(linear_speed_mm_s=10, angular_speed_deg_s=10,
             linear_acc_mm_s2=20, angular_acc_deg_s2=20, position_tolerance_m=.001, orientation_tolerance_deg=.5)
         settings["gripper"].update(enabled=True, joint_name="fixture_joint", open_joint_rad=-.5,
-            joint_tolerance_rad=.01, close_command="300", force_limit_confirmed=True, busy_index=1, grip_index=2)
+            joint_tolerance_rad=.01, close_command="300", force_limit_confirmed=True, busy_index=1, grip_index=2, feedback_source="tool", command_source="onrobot")
         path = self.root / "driver.json"
         path.write_text(json.dumps(settings))
         self.settings = load_driver_settings(path)

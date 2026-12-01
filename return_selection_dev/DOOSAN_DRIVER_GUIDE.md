@@ -1,5 +1,9 @@
 # M0609/RG2 드라이버 어댑터
 
+같은 로봇·그리퍼·배선을 사용한다는 확인에 따라 **DO2 열기·DO1 닫기·0.5초 펄스**를 기본 명령 경로로 연결했습니다. 실제 폭·힘 프리셋과 파지 피드백은 별도 확인하며, 요청 폭이 확인한 DO 프리셋과 다르면 이동 전에 차단합니다. 실행 설정은 계속 비활성입니다. [그리퍼 연결 안내](EXISTING_GRIPPER_GUIDE.md), [실물 설정·시험 순서](FIRST_PROJECT_REUSE_GUIDE.md)를 참고하세요.
+
+현재 기본 연결은 기존 프로젝트의 `/onrobot/sendCommand`와 `/onrobot/status`를 사용하는 방식입니다. 별도 Modbus 세션이나 디지털 입력 핀 설정 없이 같은 OnRobot 드라이버를 재사용합니다. 변경한 드라이버·Docker 빌드·연결 방법은 [EXISTING_GRIPPER_GUIDE.md](EXISTING_GRIPPER_GUIDE.md)를 참고하세요. 실제 장비 실행 설정은 계속 비활성입니다.
+
 실제 ROS 호출 코드는 구현했으며 이번 검증은 가짜 서비스/노드만 사용했다. 실제 로봇·그리퍼·에뮬레이터를 기동하거나 접속하지 않았다. 배포 설정의 실행은 비활성이고, 실제 티칭·작업 범위·장비 매개변수도 비어 있다.
 
 소지품 파지·이동·복원은 이 backend를 재사용하는 별도 ItemTransferExecutor에 추가했다. 고정 단계와 물품 단계를 함께 연결하는 방법과 perception_node/DB/복원 기록 규약은 [ITEM_TRANSFER_GUIDE.md](ITEM_TRANSFER_GUIDE.md)를 참고한다. 이 문서의 고정 단계 제한은 DoosanRG2Backend.execute_step 자체의 범위다.
@@ -21,10 +25,10 @@
 2. robot_connection.json에 같은 base 좌표계의 실측 작업 범위를 입력하고 확인한다.
 3. doosan_driver.json의 frames에 실제 DR_BASE에 해당하는 프레임, TCP 프레임, 두산 컨트롤러의 TCP 프리셋 이름을 입력한다. TF 프레임 이름과 컨트롤러 프리셋 이름은 별도 값이다. base_is_dr_base는 그 대응을 실제 확인한 후 설정한다.
 4. motion에 검증한 선형/회전 속도·가속도와 실제 도달 허용 오차를 입력한다. 기본 수치로 자동 대체하지 않는다.
-5. 서랍 개폐에는 gripper 설정도 필요하다. 실제 관절 이름과 개방 각도(rad), 관절 허용 오차, close_command, busy/grip 디지털 입력 종류/핀/활성 값을 확인한다. 파지력 설정을 현장에서 확인한 뒤 force_limit_confirmed를 표시한다.
+5. 기본 `feedback_source=onrobot`에서는 기존 상태 토픽, `open_width_mm`, `width_tolerance_mm`, `close_command`를 사용한다. 파지력을 확인한 뒤 `force_limit_confirmed`를 표시한다. 아래 디지털 입력/관절 설정 설명은 선택적인 `tool`/`control_box` 방식에만 해당한다.
 6. 실제 실행 노드의 TF/IK/경로·권한 검사와 정상 드라이버 기동 상태를 확인한 뒤 연결 실행을 별도로 허용한다. 현재 파일은 모두 비활성 상태로 둔다.
 
-close_command는 원본 SetCommand가 지원하는 `c` 또는 RG2 폭 정수 문자열(0.1mm, 0~1100)만 허용한다. 개방에는 `o`만 사용한다. 원본 서비스에 힘을 직접 지정하는 필드가 없으므로 이 어댑터가 파지력을 자동 설정/측정하지 않는다. force_limit_confirmed는 실물 드라이버의 현재 파지력 설정을 확인했다는 표시다.
+close_command는 원본 SetCommand가 지원하는 `c` 또는 RG2 폭 정수 문자열(0.1mm, 0~1100)만 허용한다. 기본 onrobot 방식의 개방은 확인한 `open_width_mm`을 0.1mm 정수 문자열로 보낸다. 디지털 입력 방식에서는 `o`를 사용한다. 원본 서비스에 힘을 직접 지정하는 필드가 없으므로 이 어댑터가 파지력을 자동 설정/측정하지 않는다. force_limit_confirmed는 실물 드라이버의 현재 파지력 설정을 확인했다는 표시다.
 
 ## 실제 ROS 노드에서 연결할 위치
 
@@ -92,7 +96,7 @@ RG2 SetCommand.success는 접수 응답이다. 파지는 배선 확인된 grip �
 ## 가짜 실행부 검증
 
 ```bash
-cd "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd ~/lockerbot/return_selection_dev
 pwd -P
 python3 check_doosan_driver.py
 python3 -m unittest discover -s tests -p '*driver*.py' -v

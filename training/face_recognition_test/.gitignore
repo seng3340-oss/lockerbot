@@ -6,3 +6,5 @@ test_photos/
 results/
 enrolled_photos/
 models/
+*.npz
+photos/

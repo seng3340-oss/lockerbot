@@ -86,7 +86,7 @@ class DoosanDriverTests(unittest.TestCase):
         data["motion"].update(linear_speed_mm_s=10,angular_speed_deg_s=10,linear_acc_mm_s2=20,angular_acc_deg_s2=20,
                                position_tolerance_m=.001,orientation_tolerance_deg=.5)
         data["gripper"].update(enabled=True,joint_name="fixture_joint",open_joint_rad=-.5,joint_tolerance_rad=.01,
-                               close_command="300",force_limit_confirmed=True,busy_index=1,grip_index=2)
+                               close_command="300",force_limit_confirmed=True,busy_index=1,grip_index=2,feedback_source="tool", command_source="onrobot")
         self.data=data
         path=fixture.path.parent/"driver.json";path.write_text(json.dumps(data))
         self.settings=load_driver_settings(path)

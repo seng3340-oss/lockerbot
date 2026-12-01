@@ -1,0 +1,424 @@
+{
+  "schema_version": 1,
+  "source_sha256": "eac0ab69d9951ca5e693d5ceb7c4f034b388b27d7b83b263f3126229ef41e5db",
+  "source_original_path": "사용자 제공: 공통 설정 로봇 그리퍼 M0609 RG2.txt (정리본 drawer_teaching/recorded_motion.txt)",
+  "reference": "controller_BASE",
+  "recorded_tcp_name": "grip",
+  "tcp_confirmed_by_user": true,
+  "tcp_offset_mm_zyz_deg": [
+    0,
+    0,
+    250,
+    0,
+    0,
+    0
+  ],
+  "reported_full_extension_mm": 160.0,
+  "recorded_command_extension_mm": 155.0,
+  "stroke_discrepancy_mm": 5.0,
+  "steps": [
+    {
+      "number": 1,
+      "name": "Safe Point / 동작 기본 위치",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -50.75,
+        5.41,
+        75.59,
+        -2.23,
+        97.93,
+        -48.84
+      ]
+    },
+    {
+      "number": 2,
+      "name": "1S 1GP / 서랍 1층 손잡이 잡는 위치(잡기 전)",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -66.92,
+        25.95,
+        92.85,
+        -24.86,
+        73.41,
+        30.85
+      ]
+    },
+    {
+      "number": 3,
+      "name": "Grip ON / 서랍 1층 손잡이 잡기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 1,
+      "value": true
+    },
+    {
+      "number": 4,
+      "name": "Wait / 서랍 1층 손잡이 잡기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 5,
+      "name": "Grip ON / 서랍 1층 손잡이 잡기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 1,
+      "value": false
+    },
+    {
+      "number": 6,
+      "name": "Wait / 서랍 1층 손잡이 잡기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 7,
+      "name": "1PULL / 서랍 1층 열기",
+      "kind": "MOVE_LINE_RELATIVE_BASE",
+      "delta_mm_zyz_deg": [
+        155.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "number": 8,
+      "name": "Grip OUT / 서랍 1층 손잡이 놓기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 2,
+      "value": true
+    },
+    {
+      "number": 9,
+      "name": "Wait / 서랍 1층 손잡이 놓기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 10,
+      "name": "Grip OUT / 서랍 1층 손잡이 놓기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 2,
+      "value": false
+    },
+    {
+      "number": 11,
+      "name": "Wait / 서랍 1층 손잡이 놓기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 12,
+      "name": "Random Position / 무작위 위치(제외하거나 Safe Position 으로 대체 가능)",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -56.91,
+        16.18,
+        65.91,
+        -1.83,
+        91.19,
+        40.38
+      ]
+    },
+    {
+      "number": 13,
+      "name": "1S 2GP / 서랍 1층 손잡이 잡는 위치(잡기 전)",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -52.69,
+        36.07,
+        76.46,
+        -20.53,
+        84.16,
+        40.44
+      ]
+    },
+    {
+      "number": 14,
+      "name": "Grip ON / 서랍 1층 손잡이 잡기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 1,
+      "value": true
+    },
+    {
+      "number": 15,
+      "name": "Wait / 서랍 1층 손잡이 잡기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 16,
+      "name": "Grip ON / 서랍 1층 손잡이 잡기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 1,
+      "value": false
+    },
+    {
+      "number": 17,
+      "name": "Wait / 서랍 1층 손잡이 잡기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 18,
+      "name": "UP / 서랍 1층 약간 올리기(닫는 과정에서 걸림 방지 목적)",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -52.69,
+        36.0,
+        76.35,
+        -20.52,
+        84.33,
+        40.38
+      ]
+    },
+    {
+      "number": 19,
+      "name": "1PUSH / 서랍 1층 닫기",
+      "kind": "MOVE_LINE_RELATIVE_BASE",
+      "delta_mm_zyz_deg": [
+        -155.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "number": 20,
+      "name": "Grip OUT / 서랍 1층 손잡이 놓기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 2,
+      "value": true
+    },
+    {
+      "number": 21,
+      "name": "Wait / 서랍 1층 손잡이 놓기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 22,
+      "name": "Grip OUT / 서랍 1층 손잡이 놓기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 2,
+      "value": false
+    },
+    {
+      "number": 23,
+      "name": "Wait / 서랍 1층 손잡이 놓기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 24,
+      "name": "Safe Position / 동작 기본 위치",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -50.75,
+        5.41,
+        75.59,
+        -2.23,
+        97.93,
+        -48.84
+      ]
+    },
+    {
+      "number": 25,
+      "name": "2S 1GP / 서랍 2층 손잡이 잡는 위치(잡기 전)",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -66.93,
+        21.68,
+        86.09,
+        -23.93,
+        83.45,
+        26.2
+      ]
+    },
+    {
+      "number": 26,
+      "name": "Grip ON / 서랍 2층 손잡이 잡기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 1,
+      "value": true
+    },
+    {
+      "number": 27,
+      "name": "Wait / 서랍 2층 손잡이 잡기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 28,
+      "name": "Grip ON / 서랍 2층 손잡이 잡기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 1,
+      "value": false
+    },
+    {
+      "number": 29,
+      "name": "Wait / 서랍 2층 손잡이 잡기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 30,
+      "name": "2PULL / 서랍 2층 열기",
+      "kind": "MOVE_LINE_RELATIVE_BASE",
+      "delta_mm_zyz_deg": [
+        155.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "number": 31,
+      "name": "Grip OUT / 서랍 2층 손잡이 놓기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 2,
+      "value": true
+    },
+    {
+      "number": 32,
+      "name": "Wait / 서랍 2층 손잡이 놓기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 33,
+      "name": "Grip OUT / 서랍 2층 손잡이 놓기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 2,
+      "value": false
+    },
+    {
+      "number": 34,
+      "name": "Wait / 서랍 2층 손잡이 놓기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 35,
+      "name": "Random Position / 무작위 위치(제외하거나 Safe Position 으로 대체 가능)",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -56.91,
+        16.18,
+        65.91,
+        -1.83,
+        91.19,
+        40.38
+      ]
+    },
+    {
+      "number": 36,
+      "name": "2S 2GP / 서랍 2층 손잡이 잡는 위치(잡기 전)",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -52.7,
+        32.66,
+        69.29,
+        -20.48,
+        94.08,
+        36.73
+      ]
+    },
+    {
+      "number": 37,
+      "name": "Grip ON / 서랍 2층 손잡이 잡기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 1,
+      "value": true
+    },
+    {
+      "number": 38,
+      "name": "Wait / 서랍 2층 손잡이 잡기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 39,
+      "name": "Grip ON / 서랍 2층 손잡이 잡기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 1,
+      "value": false
+    },
+    {
+      "number": 40,
+      "name": "Wait / 서랍 2층 손잡이 잡기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 41,
+      "name": "UP / 서랍 2층 약간 올리기(닫는 과정에서 걸림 방지 목적)",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -52.7,
+        32.53,
+        68.83,
+        -20.5,
+        94.62,
+        36.52
+      ]
+    },
+    {
+      "number": 42,
+      "name": "2PUSH / 서랍 2층 닫기",
+      "kind": "MOVE_LINE_RELATIVE_BASE",
+      "delta_mm_zyz_deg": [
+        -155.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "number": 43,
+      "name": "Grip OUT / 서랍 2층 손잡이 놓기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 2,
+      "value": true
+    },
+    {
+      "number": 44,
+      "name": "Wait / 서랍 2층 손잡이 놓기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 45,
+      "name": "Grip OUT / 서랍 2층 손잡이 놓기",
+      "kind": "DIGITAL_OUTPUT",
+      "index": 2,
+      "value": false
+    },
+    {
+      "number": 46,
+      "name": "Wait / 서랍 2층 손잡이 놓기",
+      "kind": "WAIT",
+      "seconds": 1.0
+    },
+    {
+      "number": 47,
+      "name": "Safe Point / 동작 기본 위치",
+      "kind": "MOVE_JOINT_ABSOLUTE",
+      "joint_deg": [
+        -50.75,
+        5.41,
+        75.59,
+        -2.23,
+        97.93,
+        -48.84
+      ]
+    }
+  ]
+}

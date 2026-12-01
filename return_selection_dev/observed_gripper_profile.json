@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "execution_enabled": false,
+  "source": {
+    "notion_dimensions": "https://app.notion.com/p/428a73dff8f58112b4d0c5d3344daaa2",
+    "compute_box": "192.168.1.1",
+    "running_weblogic_file_id": "5968",
+    "running_weblogic_name": "test"
+  },
+  "observed_configured_commands": {
+    "input_1": {
+      "target_width_mm": 15,
+      "target_force_n": 40
+    },
+    "input_2": {
+      "target_width_mm": 80,
+      "target_force_n": 40
+    }
+  },
+  "existing_robot_outputs": {
+    "close_do": 1,
+    "open_do": 2,
+    "pulse_seconds": 0.5,
+    "source": "same wiring confirmed by user; first project configuration"
+  },
+  "last_read_status": {
+    "actual_width_with_offset_mm": 81.7,
+    "fingertip_offset_mm": 0,
+    "actual_depth_from_closed_mm": 15.5,
+    "actual_relative_depth_mm": 15.4,
+    "busy": false,
+    "grip_detected": false,
+    "not_a_live_value": true
+  },
+  "car_key": {
+    "dimensions_mm": [
+      40,
+      83,
+      17
+    ],
+    "grasp_reference_width_mm": 40,
+    "grasp_point_from_reference_end_mm": 42,
+    "usable_grasp_length_mm": 40,
+    "physical_grip_width_trial_confirmed": false
+  },
+  "stage": {
+    "dimensions_mm": [
+      250,
+      250
+    ],
+    "table_to_stage_top_mm": 10,
+    "robot_mount_plane_to_table_top_mm": 0,
+    "base_plane_mapping_verified": false
+  },
+  "tcp": {
+    "name": "grip",
+    "monitored_flange_offset_mm": [
+      0,
+      0,
+      250
+    ],
+    "reported_closed_tip_z_mm": 250,
+    "reported_open_tip_z_mm": 232,
+    "notion_open_tip_z_mm": 240,
+    "use_latest_user_value": true,
+    "tip_depth_reference_verified": false
+  },
+  "remaining_validation": [
+    "same camera mount as reference hand-eye",
+    "current stage/base geometry and independent point error",
+    "physical fingertip offset and depth register reference",
+    "actual item grip and release feedback",
+    "reachable collision-checked pick/place path"
+  ],
+  "notes": [
+    "40 N is a configured target, not measured contact force.",
+    "Registers 0..2 are write-only in the manufacturer manual; reading zeros does not reveal the DO preset.",
+    "This file records observed references and does not automatically enable execution."
+  ]
+}

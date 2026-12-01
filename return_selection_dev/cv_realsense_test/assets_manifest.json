@@ -1,0 +1,54 @@
+{
+  "repository": "seng3340-oss/lockerbot",
+  "commit": "70b35a4274ba41da35459321654daa803058ad69",
+  "classes": [
+    "candy_can",
+    "car_key",
+    "ear_phone_case",
+    "lip_balm"
+  ],
+  "files": [
+    {
+      "repository_path": "training/object_train/runs/segment/dummy_object/weights/best.pt",
+      "target": "best.pt",
+      "git_blob_sha1": "cf08bf06b12e34c267fbb87f46fd3baa010498ce",
+      "size": 6038884
+    },
+    {
+      "repository_path": "training/object_train/realsense_card_test.py",
+      "target": "reference/realsense_card_test.py",
+      "git_blob_sha1": "5946046a3a847b0f953010509f82af9a5c15ab1f",
+      "size": 37347
+    },
+    {
+      "repository_path": "training/object_train/dummy_object_aug3/data.yaml",
+      "target": "reference/data.yaml",
+      "git_blob_sha1": "526fdeee17607a937c4f86ab892a8e72be2e898a",
+      "size": 193
+    },
+    {
+      "repository_path": "training/object_train/runs/segment/dummy_object/args.yaml",
+      "target": "reference/train_args.yaml",
+      "git_blob_sha1": "2fdab13a003db8de32cf33a5b7089fceaa847bac",
+      "size": 1833
+    },
+    {
+      "repository_path": "training/object_train/dummy_object/test/images/car_key_D10_T15_A15_02__dup2_png.rf.fd69e07c9858ceebc7db4c259cb90d6a.jpg",
+      "target": "samples/car_key_1.jpg",
+      "git_blob_sha1": "d4d93790730bd847c6bd33125317c32960df15ae",
+      "size": 9049
+    },
+    {
+      "repository_path": "training/object_train/dummy_object/test/images/car_key_D10_T15_A225_16__dup1_png.rf.493cedc9d495cebbdfd3019707b8d471.jpg",
+      "target": "samples/car_key_2.jpg",
+      "git_blob_sha1": "36917e6dd38efe0d8f67986d383a1911b0e33730",
+      "size": 10956
+    },
+    {
+      "repository_path": "training/object_train/dummy_object/test/images/car_key_D10_T15_A225_16__dup2_png.rf.30f140d462f9c57f9e01ab618e007d4c.jpg",
+      "target": "samples/car_key_3.jpg",
+      "git_blob_sha1": "cb5fce1094ed09d1f48dfc5b4912ac6a1a13620a",
+      "size": 10909
+    }
+  ]
+}

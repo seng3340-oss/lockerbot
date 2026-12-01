@@ -28,6 +28,7 @@ from pathlib import Path
 import sys
 package = Path(sys.argv[1])
 services = ("GetCurrentTcp", "GetRobotState", "CheckMotion", "GetCurrentPose",
+            "Fkin", "Ikin", "GetCurrentPosj", "GetSolutionSpace", "MoveJoint", "GetCurrentToolFlangePosx",
             "MoveLine", "MoveStop", "GetToolDigitalInput", "GetCtrlBoxDigitalInput", "GetCtrlBoxDigitalOutput", "SetCtrlBoxDigitalOutput")
 for name in services:
     assert (package / "srv" / (name + ".srv")).is_file()

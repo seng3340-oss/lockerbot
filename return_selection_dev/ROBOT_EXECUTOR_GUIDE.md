@@ -2,6 +2,8 @@
 
 `RobotExecutorServer`가 기존 `ExecuteRobotStep` 액션을 받아 **동일한 `ItemTransferExecutor.execute_goal()`**로 고정 동작과 물품 동작을 전달하고, 기존 Result를 돌려줍니다. 기존 공용 메시지와 원본 워크스페이스는 변경하지 않습니다.
 
+종료 시에는 close_admission으로 새 목표를 막고, create_draining_executor로 콜백과 worker를 마친 뒤 서버·노드·context를 해제합니다. 실행 중 목표를 강제 취소하거나 객체부터 파괴하지 않습니다. SIGINT/SIGTERM, 종료 시간 초과, 종료 경고 검출 방법은 [ROS_SHUTDOWN_GUIDE.md](ROS_SHUTDOWN_GUIDE.md)를 참고하세요.
+
 ## 기본 실행
 
 ROS 2 Jazzy와 기존 `lockerbot_interfaces`를 빌드한 환경을 source한 뒤 개발 폴더에서 실행합니다.

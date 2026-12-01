@@ -158,7 +158,7 @@ journal은 최초 한 번만 명시적으로 생성하고, 재시작 때 같은 
 터미널에서 먼저 위치를 확인합니다.
 
 ```bash
-cd '/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev'
+cd ~/lockerbot/return_selection_dev
 pwd
 python3 check_live_workflow.py
 ```

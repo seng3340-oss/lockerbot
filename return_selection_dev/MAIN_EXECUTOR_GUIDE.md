@@ -93,7 +93,7 @@ steps = (
 ## 직접 확인
 
 ```bash
-cd "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd ~/lockerbot/return_selection_dev
 pwd -P
 
 # 외출: 차키 반환, 출입증 유지

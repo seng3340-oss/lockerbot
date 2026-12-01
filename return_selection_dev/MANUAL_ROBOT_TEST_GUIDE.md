@@ -25,7 +25,7 @@ JSON에서 시험 사용자·외출 요청 지정
 ## 1. 위치와 준비 상태 확인
 
 ```bash
-cd '/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev'
+cd ~/lockerbot/return_selection_dev
 pwd
 python3 manual_robot_test.py
 ```

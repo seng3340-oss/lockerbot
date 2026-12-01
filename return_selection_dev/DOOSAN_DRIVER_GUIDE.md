@@ -96,7 +96,7 @@ RG2 SetCommand.success는 접수 응답이다. 파지는 배선 확인된 grip �
 ## 가짜 실행부 검증
 
 ```bash
-cd "/path/to/lockerbot/return_selection_dev"
+cd ~/lockerbot/return_selection_dev
 pwd -P
 python3 check_doosan_driver.py
 python3 -m unittest discover -s tests -p '*driver*.py' -v

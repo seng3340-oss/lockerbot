@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "model": "m0609",
+  "source": "기존 로봇 ROS 설치본의 dsr_description2/urdf/m0609.urdf",
+  "source_sha256": "05fa5a1ae173e1bf7a19a3bdaf2365b7c3d87b3e6289885b6e7eadb65c0d6b1b",
+  "root": "base_link",
+  "flange": "link_6",
+  "nominal_model_only": true,
+  "excluded_frames": [
+    "base (fixed +450mm branch)",
+    "tool0 (fixed rotated frame)"
+  ],
+  "joints": [
+    {
+      "name": "joint_1",
+      "parent": "base_link",
+      "child": "link_1",
+      "xyz_m": [
+        0.0,
+        0.0,
+        0.1345
+      ],
+      "rpy_rad": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "lower_rad": -6.2832,
+      "upper_rad": 6.2832
+    },
+    {
+      "name": "joint_2",
+      "parent": "link_1",
+      "child": "link_2",
+      "xyz_m": [
+        0.0,
+        0.0062,
+        0.0
+      ],
+      "rpy_rad": [
+        0.0,
+        -1.571,
+        -1.571
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "lower_rad": -6.2832,
+      "upper_rad": 6.2832
+    },
+    {
+      "name": "joint_3",
+      "parent": "link_2",
+      "child": "link_3",
+      "xyz_m": [
+        0.411,
+        0.0,
+        0.0
+      ],
+      "rpy_rad": [
+        0.0,
+        0.0,
+        1.571
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "lower_rad": -2.618,
+      "upper_rad": 2.618
+    },
+    {
+      "name": "joint_4",
+      "parent": "link_3",
+      "child": "link_4",
+      "xyz_m": [
+        0.0,
+        -0.368,
+        0.0
+      ],
+      "rpy_rad": [
+        1.571,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "lower_rad": -6.2832,
+      "upper_rad": 6.2832
+    },
+    {
+      "name": "joint_5",
+      "parent": "link_4",
+      "child": "link_5",
+      "xyz_m": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rpy_rad": [
+        -1.571,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "lower_rad": -6.2832,
+      "upper_rad": 6.2832
+    },
+    {
+      "name": "joint_6",
+      "parent": "link_5",
+      "child": "link_6",
+      "xyz_m": [
+        0.0,
+        -0.121,
+        0.0
+      ],
+      "rpy_rad": [
+        1.571,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "lower_rad": -6.2832,
+      "upper_rad": 6.2832
+    }
+  ]
+}

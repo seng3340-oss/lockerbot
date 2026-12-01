@@ -90,6 +90,40 @@ class ViewerContentTests(unittest.TestCase):
         self.assertIsNone(vision._published)
 
 
+class BadgeWithoutColorFinderTests(unittest.TestCase):
+    """Badge recognition uses only the trained card model; the red/green color finder is gone."""
+
+    def make(self, *hits, any_card_as=None):
+        vision = bare_vision(preview=False)
+        vision._lock = threading.RLock()
+        vision._closed = False
+        vision._card_model, vision._imgsz, vision._device = object(), 640, None
+        vision._any_card_as = any_card_as
+        vision._read = lambda: (np.zeros((48, 64, 3), np.uint8), None)
+        frames = iter(hits)
+        card = lambda label: {"label": label, "conf": .9, "box": [0, 0, 1, 1], "mask": np.zeros((4, 4), np.uint8)}
+        return vision, patch.object(vm, "_predict", side_effect=lambda *a, **k: [card(x) for x in next(frames)])
+
+    def test_the_viewer_class_has_no_color_finder_left(self):
+        self.assertFalse(hasattr(vm.LabVision, "_pose_finder_for"))
+        self.assertNotIn("import model_detectors", Path(vm.__file__).read_text())
+
+    def test_strict_badge_needs_exactly_one_card_of_the_trained_class_three_frames_in_a_row(self):
+        vision, predict = self.make(["soeun_card"] * 1, ["soeun_card"], ["soeun_card"])
+        with predict:
+            self.assertEqual("soeun_card", vision.get_badge(timeout=2))
+
+    def test_strict_badge_rejects_two_cards(self):
+        vision, predict = self.make(*[["soeun_card", "hojin_card"]] * 100000)
+        with predict, self.assertRaises(vm.LabVisionTimeout):
+            vision.get_badge(timeout=.2)
+
+    def test_any_card_test_mode_reports_the_requested_owner_for_whatever_card_the_model_sees(self):
+        vision, predict = self.make(["hojin_card"], ["seungmuk_card"], ["hojin_card"], any_card_as="jihwan_card")
+        with predict:
+            self.assertEqual("jihwan_card", vision.get_badge(timeout=2))
+
+
 class ViewerThreadTests(unittest.TestCase):
     def test_the_viewer_keeps_showing_frames_until_stopped_and_closes_its_window(self):
         vision = bare_vision()

@@ -7,9 +7,9 @@ LabVision owns a single D435i (color + depth aligned to color) and reuses
   * the v5 card tracker geometry (card_tcp_tracking_test: read_card, to_card_pose,
     nearest_grasp_point) so card_target() returns the very same CardPose type.
 
-The caller must put the local card tracker directory (card_tcp_tracking_test) and the
-team bundle directory (Desktop/color_card_test_team_bundle/tools/color_card_test) on
-sys.path before constructing LabVision; they are imported lazily in __init__.
+The caller must put the card tracker folder that lives OUTSIDE this repository (card_tcp_tracking_test:
+track_card*.py) on sys.path before constructing LabVision; it is imported lazily in __init__. Camera access,
+the 3D card geometry and the overlay drawing live in lab_card_geometry.py (colour-free).
 
 This module never talks to the robot itself: card_target()/scan_items() only call the
 read-only `robot.flange()` / `robot.tcp()` of the object passed in (a v5 HandoverRobot).
@@ -176,11 +176,10 @@ def _relaxed_match(first, second):
 
 
 class _YoloCardFinder:
-    """card_vision-style finder (`find(image)`) whose classes are the trained YOLO labels.
+    """Card finder (`find(image)`) whose classes are the trained YOLO labels.
 
-    The v5 read_card()/matching_cards() only need the card_vision detection dict, so each
-    YOLO mask goes through card_vision.det_from_mask and the class is then replaced by the
-    YOLO label. The colour-based 'ambiguous' flag is not meaningful here and is cleared.
+    The v5 read_card() only needs the detection dict of lab_card_geometry, so each YOLO mask is turned into
+    one with detection_from_mask and its class is the YOLO label. There is no colour logic.
     """
 
     def __init__(self, owner, label, conf):
@@ -190,20 +189,17 @@ class _YoloCardFinder:
     def find(self, image):
         owner = self.owner
         vision = owner._vision
-        lab = vision.to_lab(image)
         detections = []
         for item in _predict(owner._card_model, image, conf=self.conf,
                              imgsz=owner._imgsz, device=owner._device):
-            detection = vision.det_from_mask(image, item["mask"], owner._refs, owner._params,
-                                             lab=lab, extra={"score": item["conf"],
-                                                             "box_xyxy": item["box"]})
+            detection = vision.detection_from_mask(image.shape, item["mask"],
+                                                   extra={"score": item["conf"], "box_xyxy": item["box"]})
             if detection is None:
                 continue
             # Classroom test mode: any detected card counts as the requested class.
             detection["class"] = self.label if owner._any_card_as else item["label"]
             detection["model_class"] = item["label"]
-            detection["ambiguous"] = False
-            # A tilted card is a perspective quad: the color finder's +/-25% aspect gate rejects it.
+            # A tilted card is a perspective quad: the default +/-25% aspect gate would reject it.
             # The 3D corners (card_3d) are what the grasp uses, so only reject clearly non-card blobs.
             detection["shape_ok"] = bool(detection["fill"] >= YOLO_FILL_MIN
                                          and abs(detection["aspect"] - CARD_ASPECT) <= CARD_ASPECT * YOLO_ASPECT_TOL)
@@ -250,19 +246,15 @@ class LabVision:
     """
 
     def __init__(self, face_models, card_weights, item_weights, *, camera_size=CAMERA_SIZE,
-                 device=None, imgsz=640, colors_path=None, any_card_as=None,
-                 card_pose_finder="yolo", preview=False, load_face=True):
+                 device=None, imgsz=640, any_card_as=None,
+                 preview=False, load_face=True):
         # any_card_as: explicit classroom test only. When set, exactly one card of ANY
         # trained class (lower confidence) is reported as this badge class.
         self._any_card_as = any_card_as
-        # "color": v5's OpenCV red/green card finder for the grasp pose (proven in card_tcp_tracking_test);
-        # "yolo": the trained card segmenter.
-        self._pose_finder = card_pose_finder
         self._preview_enabled = bool(preview)  # True = always-on live viewer
         self._published = None  # (annotated frame, monotonic time) from the latest recognition step
         self._viewer_stop = threading.Event()
         self._viewer_thread = None
-        self._color_finder = None
         self._lock = threading.RLock()
         self._source = None
         self._closed = False
@@ -273,12 +265,6 @@ class LabVision:
                 self._load_face(face_models)
             self._card_model = self._load_yolo(card_weights)
             self._item_model = self._load_yolo(item_weights)
-            self._refs = self._vision.load_refs(str(colors_path) if colors_path else None)
-            self._params = self._vision.DetectParams()
-            # v5 color finder: grasp pose only with card_pose_finder="color"; always a preview/badge aid.
-            import model_detectors as models
-            self._color_finder = models.CardFinder(
-                models.OpenCVColorDetector(self._refs, self._params), self._refs, self._params)
             self._source = SharedSource(self._vision.RealSenseSource(width=camera_size[0], height=camera_size[1]))
             if self._preview_enabled:
                 self.start_viewer()
@@ -293,22 +279,20 @@ class LabVision:
     # ------------------------------------------------------------------ setup
     def _import_tracker(self):
         try:
-            import card_vision as vision
+            import lab_card_geometry as vision
             import track_card
             import track_card_v3
             import track_card_v4
             import track_card_v5
         except ImportError as error:
             raise LabVisionError(
-                "sys.path needs the card_tcp_tracking_test directory and the team bundle "
-                f"(tools/color_card_test): {error}") from error
+                f"sys.path needs the card_tcp_tracking_test directory (track_card*.py): {error}") from error
         self._vision = vision
         self._tracker = types.SimpleNamespace(
             transform_points=track_card.transform_points,
             angular_error=track_card.angular_error,
             read_card=track_card_v3.read_card,
             card_matches=track_card_v3.card_matches,
-            matching_cards=track_card.matching_cards,
             min_card_depth_mm=track_card_v4.MIN_CARD_DEPTH_MM,
             nearest_grasp_point=track_card_v5.nearest_grasp_point,
         )
@@ -459,17 +443,12 @@ class LabVision:
     @staticmethod
     def _detection_lines(detections):
         if not detections:
-            return ["color finder: no card"]
+            return ["no card"]
         return [f"{d['class']}: shape_ok={d['shape_ok']} aspect={d.get('aspect', 0):.2f} fill={d.get('fill', 0):.2f} "
                 f"border={d['touches_border']}" for d in detections[:3]]
 
-    def _pose_finder_for(self, label, conf):
-        if self._pose_finder == "color" and self._color_finder is not None:
-            return self._color_finder
-        return _YoloCardFinder(self, label, conf)
-
     def show_card_preview(self, seconds, text):
-        """Show the live camera with the v5 color-finder result for `seconds` (a plain wait if off)."""
+        """Show the live camera with the card segmentation result for `seconds` (a plain wait if the viewer is off)."""
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             if not self._preview_enabled:
@@ -477,7 +456,7 @@ class LabVision:
                 return
             with self._lock:
                 image, _ = self._read()
-                detections = self._pose_finder_for(self._any_card_as or "card", CARD_GRASP_CONF).find(image)
+                detections = self._YoloCardFinder(self, self._any_card_as or "card", CARD_GRASP_CONF).find(image)
             self._preview(image, [text, f"{max(0., end - time.monotonic()):.0f}s", *self._detection_lines(detections)],
                           detections=detections)
 
@@ -554,9 +533,7 @@ class LabVision:
                 found = _predict(self._card_model, image, conf=conf, imgsz=self._imgsz,
                                  device=self._device)
                 if self._preview_enabled:
-                    colors = self._color_finder.find(image) if self._color_finder is not None else []
-                    self._preview(image, [f"CARD ID: YOLO cards={len(found)} (need exactly 1)",
-                                          *self._detection_lines(colors)], detections=colors,
+                    self._preview(image, [f"CARD ID: cards={len(found)} (need exactly 1)"],
                                   boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
                                   outlines=[(f["mask"], "") for f in found])
                 if len(found) != 1:
@@ -573,8 +550,8 @@ class LabVision:
     def _get_any_badge(self, timeout, confirm_frames):
         """Classroom test mode: any card seen for N frames counts as the badge.
 
-        A frame counts when the YOLO card model sees at least one card (low confidence, the
-        strongest is used) or the v5 color finder sees exactly one valid red/green card.
+        A frame counts when the YOLO card model sees at least one card (low confidence; the
+        strongest one is used).
         """
         with self._lock:
             deadline = time.monotonic() + timeout
@@ -583,13 +560,10 @@ class LabVision:
                 image, _ = self._read()
                 found = _predict(self._card_model, image, conf=ANY_CARD_CONF, imgsz=self._imgsz,
                                  device=self._device)
-                colors = self._color_finder.find(image) if self._color_finder is not None else []
-                valid = self._tracker.matching_cards(colors, "auto")
-                self._preview(image, [f"CARD ID (any card): YOLO={len(found)} color-valid={len(valid)}",
-                                      *self._detection_lines(colors)], detections=colors,
+                self._preview(image, [f"CARD ID (any card): cards={len(found)}"],
                               boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
                               outlines=[(f["mask"], "") for f in found])
-                if found or len(valid) == 1:
+                if found:
                     streak += 1
                     if streak >= confirm_frames:
                         return self._any_card_as
@@ -607,13 +581,11 @@ class LabVision:
         measured from the current TCP. `confirm_frames` consecutive poses must agree
         (track_card_v3.card_matches); the latest one is returned.
         """
-        color_mode = self._pose_finder == "color" and self._color_finder is not None
         names = set(_model_names(self._card_model).values())
-        if not color_mode and not self._any_card_as and label not in names:
+        if not self._any_card_as and label not in names:
             raise ValueError(f"unknown card class {label!r}; trained: {sorted(names)}")
         tracker = self._tracker
-        finder = self._color_finder if color_mode else _YoloCardFinder(self, label, conf)
-        wanted = "auto" if color_mode else label
+        finder = _YoloCardFinder(self, label, conf)
 
         def select_edge(geometry, flange, hand_eye):
             reference = robot.tcp()[0]
@@ -643,7 +615,7 @@ class LabVision:
             while time.monotonic() < deadline:
                 try:
                     overlay, target, status = tracker.read_card(
-                        self._source, finder, self._vision, wanted, robot, calibration,
+                        self._source, finder, self._vision, label, robot, calibration,
                         require_lower_half=False, min_depth_mm=tracker.min_card_depth_mm,
                         select_grasp_point=select_edge,
                     )
@@ -661,7 +633,7 @@ class LabVision:
                 if status != last_status:
                     print(f"[카드 확인] {status}", flush=True)
                     last_status = status
-                if target is None or (not color_mode and target.label != label):
+                if target is None or target.label != label:
                     previous, streak = None, 0
                     continue
                 if previous is not None and _relaxed_match(previous, target):
@@ -815,7 +787,7 @@ class LabVision:
             keep = ((base[:, 0] >= low[0]) & (base[:, 0] <= high[0])
                     & (base[:, 1] >= low[1]) & (base[:, 1] <= high[1]))
             base = base[keep]
-            polygons, unprojected, shown = [], 0, []
+            polygons, labels, unprojected, shown = [], [], 0, []
             for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz, device=self._device):
                 mask = item["mask"]
                 shown.append((mask, f"{item['label']} {item['conf']:.2f}"))
@@ -826,6 +798,7 @@ class LabVision:
                     footprint = self._mask_footprint(mask, intr, center, flange, calibration)
                 if footprint is not None and len(footprint) >= 3:
                     polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))
+                    labels.append(item["label"])
                     continue
                 # 실루엣 투영이 안 되는 물품(화면 가장자리에 걸림 등): 마스크 안의 실제 깊이 점들의 BASE 위 껍질을 점유로 쓴다.
                 mask_rows, mask_cols = np.nonzero(mask)
@@ -837,10 +810,11 @@ class LabVision:
                                                                   (mv - intr.cy) / intr.fy * mz, mz)),
                                                  flange, calibration), dtype=float).reshape(-1, 3)
                     polygons.append(cv2.convexHull(cloud[:, :2].astype(np.float32)).reshape(-1, 2).astype(float))
+                    labels.append(item["label"])
                 else:
                     unprojected += 1  # 마스크가 있는데 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
             self._preview(image, ["DRAWER OBSERVE", f"{len(base)} floor pts, {len(polygons)} items"], outlines=shown)
-            return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected)
+            return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 
     # ------------------------------------------------------------------ items
     def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,

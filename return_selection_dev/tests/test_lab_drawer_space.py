@@ -116,8 +116,8 @@ class PlannerTests(unittest.TestCase):
         shape = space.ItemShape("a", box(60, 24), 40., 0., 24.)
         placement, reason = space.plan_slot(self.occupancy(), shape)
         self.assertIsNotNone(placement, reason)
-        self.assertTrue(np.all(placement.polygon[:, 0] > 4.) and np.all(placement.polygon[:, 0] < 196.))
-        self.assertTrue(np.all(placement.polygon[:, 1] > 4.) and np.all(placement.polygon[:, 1] < 146.))
+        self.assertTrue(np.all(placement.polygon[:, 0] > 5.) and np.all(placement.polygon[:, 0] < 195.))
+        self.assertTrue(np.all(placement.polygon[:, 1] > 5.) and np.all(placement.polygon[:, 1] < 145.))
 
     def test_area_alone_is_not_enough_an_outline_that_cannot_fit_is_refused(self):
         shape = space.ItemShape("long", box(230, 20), 40., 0., 20.)  # area 4600 mm2 < floor 30000 mm2
@@ -171,6 +171,18 @@ class PlannerTests(unittest.TestCase):
         none, reason = space.plan_slot(self.occupancy(), shape, accept=lambda p: False)
         self.assertIsNone(none)
         self.assertIn("도달", reason)
+
+    def test_items_are_packed_toward_the_back_corner_so_three_fit_where_centering_would_fit_two(self):
+        wide = QUAD * [0.95, 0.67, 1.]  # 190 x 100 mm floor
+        wide_record = space.floor_record(1, wide, [[1, 1]] * 4, [0.] * 6, [0.] * 6, [0.] * 6, (848, 480), "x")
+        xs, ys = np.meshgrid(np.arange(-5, 200, 1.5), np.arange(-5, 105, 1.5))
+        points = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
+        occupancy = space.build_occupancy(wide_record, space.DrawerObservation(points, []))
+        shapes = [space.ItemShape(f"i{n}", box(45, 45), 55., 90., 45.) for n in range(3)]  # fingers close along Y
+        placed, failed = space.plan_items(occupancy, shapes)
+        self.assertEqual(3, len(placed), failed)
+        first = min(placed.values(), key=lambda p: p.xy[0])
+        self.assertLess(first.xy[0], 40.)  # the first item sits against the back wall, not in the middle
 
     def test_several_items_do_not_overlap_and_the_one_that_does_not_fit_is_reported(self):
         shapes = [space.ItemShape(f"i{i}", box(70, 70), 90., 0., 70.) for i in range(6)]

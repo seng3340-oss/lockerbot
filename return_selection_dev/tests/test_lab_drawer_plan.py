@@ -27,7 +27,7 @@ class GraspTargetTests(unittest.TestCase):
 
     def test_card_owner_override_keeps_strict_grasp_confidence_and_rejects_table_target(self):
         vision = object.__new__(vision_module.LabVision)
-        vision._pose_finder, vision._color_finder, vision._any_card_as = "yolo", None, "jihwan_card"
+        vision._any_card_as = "jihwan_card"
         vision._card_model = SimpleNamespace(names={0: "soeun_card"})
         vision._lock, vision._closed = threading.RLock(), False
         vision._source, vision._vision = object(), object()
@@ -143,12 +143,41 @@ class PlannedStoreTests(unittest.TestCase):
         self.assertEqual([call.drawer(2, False)], [c for c in self.activity.mock_calls if c == call.drawer(2, False)])
         self.assertNotIn(call.drawer(1, True), self.activity.mock_calls)  # level 2 had room
         grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
-        self.assertEqual(["520", "c", "520"], grippers)  # 30 mm item + 22 mm margin; never a full open
+        # 30 mm item + 22 mm margin = 520. Force is first brought to the 20 N contact level (16 x 'd' to the floor,
+        # then 8 x 'i' = 20 N), the gripper closes, and only then +10 N more (4 x 'i') for the heavy car key; no full open.
+        self.assertEqual(["520"] + ["d"] * 16 + ["i"] * 8 + ["c"] + ["i"] * 4 + ["520"], grippers)
         self.activity.record.assert_called_once_with("car_key", "BELONGING", "drawer:main:level:2")
-        slots = [c.args[0] for c in self.activity.line.mock_calls if c.kwargs.get("speed") == 25.]
+        slots = [c.args[0] for c in self.activity.line.mock_calls if c.kwargs.get("speed") == lab.PLACE_FINAL_SPEED_MM_S]
         place = slots[-1]
-        self.assertTrue(4. < place[0] < 196. and 4. < place[1] < 146.)
+        self.assertTrue(6. < place[0] < 194. and 6. < place[1] < 144.)
         self.assertAlmostEqual(10. + 30. - 0. + 4. - 12. + 12. - 0., place[2] - 0., delta=60.)
+
+    def test_the_item_is_lowered_slowly_and_released_a_couple_of_millimetres_above_the_floor(self):
+        free = space.DrawerObservation(floor_points(), [])
+        self.run_store([item("car_key")], {2: free, 1: free})
+        lines = [c for c in self.activity.line.mock_calls if c.args]
+        final = next(c for c in lines if c.kwargs.get("speed") == lab.PLACE_FINAL_SPEED_MM_S)
+        hover = lines[lines.index(final) - 1]
+        self.assertAlmostEqual(lab.PLACE_HOVER_MM, hover.args[0][2] - final.args[0][2], places=6)
+        self.assertGreater(hover.kwargs["speed"], final.kwargs["speed"])
+        # release only after the slow descent finished, then lift again
+        calls = self.activity.mock_calls
+        release = max(i for i, c in enumerate(calls) if c == call.robot.gripper("520"))
+        self.assertLess(calls.index(call.line(*final.args, **final.kwargs)), release)
+        self.assertEqual(2., lab.PLACE_GAP_MM)
+
+    def test_the_grip_is_only_a_little_stronger_than_contact_and_lighter_items_use_less_force(self):
+        free = space.DrawerObservation(floor_points(), [])
+        self.run_store([item("lip_balm", width=20.)], {2: free, 1: free})
+        grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
+        # 20 + 22 = 42 mm -> 420 ; contact 12.5 N = 5 x 'i', final 20 N = 3 more
+        self.assertEqual(["420"] + ["d"] * 16 + ["i"] * 5 + ["c"] + ["i"] * 3 + ["420"], grippers)
+
+    def test_no_soft_grip_keeps_the_old_full_force_close(self):
+        self.motion.soft_grip = False
+        free = space.DrawerObservation(floor_points(), [])
+        self.run_store([item("car_key")], {2: free, 1: free})
+        self.assertEqual(["520", "c", "520"], [c.args[0] for c in self.activity.robot.gripper.mock_calls])
 
     def test_a_full_preferred_level_sends_the_item_to_the_other_level(self):
         wall = np.array([[x, y, 10. + 40.] for x in np.arange(-5, 205, 1.5) for y in np.arange(-5, 155, 1.5)])
@@ -187,7 +216,7 @@ class PlannedStoreTests(unittest.TestCase):
         self.run_store([item("car_key", y=-40.), item("lip_balm", y=40.)], {2: free, 1: free})
         self.assertEqual(1, self.activity.mock_calls.count(call.drawer(2, False)))
         self.assertEqual(2, self.activity.record.call_count)
-        places = [c.args[0] for c in self.activity.line.mock_calls if c.kwargs.get("speed") == 25.][1::2]
+        places = [c.args[0] for c in self.activity.line.mock_calls if c.kwargs.get("speed") == lab.PLACE_FINAL_SPEED_MM_S]
         self.assertEqual(2, len(places))
         self.assertGreater(float(np.hypot(places[0][0] - places[1][0], places[0][1] - places[1][1])), 30.)
 

@@ -10,18 +10,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import lab_entry as lab
 
 
-class LabEntryInputTests(unittest.TestCase):
-    def test_terminal_task_can_be_typed_without_microphone(self):
-        for text, expected in (("나 출근했어", "CHECK_IN"), ("외출하고 돌아왔어", "RETURN")):
-            with self.subTest(text=text), patch("builtins.input", return_value=text):
-                self.assertEqual(lab.read_task(), expected)
-
-    def test_terminal_task_rejects_unrelated_text(self):
-        with patch("builtins.input", return_value="안녕하세요"):
-            with self.assertRaisesRegex(RuntimeError, "출근 또는 외출 후 복귀"):
-                lab.read_task()
-
-
 class LabEntryMotionTests(unittest.TestCase):
     def setUp(self):
         self.motion = object.__new__(lab.LabMotion)

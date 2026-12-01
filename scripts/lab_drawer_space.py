@@ -24,7 +24,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-DEFAULT_PATH = Path.home() / ".config/lockerbot/lab-drawer-space.json"
 SOURCE = "realsense_click"
 LEVELS = (1, 2)
 
@@ -36,7 +35,7 @@ MAX_PLANE_SLOPE = 0.15  # about 8.5 degrees; a drawer floor is nearly horizontal
 OCCUPIED_HEIGHT_MM = 12.  # above the floor plane = something is there (noise is below 6 mm RMS)
 MIN_COVERAGE = 0.6
 
-WALL_MARGIN_MM = 4.  # item outline to wall
+WALL_MARGIN_MM = 6.  # item outline to wall
 ITEM_CLEARANCE_MM = 8.  # item outline to a neighbouring item
 FINGER_THICKNESS_MM = 12.  # RG2 finger pad thickness along the closing axis
 FINGER_LENGTH_MM = 30.  # pad length across the closing axis
@@ -44,6 +43,19 @@ FINGER_WALL_MARGIN_MM = 2.
 FINGER_ITEM_CLEARANCE_MM = 3.
 ANGLE_STEP_DEG = 15.
 ROTATION_PENALTY_MM_PER_DEG = 0.05
+# --- wall push (explicit option): a closed, tilted gripper nudges an already placed item toward a wall
+PUSH_MAX_MM = 60.  # never push farther than this in one go
+PUSH_MIN_MM = 8.  # a shorter push does not free useful space
+PUSH_STEP_MM = 2.  # sweep resolution when checking the path
+PUSH_NEIGHBOR_CLEARANCE_MM = 6.  # the pushed item must stay this far from other items
+PUSHER_WIDTH_MM = 40.  # closed RG2 tip block seen from the push direction (conservative)
+PUSHER_BEHIND_MM = 35.  # gripper body that trails behind the contact point at a tilt
+PUSH_APPROACH_GAP_MM = 15.  # the tip starts this far behind the item
+PUSHER_WALL_MARGIN_MM = 3.
+PUSH_AREA_SLACK = 1.2  # free area must exceed the new item's outline area by this factor before a push is considered
+PUSH_DIRECTIONS = ((1., 0.), (-1., 0.), (0., 1.), (0., -1.))
+OFF_AXIS_PENALTY_MM = 10.  # prefer outlines parallel to the drawer walls (tighter packing)
+PACK_Y_WEIGHT = 0.35  # fill along the back wall first, then the next row
 MAX_ACCEPT_CHECKS = 40
 
 
@@ -231,6 +243,15 @@ class DrawerObservation:
     item_polygons: list = field(default_factory=list)  # list of (M, 2) outlines of segmented items
     pixel_count: int = 0
     unprojected: int = 0  # segmented items whose outline could not be projected (treated as untrusted)
+    item_labels: list = field(default_factory=list)  # class name for each polygon in item_polygons
+
+
+@dataclass
+class DrawerObject:
+    """A segmented item seen in (or placed into) the drawer."""
+    label: str
+    polygon: np.ndarray  # (N, 2) outline in BASE mm
+    height_mm: float = 20.
 
 
 @dataclass
@@ -241,9 +262,27 @@ class Occupancy:
     coverage: float  # fraction of the usable floor with trusted depth
     trusted: bool
     detail: str
+    objects: list = field(default_factory=list)  # DrawerObject: the items that could be pushed
 
-    def add_item(self, polygon):
+    def add_item(self, polygon, label="", height_mm=20.):
         self.grid.fill(polygon, self.occupied.view(np.uint8))
+        if label:
+            self.objects.append(DrawerObject(label, np.asarray(polygon, dtype=float), float(height_mm)))
+
+    def _erase(self, polygon, margin_mm=6.):
+        mask = self.grid.fill(polygon)
+        mask = cv2.dilate(mask, _disc(margin_mm))
+        self.occupied[mask > 0] = False
+
+    def moved(self, index, shift):
+        """A copy in which object `index` has been translated by `shift` (dx, dy) mm."""
+        copy = Occupancy(self.grid, self.quad, self.occupied.copy(), self.coverage, self.trusted, self.detail,
+                         [DrawerObject(o.label, o.polygon.copy(), o.height_mm) for o in self.objects])
+        obj = copy.objects[index]
+        copy._erase(obj.polygon)
+        obj.polygon = obj.polygon + np.asarray(shift, dtype=float)
+        self.grid.fill(obj.polygon, copy.occupied.view(np.uint8))
+        return copy
 
 
 def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
@@ -254,26 +293,35 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
     a, b, c = floor_plane(floor)
     hit = np.zeros((grid.height, grid.width), np.uint8)
     tall = np.zeros_like(hit)
+    heights = np.zeros((grid.height, grid.width), np.float32)
     points = np.asarray(observation.points, dtype=float).reshape(-1, 3)
     if len(points):
         px = np.floor(grid.to_px(points[:, :2]) + 0.5).astype(int)
         inside = (px[:, 0] >= 0) & (px[:, 0] < grid.width) & (px[:, 1] >= 0) & (px[:, 1] < grid.height)
         px, points = px[inside], points[inside]
         hit[px[:, 1], px[:, 0]] = 1
-        above = points[:, 2] - (a * points[:, 0] + b * points[:, 1] + c) > OCCUPIED_HEIGHT_MM
+        rise = points[:, 2] - (a * points[:, 0] + b * points[:, 1] + c)
+        above = rise > OCCUPIED_HEIGHT_MM
         tall[px[above, 1], px[above, 0]] = 1
+        np.maximum.at(heights, (px[:, 1], px[:, 0]), rise.astype(np.float32))
     covered = cv2.dilate(hit, _disc(4.))
     usable = int(core.sum())
     coverage = float((covered & core).sum()) / usable if usable else 0.
     # Isolated noisy cells are not objects; a real item is a patch of tall cells.
     tall = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     occupied = (tall > 0) | ((core > 0) & (covered == 0))  # no trusted depth = unknown = blocked
-    for polygon in observation.item_polygons:
-        grid.fill(polygon, occupied.view(np.uint8))
+    objects = []
+    labels = list(observation.item_labels) + [""] * (len(observation.item_polygons) - len(observation.item_labels))
+    for polygon, label in zip(observation.item_polygons, labels):
+        mask = grid.fill(polygon, occupied.view(np.uint8))
+        inside = heights[mask > 0]
+        height = float(np.percentile(inside[inside > 0], 90)) if (inside > 0).any() else 20.
+        if label:
+            objects.append(DrawerObject(label, np.asarray(polygon, dtype=float), height))
     trusted = coverage >= min_coverage and observation.unprojected == 0
     detail = f"깊이 신뢰 면적 {coverage * 100:.0f}% (최소 {min_coverage * 100:.0f}%), 높이 점유 셀 {int((tall > 0).sum())}개, " \
              f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개"
-    return Occupancy(grid, quad, occupied, coverage, trusted, detail)
+    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects)
 
 
 # ----------------------------------------------------------------------------- planning
@@ -354,8 +402,12 @@ def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
         finger_fits |= bool((~finger_bad).any())
         rows, cols = np.nonzero(~item_bad & ~finger_bad)
         wrapped = abs(math.remainder(rotation, 360.))
+        off_axis = OFF_AXIS_PENALTY_MM if abs(math.remainder(rotation, 90.)) > 1e-6 else 0.
         for row, col in zip(rows, cols):
-            score = float(clearance[row, col]) - ROTATION_PENALTY_MM_PER_DEG * wrapped
+            # Compact packing: slide toward the back-left corner (BASE low x = drawer back, low y) so the free space
+            # stays in one piece for later items. Centering each item in the largest gap would waste the drawer.
+            x, y = col * grid.step, row * grid.step
+            score = -(x + PACK_Y_WEIGHT * y) - ROTATION_PENALTY_MM_PER_DEG * wrapped - off_axis
             candidates.append((score, int(row), int(col), float(rotation)))
     if not candidates:
         if not item_fits:
@@ -394,3 +446,122 @@ def plan_items(occupancy, shapes, *, accept=None):
             placed[index] = placement
             occupancy.add_item(placement.polygon)
     return placed, failed
+
+
+# ----------------------------------------------------------------------------- wall push
+@dataclass(frozen=True)
+class Push:
+    """Nudge one object straight toward a wall with the closed, tilted gripper."""
+    object_index: int
+    label: str
+    direction: tuple  # unit (dx, dy) in BASE
+    distance_mm: float
+    contact_xy: tuple  # where the fingertip touches the object's rear face before the push
+    start_xy: tuple  # fingertip position before contact (PUSH_APPROACH_GAP_MM behind the contact point)
+    end_xy: tuple  # fingertip position after the push
+    height_mm: float  # object height above the floor
+
+
+def _blocked_by_walls(occupancy, margin_mm):
+    return cv2.erode(occupancy.quad, _disc(margin_mm)) == 0
+
+
+def plan_push(occupancy, index, direction):
+    """Largest straight push of object `index` along `direction` that stays clear of walls and neighbours.
+
+    Returns a Push or None when it cannot move at least PUSH_MIN_MM, when the pusher (the gripper tip block and
+    the body trailing behind it) would hit a wall or another item, or when the object is already at the wall.
+    """
+    obj = occupancy.objects[index]
+    direction = np.asarray(direction, dtype=float)
+    grid, polygon = occupancy.grid, obj.polygon
+    others = occupancy.occupied.astype(np.uint8)
+    others[cv2.dilate(grid.fill(polygon), _disc(6.)) > 0] = 0  # without the object itself
+    item_blocked = _blocked_by_walls(occupancy, WALL_MARGIN_MM) | (cv2.dilate(others, _disc(PUSH_NEIGHBOR_CLEARANCE_MM)) > 0)
+    reach = 0.
+    for distance in np.arange(PUSH_STEP_MM, PUSH_MAX_MM + 1e-9, PUSH_STEP_MM):
+        if (grid.fill(polygon + direction * distance).astype(bool) & item_blocked).any():
+            break
+        reach = float(distance)
+    if reach < PUSH_MIN_MM:
+        return None
+    centroid = polygon.mean(axis=0)
+    along = (polygon - centroid) @ direction
+    contact = centroid + direction * along.min()  # rear face point on the line through the centroid
+    start = contact - direction * PUSH_APPROACH_GAP_MM
+    end = start + direction * reach
+    side = np.array([-direction[1], direction[0]])
+    # Swept area of the pusher: tip block plus the trailing body, from the start to the end of the push.
+    behind = PUSHER_BEHIND_MM
+    sweep = np.array([start - direction * behind - side * PUSHER_WIDTH_MM / 2., end + side * 0 - side * PUSHER_WIDTH_MM / 2.,
+                      end + side * PUSHER_WIDTH_MM / 2., start - direction * behind + side * PUSHER_WIDTH_MM / 2.])
+    sweep_mask = grid.fill(sweep).astype(bool)
+    pusher_blocked = _blocked_by_walls(occupancy, PUSHER_WALL_MARGIN_MM) | (cv2.dilate(others, _disc(3.)) > 0)
+    # the object's own current outline lies in front of the tip, never inside the trailing body
+    if (sweep_mask & pusher_blocked).any():
+        return None
+    return Push(index, obj.label, tuple(float(v) for v in direction), reach, tuple(float(v) for v in contact),
+                tuple(float(v) for v in start), tuple(float(v) for v in end), obj.height_mm)
+
+
+def free_area_mm2(occupancy):
+    core = cv2.erode(occupancy.quad, _disc(WALL_MARGIN_MM)) > 0
+    free = core & ~(cv2.dilate(occupancy.occupied.astype(np.uint8), _disc(ITEM_CLEARANCE_MM)) > 0)
+    return float(free.sum()) * RASTER_MM * RASTER_MM
+
+
+def plan_with_push(occupancy, shape, *, pushable_labels=(), accept=None, accept_push=None):
+    """Place `shape` where it fits; if it does not fit but enough area is free, nudge one item toward a wall first.
+
+    Returns (pushes, placement, reason). pushes is [] when no push is needed.
+    """
+    placement, reason = plan_slot(occupancy, shape, accept=accept)
+    if placement is not None:
+        return [], placement, ""
+    outline = np.asarray(shape.outline, dtype=float)
+    need = polygon_area(outline) * PUSH_AREA_SLACK if len(outline) >= 3 else 0.
+    if free_area_mm2(occupancy) < need:
+        return [], None, reason + " 남은 면적도 부족해 물품을 밀어도 들어가지 않습니다."
+    candidates = []
+    for index, obj in enumerate(occupancy.objects):
+        if obj.label not in pushable_labels:
+            continue
+        for direction in PUSH_DIRECTIONS:
+            push = plan_push(occupancy, index, direction)
+            if push is not None and (accept_push is None or accept_push(push)):
+                candidates.append(push)
+    for push in sorted(candidates, key=lambda candidate: candidate.distance_mm):
+        trial = occupancy.moved(push.object_index, np.asarray(push.direction) * push.distance_mm)
+        placement, _ = plan_slot(trial, shape, accept=accept)
+        if placement is not None:
+            return [push], placement, ""
+    return [], None, reason + " 밀 수 있는 물품을 밀어도 들어갈 자리가 생기지 않습니다."
+
+
+def plan_items_with_push(occupancy, shapes, *, pushable_labels=(), accept=None, accept_push=None):
+    """Like plan_items, but may add a Push before a placement. Returns (steps, failed).
+
+    steps: list of ("push", Push) / ("place", index, Placement) in execution order.
+    """
+    order = sorted(range(len(shapes)), key=lambda i: -polygon_area(shapes[i].outline) if len(shapes[i].outline) >= 3 else 0.)
+    steps, failed = [], {}
+    for index in order:
+        checker = None if accept is None else (lambda placement, i=index: accept(i, placement))
+        pushes, placement, reason = plan_with_push(occupancy, shapes[index], pushable_labels=pushable_labels,
+                                                   accept=checker, accept_push=accept_push)
+        if placement is None:
+            failed[index] = reason
+            continue
+        for push in pushes:
+            steps.append(("push", push))
+            occupancy = _apply_push(occupancy, push)
+        steps.append(("place", index, placement))
+        occupancy.add_item(placement.polygon, shapes[index].label, 20.)
+    return steps, failed
+
+
+def _apply_push(occupancy, push):
+    moved = occupancy.moved(push.object_index, np.asarray(push.direction) * push.distance_mm)
+    occupancy.grid, occupancy.occupied, occupancy.objects = moved.grid, moved.occupied, moved.objects
+    return occupancy
+

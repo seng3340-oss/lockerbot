@@ -87,9 +87,10 @@ PUSH_TILT_DEG = 20.  # 툴 Z를 미는 방향으로 기울이는 각도
 PUSH_SPEED_MM_S = 8.
 PUSH_STROKE_MM = 15.  # 한 번에 이 거리씩 끊어서 밀고, 저항이 있으면 멈춘다
 PUSH_CLEAR_Z_MM = 40.  # 접근·후퇴 높이
-PUSH_CONTACT_FRACTION = 0.4  # 물품 높이의 이 비율 높이에서 민다(무게중심 아래)
-PUSH_CONTACT_MIN_MM = 8.
-PUSH_CONTACT_MAX_MM = 25.
+PUSH_CONTACT_FRACTION = 0.3  # 물품 높이의 이 비율 높이에서 민다(무게중심 아래, 이전 0.4 는 닿지 않았음)
+PUSH_CONTACT_MIN_MM = 5.  # 물품 집기가 내려가는 가장 낮은 손끝 높이(6 mm)와 비슷하게
+PUSH_CONTACT_MAX_MM = 18.
+PUSH_FLOOR_GUARD_MM = 3.  # --push-lower 로 더 내려도 서랍 바닥 위 이 높이 아래로는 가지 않는다
 PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 MAX_PUSHES_PER_LEVEL = 3
 PUSHABLE_LABELS = ("car_key", "ear_phone_case")  # 납작한 물품만. 캔·립밤은 굴러가거나 쓰러질 수 있어 제외(--push-all 로 해제)
@@ -529,6 +530,7 @@ class LabMotion:
     soft_grip = True
     wall_push = False
     pushable_labels = PUSHABLE_LABELS
+    push_lower_mm = 0.  # 밀기 접촉 높이를 이만큼 더 낮춘다(--push-lower)
     card_holder = None  # lab_card_holder.CardHolder: 교시한 카드 꽂이 자세. None 이면 수납함 상판에 놓는 예전 동작
     card_user = None
     visit_card_holder_view = False
@@ -984,6 +986,8 @@ class LabMotion:
         angles = (lean * base).as_euler("ZYZ", degrees=True).tolist()
         contact_height = space.contact_height_mm(push.height_mm)
 
+        contact_height = max(contact_height - self.push_lower_mm, PUSH_FLOOR_GUARD_MM)
+
         def pose(xy, lift=0.):
             return [float(xy[0]), float(xy[1]), plane[0] * xy[0] + plane[1] * xy[1] + plane[2] + contact_height + lift, *angles]
         return {"hover": pose(push.start_xy, PUSH_CLEAR_Z_MM), "start": pose(push.start_xy), "end": pose(push.end_xy),
@@ -1230,6 +1234,7 @@ def run(args):
         motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
         motion.soft_grip = not args.no_soft_grip
         motion.wall_push = args.wall_push
+        motion.push_lower_mm = args.push_lower
         motion.pushable_labels = ITEMS if args.push_all else PUSHABLE_LABELS
         motion.card_holder, motion.visit_card_holder_view = holder, args.card_holder_view
         print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
@@ -1349,6 +1354,8 @@ def main():
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
     parser.add_argument("--wall-push", action="store_true",
                         help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
+    parser.add_argument("--push-lower", type=float, default=0., metavar="MM",
+                        help="--wall-push 접촉 높이를 MM 만큼 더 낮춘다(기본 0, 안 닿으면 2~4 씩 늘려 보기)")
     parser.add_argument("--push-all", action="store_true",
                         help="--wall-push 에서 캔·립밤 같은 굴러가거나 쓰러질 수 있는 물품도 밀기 허용")
     parser.add_argument("--card-drop-top", action="store_true",

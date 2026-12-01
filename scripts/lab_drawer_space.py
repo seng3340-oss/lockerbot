@@ -52,9 +52,9 @@ PUSH_TILT_DEG = 20.  # keep equal to lab_entry.PUSH_TILT_DEG (the gripper leans 
 PUSHER_WIDTH_MM = 30.  # closed RG2 finger pads seen from the push direction
 PUSH_TIP_DEPTH_MM = 12.  # pad thickness behind the contact point
 PUSH_APPROACH_GAP_MM = 8.  # the tip starts this far behind the item
-PUSH_HEIGHT_FRACTION = 0.4  # contact height = this fraction of the item height ...
-PUSH_CONTACT_MIN_MM = 8.  # ... but within these limits (keep equal to lab_entry)
-PUSH_CONTACT_MAX_MM = 25.
+PUSH_HEIGHT_FRACTION = 0.3  # contact height = this fraction of the item height ...
+PUSH_CONTACT_MIN_MM = 5.  # ... but within these limits (keep equal to lab_entry; the grasp reaches 6 mm above the floor)
+PUSH_CONTACT_MAX_MM = 18.
 PUSH_DEFAULT_NEIGHBOR_HEIGHT_MM = 30.  # assumed height of unlabeled neighbours
 PUSH_MAX_PER_ITEM = 2  # pushes that may be planned in a row to make room for one new item
 PUSH_BEAM_WIDTH = 4  # candidates kept per search level
@@ -562,12 +562,37 @@ def free_area_mm2(occupancy):
     return float(free.sum()) * RASTER_MM * RASTER_MM
 
 
+CENTER_DEADBAND_MM = 5.  # an object this close to the middle of an axis may go either way along it
+
+
+def drawer_center_mm(occupancy):
+    """Middle of the drawer floor (BASE mm)."""
+    moments = cv2.moments(occupancy.quad, binaryImage=True)
+    grid = occupancy.grid
+    return np.array([grid.x0 + moments["m10"] / moments["m00"] * grid.step, grid.y0 + moments["m01"] / moments["m00"] * grid.step])
+
+
+def outward_directions(occupancy, obj):
+    """Push directions that move `obj` from the middle toward a wall (never toward the middle).
+
+    Along each BASE axis the object may only go the way it already lies from the drawer centre; pushing toward
+    the middle would only trade one gap for another and the leaning tool needs the room behind the object.
+    """
+    offset = np.asarray(obj.polygon, dtype=float).mean(axis=0) - drawer_center_mm(occupancy)
+    result = []
+    for direction in PUSH_DIRECTIONS:
+        axis = 0 if direction[0] else 1
+        if abs(offset[axis]) < CENTER_DEADBAND_MM or offset[axis] * direction[axis] > 0:
+            result.append(direction)
+    return result
+
+
 def _candidate_pushes(occupancy, pushable_labels, accept_push, explain):
     result = []
     for index, obj in enumerate(occupancy.objects):
         if obj.label not in pushable_labels:
             continue
-        for direction in PUSH_DIRECTIONS:
+        for direction in outward_directions(occupancy, obj):
             push = plan_push(occupancy, index, direction, explain)
             if push is None:
                 continue

@@ -141,6 +141,41 @@ class ToolPoseTests(unittest.TestCase):
         self.assertAlmostEqual(lab.PUSH_CONTACT_MAX_MM, motion.push_poses(record(), high)["start"][2] - 10., places=6)
 
 
+    def test_push_lower_drops_the_contact_but_never_below_the_floor_guard(self):
+        motion = self.make()
+        motion.push_lower_mm = 0.
+        flat = space.Push(0, "car_key", (1., 0.), 40., (60., 50.), (45., 50.), (85., 50.), 10.)
+        base = motion.push_poses(record(), flat)["start"][2]
+        motion.push_lower_mm = 2.
+        self.assertAlmostEqual(base - 2., motion.push_poses(record(), flat)["start"][2], places=6)
+        motion.push_lower_mm = 50.
+        self.assertAlmostEqual(10. + lab.PUSH_FLOOR_GUARD_MM, motion.push_poses(record(), flat)["start"][2], places=6)
+
+
+class OutwardPushTests(unittest.TestCase):
+    """Pushes only go from the middle toward a wall, never toward the middle."""
+
+    def directions(self, polygon):
+        occ = occupancy(polygons=[polygon])
+        return space.outward_directions(occ, occ.objects[0])
+
+    def test_an_item_left_of_the_middle_is_only_pushed_to_the_left_wall(self):
+        directions = self.directions(box(20, 60, 35, 65))  # x centre 40 < 80
+        self.assertIn((-1., 0.), directions)
+        self.assertNotIn((1., 0.), directions)
+        self.assertIn((0., 1.), directions)  # y is centred: either way along y
+
+    def test_an_item_off_centre_on_both_axes_gets_exactly_the_two_wallward_directions(self):
+        directions = self.directions(box(110, 150, 10, 40))  # right of and below the middle
+        self.assertEqual({(1., 0.), (0., -1.)}, set(directions))
+
+    def test_the_planner_never_proposes_a_push_toward_the_middle(self):
+        occ = occupancy(polygons=[box(20, 60, 35, 65)])
+        pushes = space._candidate_pushes(occ, {"car_key"}, None, [])
+        self.assertTrue(pushes)
+        self.assertTrue(all(push.direction != (1., 0.) for push in pushes))
+
+
 class PushExecutionTests(unittest.TestCase):
     def setUp(self):
         self.activity = Mock()

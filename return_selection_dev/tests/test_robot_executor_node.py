@@ -261,7 +261,8 @@ class NativeRobotExecutorTests(unittest.TestCase):
     def stop_spin(self):
         self.server.close_admission()
         self.joint_timer.cancel()
-        self.assertTrue(self.spin.shutdown(timeout_sec=5.))
+        if self.thread.is_alive():
+            self.assertTrue(self.spin.shutdown(timeout_sec=5.))
         self.thread.join(timeout=5.)
         self.assertFalse(self.thread.is_alive())
         self.assertEqual([], self.spin_errors, "ROS 백그라운드 예외를 테스트 실패로 보고합니다.")
@@ -335,6 +336,49 @@ class NativeRobotExecutorTests(unittest.TestCase):
         self.assertTrue(any(value.stage == "EXECUTING" for value in feedback))
         self.assertTrue(all(-1. <= value.progress <= 1. for value in feedback))
 
+    def test_force_limit_stops_item_executor_over_dds(self):
+        from dsr_msgs2 import srv
+        from lockerbot_return_selection.exception_manager import load_policy
+        from lockerbot_return_selection.motion_monitor import load_motion_policy
+        from lockerbot_return_selection.ros_driver_transport import (
+            TOOL_FORCE_SUFFIX, connect_doosan_backend, driver_service_types,
+        )
+        from lockerbot_return_selection.safety_stop import StopSettings
+        import yaml
+
+        if not hasattr(srv, 'GetToolForce'):
+            self.skipTest('GetToolForce ROS 인터페이스 미설치')
+
+        def report_force(request, response):
+            response.success = request.ref == 0
+            response.tool_force = [10., 0., 0., 0., 0., 0.]
+            return response
+
+        self.fake_node.create_service(srv.GetToolForce, self.settings.namespace + '/' + TOOL_FORCE_SUFFIX,
+                                      report_force, callback_group=self.group)
+        f = self.fixture
+        config = Path(__file__).resolve().parents[1] / 'config'
+        backend = connect_doosan_backend(
+            self.node, f.driver.teaching, f.driver.policy, self.settings,
+            allow_real_robot=True, validate_path=f.path,
+            service_types=driver_service_types(gripper=True, motion_monitor=True),
+            stop_settings=StopSettings(1, poll_interval_sec=.005),
+            motion_policy=load_motion_policy(config / 'motion_monitor_test.yaml'),
+            grip_policy=yaml.safe_load((config / 'safety_policy.yaml').read_text(encoding='utf-8')),
+            exception_policy=load_policy(config / 'exception_policy.yaml'),
+            read_grip=lambda timeout: self.fail('파지 중이 아닌 이동에서 RG2 상태를 읽었습니다.'),
+        )
+        try:
+            f.executor.driver = backend
+            response = self.send()
+            self.assertEqual(Code.STATE_UNKNOWN, response.result.status.code)
+            self.assertIn('RB-06', response.result.status.message)
+            self.assertEqual(1, f.transport.moves)
+            self.assertEqual(1, sum(key == 'move_stop' for key, _, _ in f.transport.calls))
+        finally:
+            self.stop_spin()
+            backend.transport.close()
+
     def test_missing_input_and_expired_session_rejected(self):
         goal = self.goal()
         goal.item_id = ""
@@ -392,7 +436,10 @@ class NativeRobotExecutorTests(unittest.TestCase):
         self.assertEqual("UNKNOWN", f.db.list_items("u1")[0]["status"])
 
     def test_unavailable_service_never_sends_motion(self):
+        self.stop_spin()
+        self.server._closing.clear()  # stop_spin closes admission for shutdown; this test keeps using the server
         self.fake_node.destroy_service(self.services.pop("get_current_tcp"))
+        self.start_spin()
         self.assertFalse(self.send().result.status.success)
         self.assertEqual([], self.fixture.transport.mutations())
 
@@ -538,6 +585,7 @@ class NativeRobotExecutorTests(unittest.TestCase):
             self.assertEqual(Code.STATE_UNKNOWN, result.result.status.code)
             self.assertEqual([], self.fixture.transport.calls)
         finally:
+            self.stop_spin()
             client.destroy()
             process.send_signal(stop_signal)
             process.send_signal(stop_signal)  # 반복 종료 요청도 context를 먼저 파괴하면 안 된다.

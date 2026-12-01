@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 recovery_runs/
 transfer_runs/
+capture_sessions/
 *.sqlite3
 *.sqlite3-*
 cv_realsense_test/assets/

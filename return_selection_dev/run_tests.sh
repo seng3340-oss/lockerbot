@@ -3,6 +3,7 @@
 set -eo pipefail
 TASK_DEV_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$TASK_DEV_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 TASK_REFERENCE_ROOT="$(python3 "$TASK_DEV_ROOT/lockerbot_return_selection/reference.py")"
 
 case "${1:-}" in
@@ -29,7 +30,8 @@ import sys
 package = Path(sys.argv[1])
 services = ("GetCurrentTcp", "GetRobotState", "CheckMotion", "GetCurrentPose",
             "Fkin", "Ikin", "GetCurrentPosj", "GetSolutionSpace", "MoveJoint", "GetCurrentToolFlangePosx",
-            "MoveLine", "MoveStop", "GetToolDigitalInput", "GetCtrlBoxDigitalInput", "GetCtrlBoxDigitalOutput", "SetCtrlBoxDigitalOutput")
+            "MoveLine", "MoveStop", "GetToolDigitalInput", "GetCtrlBoxDigitalInput", "GetCtrlBoxDigitalOutput", "SetCtrlBoxDigitalOutput",
+            "GetToolForce")
 for name in services:
     assert (package / "srv" / (name + ".srv")).is_file()
 lines = ["cmake_minimum_required(VERSION 3.8)", "project(dsr_msgs2)",

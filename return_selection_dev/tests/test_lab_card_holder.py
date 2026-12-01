@@ -79,20 +79,36 @@ class InsertCardTests(unittest.TestCase):
         motion.joint, motion.line, motion.robot = self.activity.joint, self.activity.line, self.activity.robot
         motion.card_holder = holder_module.load_card_holder(TAUGHT)
         motion.card_user = "soeun"
+        motion.card_clear_mm = lab.CARD_APPROACH_CLEARANCE_MM
+        self.activity.robot.tcp.return_value = ([0., 0., 400., 0., 180., 0.], 0)
         self.motion = motion
 
     def test_cards_are_inserted_straight_down_released_a_little_and_withdrawn_straight_up(self):
         slot = self.motion.card_holder.slot("soeun")
+        pre = list(slot.pre_place.posx)
+        raised = [*pre[:2], pre[2] + lab.CARD_APPROACH_CLEARANCE_MM, *pre[3:]]
         with patch.object(lab.time, "sleep"):
             self.motion.insert_card(slot)
         self.assertEqual([
-            call.joint("이소은 카드 놓기 전 상공", list(slot.pre_place.posj)),
+            call.robot.tcp(),
+            call.robot.move_camera_view([0., 0., 400., 0., 180., 0.], raised),
+            call.line(pre, speed=lab.CARD_APPROACH_SPEED_MM_S),
             call.line(list(slot.place.posx), speed=lab.CARD_INSERT_SPEED_MM_S),
             call.robot.gripper(str(lab.CARD_RELEASE_OPENING)),
-            call.line(list(slot.pre_place.posx), speed=lab.CARD_RETREAT_SPEED_MM_S),
+            call.line(pre, speed=lab.CARD_RETREAT_SPEED_MM_S),
+            call.line(raised, speed=lab.CARD_APPROACH_SPEED_MM_S),
         ], self.activity.mock_calls)
         self.assertLess(lab.CARD_RELEASE_OPENING, 1100)  # never a full open next to the neighbouring holders
         self.assertLess(lab.CARD_INSERT_SPEED_MM_S, lab.CARD_RETREAT_SPEED_MM_S)
+
+    def test_the_approach_goes_through_a_point_directly_5cm_above_the_taught_pre_place_pose(self):
+        slot = self.motion.card_holder.slot("soeun")
+        with patch.object(lab.time, "sleep"):
+            self.motion.insert_card(slot)
+        raised = self.activity.robot.move_camera_view.call_args.args[1]
+        self.assertEqual(list(slot.pre_place.posx[:2]), raised[:2])
+        self.assertEqual(list(slot.pre_place.posx[3:]), raised[3:])
+        self.assertAlmostEqual(50., raised[2] - slot.pre_place.posx[2])
 
     def test_the_holder_view_is_only_visited_when_asked(self):
         slot = self.motion.card_holder.slot("soeun")

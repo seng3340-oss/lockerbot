@@ -80,6 +80,8 @@ GRIP_CONTACT_SECONDS = 0.8
 # 카드 꽂이(교시 펜던트 좌표): 놓기 전 상공으로 관절 이동 → 곧게 내려 꽂기 → 조금만 열어 놓기 → 곧게 올라가기
 CARD_INSERT_SPEED_MM_S = 15.
 CARD_RETREAT_SPEED_MM_S = 25.
+CARD_APPROACH_CLEARANCE_MM = 50.  # 꽂이로 갈 때 놓기 전 자세보다 이만큼 더 높은 곳을 거쳐 내려온다(카드가 꽂이에 부딪히지 않게)
+CARD_APPROACH_SPEED_MM_S = 30.
 CARD_RELEASE_OPENING = 450  # 0.1 mm 단위(45 mm). 카드 두께보다 충분히 열되 옆 꽂이에는 닿지 않게
 CARD_RELEASE_SETTLE_SECONDS = 0.8
 # 벽 밀기(--wall-push): 닫은 그리퍼를 미는 방향으로 기울여 '살짝' 옆에서 천천히 민다
@@ -92,6 +94,8 @@ PUSH_CONTACT_MIN_MM = 5.  # 물품 집기가 내려가는 가장 낮은 손끝 �
 PUSH_CONTACT_MAX_MM = 18.
 PUSH_FLOOR_GUARD_MM = 3.  # --push-lower 로 더 내려도 서랍 바닥 위 이 높이 아래로는 가지 않는다
 PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
+PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
+PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
 MAX_PUSHES_PER_LEVEL = 3
 PUSHABLE_LABELS = ("car_key", "ear_phone_case")  # 납작한 물품만. 캔·립밤은 굴러가거나 쓰러질 수 있어 제외(--push-all 로 해제)
 PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
@@ -526,10 +530,12 @@ def item_grasp_angles(short_axis_deg, taught_angles):
 
 class LabMotion:
     card_reach_mm = CARD_REACH_MM
+    card_clear_mm = CARD_APPROACH_CLEARANCE_MM
     card_entry = "movej"
     soft_grip = True
     wall_push = False
     pushable_labels = PUSHABLE_LABELS
+    push_force_n = PUSH_FORCE_LIMIT_N  # 밀기 외력 한계(--push-force)
     push_lower_mm = 0.  # 밀기 접촉 높이를 이만큼 더 낮춘다(--push-lower)
     card_holder = None  # lab_card_holder.CardHolder: 교시한 카드 꽂이 자세. None 이면 수납함 상판에 놓는 예전 동작
     card_user = None
@@ -762,12 +768,19 @@ class LabMotion:
     def insert_card(self, slot):
         """교시 펜던트로 측정한 카드 꽂이 자세로 카드를 실제로 꽂는다(그리퍼는 카드를 쥔 채 닫혀 있음)."""
         print(f"[카드] 파지 완료. {slot.name} 카드 꽂이에 꽂습니다.", flush=True)
-        self.joint(f"{slot.name} 카드 놓기 전 상공", list(slot.pre_place.posj))
+        pre = list(slot.pre_place.posx)
+        raised = [*pre[:2], pre[2] + self.card_clear_mm, *pre[3:]]
+        # 꽂이 옆을 스치며 접근하지 않도록, 교시한 놓기 전 자세보다 높은 곳까지 먼저 가서 곧게 내려온다.
+        current, _ = self.robot.tcp()
+        print(f"[카드] {slot.name} 꽂이 위 {self.card_clear_mm:.0f} mm 높은 곳을 거쳐 접근합니다.", flush=True)
+        self.robot.move_camera_view(current, raised)
+        self.line(pre, speed=CARD_APPROACH_SPEED_MM_S)
         self.line(list(slot.place.posx), speed=CARD_INSERT_SPEED_MM_S)  # 곧게 내려 꽂기
         time.sleep(0.5)
         self.robot.gripper(str(CARD_RELEASE_OPENING))
         time.sleep(CARD_RELEASE_SETTLE_SECONDS)
-        self.line(list(slot.pre_place.posx), speed=CARD_RETREAT_SPEED_MM_S)  # 곧게 올라가기
+        self.line(pre, speed=CARD_RETREAT_SPEED_MM_S)  # 곧게 올라가기
+        self.line(raised, speed=CARD_APPROACH_SPEED_MM_S)
         print(f"[카드] {slot.name} 카드 꽂이에 꽂았습니다.", flush=True)
         if self.visit_card_holder_view:
             self.joint("카드 꽂이 관측 자세", list(self.card_holder.view.posj))
@@ -996,13 +1009,97 @@ class LabMotion:
     def push_reachable(self, floor, push):
         return all(self.pose_reachable(pose) for pose in self.push_poses(floor, push).values())
 
+    # ------------------------------------------------------------------ external force guard
+    def tool_force(self):
+        """External force [Fx, Fy, Fz] (BASE frame, N) estimated by the controller from the joint torque sensors."""
+        if "tool_force" not in self.robot.client:
+            from dsr_msgs2.srv import GetToolForce
+
+            posx_client = self.robot.client["tcp"][0]
+            prefix = posx_client.srv_name.rsplit("aux_control/", 1)[0]  # e.g. /dsr01/
+            client = self.robot.node.create_client(GetToolForce, prefix + "aux_control/get_tool_force")
+            if not client.wait_for_service(timeout_sec=3):
+                raise RuntimeError(f"외력 서비스에 연결하지 못했습니다: {client.srv_name}")
+            self.robot.client["tool_force"] = client, GetToolForce
+        force = [float(value) for value in self.robot.request("tool_force", timeout=1.0, ref=0).tool_force[:3]]
+        if len(force) < 3 or not all(math.isfinite(value) for value in force):
+            raise RuntimeError("외력 값이 유효하지 않습니다.")
+        return force
+
+    def calibrate_force(self, monitor):
+        """Average the force at rest in the pushing posture (tool weight, cable pull) as the baseline."""
+        from lab_push_force import BASELINE_SAMPLES
+
+        time.sleep(0.5)
+        samples = []
+        for _ in range(BASELINE_SAMPLES):
+            samples.append(self.tool_force())
+            time.sleep(0.05)
+        monitor.calibrate(samples)
+
+    def stop_motion(self):
+        from track_card_v4 import MOVING, QUICK_STOP
+
+        try:
+            self.robot.request("move_stop", timeout=1.0, stop_mode=QUICK_STOP)
+        except RuntimeError as error:
+            print(f"[정지 요청 실패] {error}", flush=True)
+        deadline = time.monotonic() + 3.
+        while time.monotonic() < deadline:
+            try:
+                if self.robot.request("state", timeout=0.8).robot_state != MOVING:
+                    return
+            except RuntimeError:
+                return
+            time.sleep(0.05)
+
+    def guarded_line(self, target, *, speed, monitor):
+        """MoveL that is started asynchronously and watched: the external force is read every cycle and the move
+        is stopped the moment it passes the monitor's limit (PushForceExceeded)."""
+        from lab_push_force import PushForceExceeded
+        from track_card_v2 import ACCELERATION, ROTATION_SPEED
+        from track_card_v4 import MOVING, verify_move_arrival
+
+        start, _ = self.robot.tcp()
+        if not self.robot.check_segments(start, (target,), time.monotonic() + 12.):
+            raise RuntimeError("직선 이동 전 역기구학 검사 시간이 지났습니다.")
+        limit = time.monotonic() + math.dist(start[:3], target[:3]) / speed + 8.
+        print(f"[MoveL] 외력 감시 이동 {speed:.0f} mm/s(한계 수평 {monitor.limit_xy:g} N · 수직 {monitor.limit_z:g} N).", flush=True)
+        self.robot.request("move", timeout=5., pos=list(target), vel=[speed, ROTATION_SPEED], acc=list(ACCELERATION),
+                           radius=0., ref=0, mode=0, blend_type=0, sync_type=1)
+        began, seen_moving = time.monotonic(), False
+        try:
+            while True:
+                reason = monitor.update(self.tool_force())
+                if reason:
+                    raise PushForceExceeded(reason)
+                state = self.robot.request("state", timeout=0.8).robot_state
+                if state == MOVING:
+                    seen_moving = True
+                elif seen_moving or time.monotonic() - began > 1.:
+                    break
+                if time.monotonic() > limit:
+                    raise RuntimeError("외력 감시 이동이 제시간에 끝나지 않아 정지했습니다.")
+                time.sleep(0.03)
+        except BaseException:
+            self.stop_motion()
+            raise
+        verify_move_arrival(self.robot, target)
+
     def execute_push(self, floor, push):
-        """Nudge one item toward the wall: closed gripper, tilted, slow short strokes, then straight up."""
+        """Nudge one item toward the wall: closed gripper, tilted, slow short strokes, then straight up.
+
+        The external force on the tool is watched the whole time (descent and every stroke); a push that
+        presses harder than push_force_n stops at once. Returns False when the force cannot be read, in which
+        case nothing is touched.
+        """
         import numpy as np
+        from lab_push_force import ForceMonitor, PushForceExceeded
 
         poses = self.push_poses(floor, push)
         print(f"[밀기] {push.label}를 {tuple(round(v, 2) for v in push.direction)} 방향으로 {push.distance_mm:.0f} mm 밉니다"
-              f"(기울기 {PUSH_TILT_DEG:g}°, 접촉 높이 {poses['start'][2]:.0f} mm).", flush=True)
+              f"(기울기 {PUSH_TILT_DEG:g}°, 접촉 높이 {poses['start'][2]:.0f} mm, 외력 한계 {self.push_force_n:g} N).", flush=True)
+        monitor = ForceMonitor(self.push_force_n)
         if self.soft_grip:
             self.robot.gripper("o")
             self.set_grip_force(PUSH_GRIP_FORCE_N)
@@ -1011,18 +1108,32 @@ class LabMotion:
         self.joint("서랍 Safe Point", SAFE)
         current, _ = self.robot.tcp()
         self.robot.move_camera_view(current, poses["hover"])
-        self.line(poses["start"], speed=30.)
+        try:
+            self.calibrate_force(monitor)
+        except (ValueError, RuntimeError) as error:
+            print(f"[밀기 취소] {error} 외력을 확인할 수 없어 밀지 않습니다.", flush=True)
+            self.robot.gripper("o")
+            return False
         start, end = np.asarray(poses["start"][:3]), np.asarray(poses["end"][:3])
+        above = [*poses["start"][:2], poses["start"][2] + PUSH_DESCENT_GUARD_MM, *poses["start"][3:]]
         steps = max(1, int(math.ceil(push.distance_mm / PUSH_STROKE_MM)))
         try:
+            self.line(above, speed=30.)
+            self.guarded_line(poses["start"], speed=PUSH_SPEED_MM_S, monitor=monitor)  # 바닥을 누르지 않게 외력 보며 하강
             for index in range(1, steps + 1):
                 waypoint = [*(start + (end - start) * index / steps).tolist(), *poses["start"][3:]]
-                self.line(waypoint, speed=PUSH_SPEED_MM_S)
+                self.guarded_line(waypoint, speed=PUSH_SPEED_MM_S, monitor=monitor)
+        except PushForceExceeded as error:
+            print(f"[밀기 중단] {error}", flush=True)
         except RuntimeError as error:  # the item resisted: stop here, the caller looks again
             print(f"[밀기 중단] {error}", flush=True)
         current, _ = self.robot.tcp()
         self.line([*current[:2], current[2] + PUSH_CLEAR_Z_MM, *current[3:]], speed=30.)
         self.robot.gripper("o")
+        print(f"[밀기] 최대 외력 수평 {monitor.peak_xy:.1f} N · 수직 {monitor.peak_z:.1f} N"
+              + ("" if monitor.touched else " — 접촉이 감지되지 않았습니다(물품 위로 지나갔을 수 있음, 안 밀렸다면 --push-lower 로 더 낮추세요)."),
+              flush=True)
+        return True
 
     def store_items_planned(self, detections, level_order, floors, vision, calibration, correction, record):
         """Plan every placement from the taught drawer floor BEFORE lifting anything.
@@ -1110,7 +1221,9 @@ class LabMotion:
                 pushed = False
                 for step in steps:
                     if step[0] == "push":
-                        self.execute_push(floor, step[1])
+                        if self.execute_push(floor, step[1]) is False:
+                            print("[서랍 계획] 외력을 읽을 수 없어 벽 밀기를 끄고 다시 계획합니다.", flush=True)
+                            self.wall_push = False
                         pushes_here += 1
                         pushed = True
                         break  # look again before doing anything else: the drawer is not what we planned from any more
@@ -1235,8 +1348,10 @@ def run(args):
         motion.soft_grip = not args.no_soft_grip
         motion.wall_push = args.wall_push
         motion.push_lower_mm = args.push_lower
+        motion.push_force_n = args.push_force
         motion.pushable_labels = ITEMS if args.push_all else PUSHABLE_LABELS
         motion.card_holder, motion.visit_card_holder_view = holder, args.card_holder_view
+        motion.card_clear_mm = args.card_clear_mm
         print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
         listen_for_wake_word(120.)
         dialog.say("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.")
@@ -1354,10 +1469,14 @@ def main():
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
     parser.add_argument("--wall-push", action="store_true",
                         help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
+    parser.add_argument("--push-force", type=float, default=PUSH_FORCE_LIMIT_N, metavar="N",
+                        help="--wall-push 중 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춤(기본 10 N, 수직은 70%%)")
     parser.add_argument("--push-lower", type=float, default=0., metavar="MM",
                         help="--wall-push 접촉 높이를 MM 만큼 더 낮춘다(기본 0, 안 닿으면 2~4 씩 늘려 보기)")
     parser.add_argument("--push-all", action="store_true",
                         help="--wall-push 에서 캔·립밤 같은 굴러가거나 쓰러질 수 있는 물품도 밀기 허용")
+    parser.add_argument("--card-clear-mm", type=float, default=CARD_APPROACH_CLEARANCE_MM, metavar="MM",
+                        help="카드를 꽂이에 꽂으러 갈 때 놓기 전 자세보다 이만큼 높은 곳을 거쳐 접근(기본 50, 0~120)")
     parser.add_argument("--card-drop-top", action="store_true",
                         help="카드를 꽂이에 꽂지 않고 예전처럼 수납함 상판에 놓는다(card_drop_* 교시 또는 모델 좌표 사용)")
     parser.add_argument("--card-holder-file", type=Path, default=None,
@@ -1495,6 +1614,10 @@ def main():
         parser.error("--card-view-dx는 ±150 mm, --card-view-tilt는 0~30° 안에서 지정하세요.")
     if not math.isfinite(args.card_reach_mm) or not 0. <= args.card_reach_mm <= 60.:
         parser.error("--card-reach-mm는 0~60 mm 안에서 지정하세요.")
+    if not math.isfinite(args.push_force) or not 2. <= args.push_force <= 30.:
+        parser.error("--push-force는 2~30 N 안에서 지정하세요.")
+    if not 0. <= args.card_clear_mm <= 120.:
+        parser.error("--card-clear-mm는 0~120 mm 안에서 지정하세요.")
     if args.drawer_plan:
         import lab_drawer_space as space
 

@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 from unittest.mock import Mock, call, patch
 
 import numpy as np
@@ -184,6 +185,8 @@ class PushExecutionTests(unittest.TestCase):
                            "tray_pick_axis": {"tcp": [0., 0., 0., 0., 180., 0.]}}
         motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
         motion.line, motion.robot = self.activity.line, self.activity.robot
+        motion.guarded_line, motion.calibrate_force = self.activity.guarded, self.activity.calibrate
+        motion.push_force_n, motion.push_lower_mm, motion.soft_grip = lab.PUSH_FORCE_LIMIT_N, 0., False
         motion.pose_reachable = lambda pose: True
         motion.save_observation = Mock()
         motion.save_occupancy_image = Mock()
@@ -195,31 +198,56 @@ class PushExecutionTests(unittest.TestCase):
         return space.Push(0, "car_key", (1., 0.), distance, (60., 50.), (45., 50.), (45. + distance, 50.), 24.)
 
     def test_the_push_is_slow_in_short_strokes_with_a_closed_gripper_and_ends_with_a_lift(self):
-        self.motion.execute_push(record(), self.push(40.))
-        speeds = [c.kwargs["speed"] for c in self.activity.line.mock_calls]
-        self.assertEqual([30.] + [lab.PUSH_SPEED_MM_S] * 3 + [30.], speeds)  # start, 3 strokes of <=15 mm, lift
-        first = self.activity.line.mock_calls[0]
-        self.assertLess(self.activity.mock_calls.index(call.robot.gripper("c")),
-                        self.activity.mock_calls.index(call.line(*first.args, **first.kwargs)))
+        self.assertTrue(self.motion.execute_push(record(), self.push(40.)))
+        guarded = [c.kwargs["speed"] for c in self.activity.guarded.mock_calls]
+        self.assertEqual([lab.PUSH_SPEED_MM_S] * 4, guarded)  # watched descent + 3 strokes of <=15 mm
+        plain = [c.kwargs["speed"] for c in self.activity.line.mock_calls]
+        self.assertEqual([30., 30.], plain)  # fast part of the descent, lift
         grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
-        self.assertEqual("c", grippers[grippers.index("c")])
-        self.assertEqual("o", grippers[-1])
-        strokes = [np.asarray(c.args[0][:3]) for c in self.activity.line.mock_calls[1:4]]
-        self.assertAlmostEqual(40., float(np.linalg.norm(strokes[-1] - np.asarray(self.activity.line.mock_calls[0].args[0][:3]))), places=6)
+        self.assertEqual(["c", "o"], grippers)
+        calls = self.activity.mock_calls
+        self.assertLess(calls.index(call.robot.gripper("c")), calls.index(call.calibrate(unittest.mock.ANY)))
+        self.assertLess(calls.index(call.calibrate(unittest.mock.ANY)), min(
+            i for i, c in enumerate(calls) if c[0] in ("line", "guarded")))  # baseline before any contact move
+        end = np.asarray(self.activity.guarded.mock_calls[-1].args[0][:3])
+        start = np.asarray(self.activity.guarded.mock_calls[0].args[0][:3])
+        self.assertAlmostEqual(40., float(np.linalg.norm(end - start)), places=6)
+        above = np.asarray(self.activity.line.mock_calls[0].args[0][:3])
+        self.assertAlmostEqual(lab.PUSH_DESCENT_GUARD_MM, float(above[2] - start[2]), places=6)
+
+    def test_the_same_force_monitor_watches_every_move_of_one_push(self):
+        self.motion.execute_push(record(), self.push(30.))
+        monitors = {id(c.kwargs["monitor"]) for c in self.activity.guarded.mock_calls}
+        self.assertEqual(1, len(monitors))
+        self.assertEqual(lab.PUSH_FORCE_LIMIT_N, self.activity.guarded.mock_calls[0].kwargs["monitor"].limit_xy)
 
     def test_an_item_that_resists_stops_the_push_and_the_gripper_still_lifts_away(self):
-        calls, made = {"n": 0}, []
-
-        def line(target, *, speed):
-            calls["n"] += 1
-            if calls["n"] == 3:
-                raise RuntimeError("도착 확인 실패")
-            made.append((target, speed))
-        self.motion.line = line
+        self.activity.guarded.side_effect = [None, None, RuntimeError("도착 확인 실패")]
         self.motion.execute_push(record(), self.push(40.))
-        speeds = [speed for _, speed in made]
-        self.assertEqual(30., speeds[-1])  # the lift happened even though stroke 2 failed
-        self.assertEqual(3, len(speeds))
+        self.assertEqual(3, self.activity.guarded.call_count)
+        self.assertEqual(30., self.activity.line.mock_calls[-1].kwargs["speed"])  # the lift still happened
+        self.assertEqual("o", self.activity.robot.gripper.mock_calls[-1].args[0])
+
+    def test_too_much_external_force_stops_the_push_and_the_gripper_lifts_away(self):
+        from lab_push_force import PushForceExceeded
+        self.activity.guarded.side_effect = [None, PushForceExceeded("외력 한계 초과")]
+        with patch("builtins.print") as printed:
+            self.assertTrue(self.motion.execute_push(record(), self.push(40.)))
+        self.assertEqual(2, self.activity.guarded.call_count)  # no further stroke after the stop
+        self.assertEqual(30., self.activity.line.mock_calls[-1].kwargs["speed"])
+        self.assertTrue(any("밀기 중단" in str(c) for c in printed.mock_calls))
+
+    def test_an_unreadable_force_sensor_means_nothing_is_touched(self):
+        self.activity.calibrate.side_effect = RuntimeError("외력 서비스에 연결하지 못했습니다")
+        self.assertIs(False, self.motion.execute_push(record(), self.push(40.)))
+        self.activity.guarded.assert_not_called()
+        self.assertEqual([], [c for c in self.activity.line.mock_calls])  # never moved down to the item
+        self.assertEqual("o", self.activity.robot.gripper.mock_calls[-1].args[0])
+
+    def test_an_unstable_rest_reading_also_refuses_the_push(self):
+        self.activity.calibrate.side_effect = ValueError("정지 상태 외력 값이 불안정합니다")
+        self.assertIs(False, self.motion.execute_push(record(), self.push(40.)))
+        self.activity.guarded.assert_not_called()
 
     def test_planned_flow_pushes_looks_again_and_only_then_places(self):
         free = space.DrawerObservation(floor_points(extra=[slab(60, 100, 35, 65)]), [box(60, 100, 35, 65)], 0, 0, ["car_key"])

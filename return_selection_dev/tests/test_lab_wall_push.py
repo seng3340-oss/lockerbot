@@ -1,0 +1,222 @@
+"""Wall push: planner (when and how far), tool lean, execution order and the re-observe loop. No robot."""
+
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import lab_drawer_space as space
+import lab_entry as lab
+from lab_entry_vision import ItemDetection
+
+QUAD = np.array([[0., 0., 10.], [160., 0., 10.], [160., 100., 10.], [0., 100., 10.]])
+
+
+def record():
+    return space.floor_record(1, QUAD, [[1, 1]] * 4, [0.] * 6, [1., 2., 3., 4., 5., 6.], [0.] * 6, (848, 480), "x")
+
+
+def floor_points(extra=()):
+    xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
+    points = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
+    return np.vstack((points, *extra)) if extra else points
+
+
+def slab(x0, x1, y0, y1, height=24.):
+    return np.array([[x, y, 10. + height] for x in np.arange(x0, x1, 1.5) for y in np.arange(y0, y1, 1.5)])
+
+
+def box(x0, x1, y0, y1):
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)
+
+
+def occupancy(labels=("car_key",), polygons=None):
+    polygons = polygons or [box(60, 100, 35, 65)]
+    points = floor_points(extra=[slab(p[0][0], p[1][0], p[0][1], p[2][1]) for p in polygons])
+    return space.build_occupancy(record(), space.DrawerObservation(points, polygons, 0, 0, list(labels)))
+
+
+BIG = space.ItemShape("big", np.array([[-45, -20], [45, -20], [45, 20], [-45, 20.]]), 50., 90., 40.)
+
+
+class PushPlannerTests(unittest.TestCase):
+    def test_objects_keep_their_class_and_measured_height(self):
+        occ = occupancy()
+        self.assertEqual(["car_key"], [o.label for o in occ.objects])
+        self.assertAlmostEqual(24., occ.objects[0].height_mm, delta=2.)
+
+    def test_a_push_is_only_planned_when_the_new_item_does_not_fit_without_it(self):
+        occ = occupancy()
+        self.assertIsNone(space.plan_slot(occ, BIG)[0])
+        pushes, placement, reason = space.plan_with_push(occ, BIG, pushable_labels={"car_key"})
+        self.assertIsNotNone(placement, reason)
+        self.assertEqual(1, len(pushes))
+        small = space.ItemShape("small", np.array([[-10, -10], [10, -10], [10, 10], [-10, 10.]]), 30., 90., 20.)
+        pushes, placement, _ = space.plan_with_push(occupancy(), small, pushable_labels={"car_key"})
+        self.assertEqual([], pushes)  # fits as is: nothing is touched
+        self.assertIsNotNone(placement)
+
+    def test_the_push_moves_the_item_straight_toward_a_wall_and_never_beyond_the_margin(self):
+        pushes, placement, _ = space.plan_with_push(occupancy(), BIG, pushable_labels={"car_key"})
+        push = pushes[0]
+        self.assertIn(push.direction, space.PUSH_DIRECTIONS)
+        self.assertLessEqual(push.distance_mm, space.PUSH_MAX_MM)
+        moved = occupancy().objects[0].polygon + np.asarray(push.direction) * push.distance_mm
+        self.assertTrue(np.all(moved > space.WALL_MARGIN_MM - 1e-6) and moved[:, 0].max() < 160. - space.WALL_MARGIN_MM + 1e-6)
+        # the tip starts behind the rear face of the item and travels exactly the push distance
+        start, end = np.array(push.start_xy), np.array(push.end_xy)
+        self.assertAlmostEqual(push.distance_mm, float(np.linalg.norm(end - start)), places=6)
+        self.assertGreater(float((np.array(push.contact_xy) - start) @ np.asarray(push.direction)), 0.)
+
+    def test_the_new_item_really_fits_in_the_space_the_push_frees(self):
+        pushes, placement, _ = space.plan_with_push(occupancy(), BIG, pushable_labels={"car_key"})
+        trial = occupancy().moved(0, np.asarray(pushes[0].direction) * pushes[0].distance_mm)
+        gap = max(placement.polygon[:, 0].min() - trial.objects[0].polygon[:, 0].max(),
+                  trial.objects[0].polygon[:, 0].min() - placement.polygon[:, 0].max())
+        self.assertGreaterEqual(gap, space.ITEM_CLEARANCE_MM - 2.1)
+
+    def test_round_or_unlisted_items_are_never_pushed(self):
+        pushes, placement, reason = space.plan_with_push(occupancy(labels=("candy_can",)), BIG, pushable_labels={"car_key"})
+        self.assertIsNone(placement)
+        self.assertEqual([], pushes)
+        self.assertIn("밀", reason)
+
+    def test_no_push_when_even_after_pushing_the_free_area_is_too_small(self):
+        huge = space.ItemShape("huge", np.array([[-75, -45], [75, -45], [75, 45], [-75, 45.]]), 40., 90., 90.)
+        pushes, placement, reason = space.plan_with_push(occupancy(), huge, pushable_labels={"car_key"})
+        self.assertIsNone(placement)
+        self.assertIn("면적", reason)
+
+    def test_an_item_already_at_the_wall_or_boxed_in_cannot_be_pushed_that_way(self):
+        occ = occupancy(polygons=[box(6, 46, 35, 65)])
+        self.assertIsNone(space.plan_push(occ, 0, (-1., 0.)))  # already touching the wall margin
+        self.assertIsNone(space.plan_push(occ, 0, (1., 0.)))  # away from the wall: no room for the pusher behind it
+
+    def test_the_pusher_body_must_have_room_behind_the_item(self):
+        # the tip block trails 35 mm behind the contact point: with the item 20 mm from the back wall there is no room
+        occ = occupancy(polygons=[box(26, 66, 35, 65)])
+        self.assertIsNone(space.plan_push(occ, 0, (1., 0.)))
+
+    def test_a_neighbour_in_the_path_limits_or_forbids_the_push(self):
+        polygons = [box(50, 90, 35, 65), box(100, 130, 35, 65)]
+        occ = occupancy(labels=("car_key", "car_key"), polygons=polygons)
+        push = space.plan_push(occ, 0, (1., 0.))
+        self.assertIsNone(push)  # only 10 mm between them: nothing useful to gain
+
+    def test_steps_come_in_execution_order_push_before_the_placement_that_needed_it(self):
+        steps, failed = space.plan_items_with_push(occupancy(), [BIG], pushable_labels={"car_key"})
+        self.assertEqual({}, failed)
+        self.assertEqual(["push", "place"], [step[0] for step in steps])
+
+
+class ToolPoseTests(unittest.TestCase):
+    def make(self):
+        motion = object.__new__(lab.LabMotion)
+        motion.robot = Mock()
+        return motion
+
+    def push(self, direction):
+        return space.Push(0, "car_key", direction, 40., (60., 50.), (45., 50.), (85., 50.), 24.)
+
+    def test_the_gripper_leans_forward_into_the_push_and_stays_above_the_floor(self):
+        motion = self.make()
+        for direction in ((1., 0.), (-1., 0.), (0., 1.), (0., -1.)):
+            poses = motion.push_poses(record(), self.push(direction))
+            tool_z = Rotation.from_euler("ZYZ", poses["start"][3:], degrees=True).apply([0., 0., 1.])
+            self.assertGreater(float(tool_z @ np.append(direction, 0.)), np.sin(np.radians(lab.PUSH_TILT_DEG)) - 0.01, direction)
+            self.assertLess(tool_z[2], -0.9)  # still pointing mostly down
+            self.assertGreaterEqual(poses["start"][2] - 10., lab.PUSH_CONTACT_MIN_MM)
+            self.assertAlmostEqual(lab.PUSH_CLEAR_Z_MM, poses["hover"][2] - poses["start"][2])
+
+    def test_contact_height_follows_the_item_height_but_stays_in_range(self):
+        motion = self.make()
+        low = space.Push(0, "car_key", (1., 0.), 40., (60., 50.), (45., 50.), (85., 50.), 5.)
+        high = space.Push(0, "car_key", (1., 0.), 40., (60., 50.), (45., 50.), (85., 50.), 200.)
+        self.assertAlmostEqual(lab.PUSH_CONTACT_MIN_MM, motion.push_poses(record(), low)["start"][2] - 10., places=6)
+        self.assertAlmostEqual(lab.PUSH_CONTACT_MAX_MM, motion.push_poses(record(), high)["start"][2] - 10., places=6)
+
+
+class PushExecutionTests(unittest.TestCase):
+    def setUp(self):
+        self.activity = Mock()
+        motion = object.__new__(lab.LabMotion)
+        motion.teaching = {"tray_corner_a": {"tcp": [200., -100., 0.]}, "tray_corner_b": {"tcp": [500., 100., 0.]},
+                           "tray_pick_axis": {"tcp": [0., 0., 0., 0., 180., 0.]}}
+        motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
+        motion.line, motion.robot = self.activity.line, self.activity.robot
+        motion.pose_reachable = lambda pose: True
+        motion.save_occupancy_image = Mock()
+        motion.robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)
+        motion.wall_push, motion.pushable_labels = True, ("car_key", "ear_phone_case")
+        self.motion = motion
+
+    def push(self, distance=40.):
+        return space.Push(0, "car_key", (1., 0.), distance, (60., 50.), (45., 50.), (45. + distance, 50.), 24.)
+
+    def test_the_push_is_slow_in_short_strokes_with_a_closed_gripper_and_ends_with_a_lift(self):
+        self.motion.execute_push(record(), self.push(40.))
+        speeds = [c.kwargs["speed"] for c in self.activity.line.mock_calls]
+        self.assertEqual([30.] + [lab.PUSH_SPEED_MM_S] * 3 + [30.], speeds)  # start, 3 strokes of <=15 mm, lift
+        first = self.activity.line.mock_calls[0]
+        self.assertLess(self.activity.mock_calls.index(call.robot.gripper("c")),
+                        self.activity.mock_calls.index(call.line(*first.args, **first.kwargs)))
+        grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
+        self.assertEqual("c", grippers[grippers.index("c")])
+        self.assertEqual("o", grippers[-1])
+        strokes = [np.asarray(c.args[0][:3]) for c in self.activity.line.mock_calls[1:4]]
+        self.assertAlmostEqual(40., float(np.linalg.norm(strokes[-1] - np.asarray(self.activity.line.mock_calls[0].args[0][:3]))), places=6)
+
+    def test_an_item_that_resists_stops_the_push_and_the_gripper_still_lifts_away(self):
+        calls, made = {"n": 0}, []
+
+        def line(target, *, speed):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                raise RuntimeError("도착 확인 실패")
+            made.append((target, speed))
+        self.motion.line = line
+        self.motion.execute_push(record(), self.push(40.))
+        speeds = [speed for _, speed in made]
+        self.assertEqual(30., speeds[-1])  # the lift happened even though stroke 2 failed
+        self.assertEqual(3, len(speeds))
+
+    def test_planned_flow_pushes_looks_again_and_only_then_places(self):
+        free = space.DrawerObservation(floor_points(extra=[slab(60, 100, 35, 65)]), [box(60, 100, 35, 65)], 0, 0, ["car_key"])
+        moved = space.DrawerObservation(floor_points(extra=[slab(114, 154, 35, 65)]), [box(114, 154, 35, 65)], 0, 0, ["car_key"])
+        sequence = iter([free, moved])
+        vision = Mock()
+        vision.observe_drawer.side_effect = lambda robot, calibration, floor: next(sequence)
+        self.motion.drawer.side_effect = None
+        item = ItemDetection("ear_phone_case", (300., 0., 30.), 30., 30.,
+                             tuple(map(tuple, np.array([[-45, -20], [45, -20], [45, 20], [-45, 20.]]))))
+        order = []
+        self.motion.execute_push = lambda floor, push: order.append("push")
+        self.motion.line = lambda target, *, speed=35.: order.append("line") if speed == lab.PLACE_FINAL_SPEED_MM_S else None
+        with patch.object(lab, "operator"), patch.object(lab, "announce"), patch.object(lab.time, "sleep"):
+            self.motion.store_items_planned([item], (1, 2), {1: record(), 2: record()}, vision, np.eye(4), -10., Mock())
+        self.assertEqual(["push", "line"], order)  # push first, then the slow descent of the placement
+        self.assertEqual(2, vision.observe_drawer.call_count)  # looked again after the push
+
+    def test_without_wall_push_the_item_goes_to_the_other_drawer_instead_of_touching_anything(self):
+        self.motion.wall_push = False
+        busy = space.DrawerObservation(floor_points(extra=[slab(60, 100, 35, 65)]), [box(60, 100, 35, 65)], 0, 0, ["car_key"])
+        free = space.DrawerObservation(floor_points(), [])
+        vision = Mock()
+        vision.observe_drawer.side_effect = lambda robot, calibration, floor: busy if floor is self.f1 else free
+        self.f1, self.f2 = record(), record()
+        item = ItemDetection("ear_phone_case", (300., 0., 30.), 30., 30.,
+                             tuple(map(tuple, np.array([[-45, -20], [45, -20], [45, 20], [-45, 20.]]))))
+        self.motion.execute_push = Mock()
+        with patch.object(lab, "operator"), patch.object(lab, "announce"), patch.object(lab.time, "sleep"):
+            self.motion.store_items_planned([item], (1, 2), {1: self.f1, 2: self.f2}, vision, np.eye(4), -10., Mock())
+        self.motion.execute_push.assert_not_called()
+        self.assertIn(call.drawer(2, True), self.activity.mock_calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

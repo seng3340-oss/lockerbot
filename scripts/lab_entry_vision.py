@@ -815,7 +815,7 @@ class LabVision:
             keep = ((base[:, 0] >= low[0]) & (base[:, 0] <= high[0])
                     & (base[:, 1] >= low[1]) & (base[:, 1] <= high[1]))
             base = base[keep]
-            polygons, unprojected, shown = [], 0, []
+            polygons, labels, unprojected, shown = [], [], 0, []
             for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz, device=self._device):
                 mask = item["mask"]
                 shown.append((mask, f"{item['label']} {item['conf']:.2f}"))
@@ -826,6 +826,7 @@ class LabVision:
                     footprint = self._mask_footprint(mask, intr, center, flange, calibration)
                 if footprint is not None and len(footprint) >= 3:
                     polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))
+                    labels.append(item["label"])
                     continue
                 # 실루엣 투영이 안 되는 물품(화면 가장자리에 걸림 등): 마스크 안의 실제 깊이 점들의 BASE 위 껍질을 점유로 쓴다.
                 mask_rows, mask_cols = np.nonzero(mask)
@@ -837,10 +838,11 @@ class LabVision:
                                                                   (mv - intr.cy) / intr.fy * mz, mz)),
                                                  flange, calibration), dtype=float).reshape(-1, 3)
                     polygons.append(cv2.convexHull(cloud[:, :2].astype(np.float32)).reshape(-1, 2).astype(float))
+                    labels.append(item["label"])
                 else:
                     unprojected += 1  # 마스크가 있는데 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
             self._preview(image, ["DRAWER OBSERVE", f"{len(base)} floor pts, {len(polygons)} items"], outlines=shown)
-            return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected)
+            return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 
     # ------------------------------------------------------------------ items
     def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,

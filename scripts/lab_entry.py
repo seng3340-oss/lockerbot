@@ -75,6 +75,17 @@ CARD_GRIP_FORCE_N = 40.  # 카드는 실물에서 검증된 기본(최대)을 �
 GRIP_FORCE_STEP_N = 2.5
 GRIP_MAX_FORCE_N = 40.
 GRIP_CONTACT_SECONDS = 0.8
+# 벽 밀기(--wall-push): 닫은 그리퍼를 미는 방향으로 기울여 '살짝' 옆에서 천천히 민다
+PUSH_TILT_DEG = 20.  # 툴 Z를 미는 방향으로 기울이는 각도
+PUSH_SPEED_MM_S = 8.
+PUSH_STROKE_MM = 15.  # 한 번에 이 거리씩 끊어서 밀고, 저항이 있으면 멈춘다
+PUSH_CLEAR_Z_MM = 40.  # 접근·후퇴 높이
+PUSH_CONTACT_FRACTION = 0.4  # 물품 높이의 이 비율 높이에서 민다(무게중심 아래)
+PUSH_CONTACT_MIN_MM = 8.
+PUSH_CONTACT_MAX_MM = 25.
+PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
+MAX_PUSHES_PER_LEVEL = 3
+PUSHABLE_LABELS = ("car_key", "ear_phone_case")  # 납작한 물품만. 캔·립밤은 굴러가거나 쓰러질 수 있어 제외(--push-all 로 해제)
 PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
 DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
 
@@ -534,6 +545,8 @@ class LabMotion:
     card_reach_mm = CARD_REACH_MM
     card_entry = "movej"
     soft_grip = True
+    wall_push = False
+    pushable_labels = PUSHABLE_LABELS
     _grip_tenths = None  # 드라이버가 기억하는 RG2 힘(0.1 N). 모르면 None
 
     def __init__(self, robot, teaching, drawer_io):
@@ -938,12 +951,67 @@ class LabMotion:
                           "hold_offset": pick[2] - bottom, "angles": grasp_angles})
         return picks, bool(detections)
 
+    # ------------------------------------------------------------------ wall push
+    def push_poses(self, floor, push):
+        """Hover / start / end TCP poses of a push: closed gripper tilted toward the push direction."""
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        import lab_drawer_space as space
+
+        plane = space.floor_plane(floor)
+        direction = np.asarray(push.direction, dtype=float)
+        # pad faces point along the push direction (closing axis parallel to it), then lean the tool forward
+        closing = math.degrees(math.atan2(direction[1], direction[0]))
+        base = Rotation.from_euler("ZYZ", [math.remainder(closing - 180., 360.), 180., 0.], degrees=True)
+        lean = Rotation.from_rotvec(np.array([-direction[1], direction[0], 0.]) * -math.radians(PUSH_TILT_DEG))
+        angles = (lean * base).as_euler("ZYZ", degrees=True).tolist()
+        contact_height = min(max(PUSH_CONTACT_FRACTION * push.height_mm, PUSH_CONTACT_MIN_MM), PUSH_CONTACT_MAX_MM)
+
+        def pose(xy, lift=0.):
+            return [float(xy[0]), float(xy[1]), plane[0] * xy[0] + plane[1] * xy[1] + plane[2] + contact_height + lift, *angles]
+        return {"hover": pose(push.start_xy, PUSH_CLEAR_Z_MM), "start": pose(push.start_xy), "end": pose(push.end_xy),
+                "lift": pose(push.end_xy, PUSH_CLEAR_Z_MM)}
+
+    def push_reachable(self, floor, push):
+        return all(self.pose_reachable(pose) for pose in self.push_poses(floor, push).values())
+
+    def execute_push(self, floor, push):
+        """Nudge one item toward the wall: closed gripper, tilted, slow short strokes, then straight up."""
+        import numpy as np
+
+        poses = self.push_poses(floor, push)
+        print(f"[밀기] {push.label}를 {tuple(round(v, 2) for v in push.direction)} 방향으로 {push.distance_mm:.0f} mm 밉니다"
+              f"(기울기 {PUSH_TILT_DEG:g}°, 접촉 높이 {poses['start'][2]:.0f} mm).", flush=True)
+        if self.soft_grip:
+            self.robot.gripper("o")
+            self.set_grip_force(PUSH_GRIP_FORCE_N)
+        self.robot.gripper("c")
+        time.sleep(1.)
+        self.joint("서랍 Safe Point", SAFE)
+        current, _ = self.robot.tcp()
+        self.robot.move_camera_view(current, poses["hover"])
+        self.line(poses["start"], speed=30.)
+        start, end = np.asarray(poses["start"][:3]), np.asarray(poses["end"][:3])
+        steps = max(1, int(math.ceil(push.distance_mm / PUSH_STROKE_MM)))
+        try:
+            for index in range(1, steps + 1):
+                waypoint = [*(start + (end - start) * index / steps).tolist(), *poses["start"][3:]]
+                self.line(waypoint, speed=PUSH_SPEED_MM_S)
+        except RuntimeError as error:  # the item resisted: stop here, the caller looks again
+            print(f"[밀기 중단] {error}", flush=True)
+        current, _ = self.robot.tcp()
+        self.line([*current[:2], current[2] + PUSH_CLEAR_Z_MM, *current[3:]], speed=30.)
+        self.robot.gripper("o")
+
     def store_items_planned(self, detections, level_order, floors, vision, calibration, correction, record):
         """Plan every placement from the taught drawer floor BEFORE lifting anything.
 
         Per level (preferred first): open, look from the taught observation pose, plan outline +
         wall/neighbour clearance + RG2 finger release space for the remaining items, place only
         what fits, close. Items that fit on no level are never picked.
+        With ``wall_push`` an item that does not fit but would after nudging a pushable item toward a wall
+        triggers that push first; the drawer is then observed again and the rest is re-planned from what is
+        really there.
         """
         import numpy as np
         from scipy.spatial.transform import Rotation
@@ -960,22 +1028,26 @@ class LabMotion:
             if not remaining:
                 break
             floor = floors[level]
+            plane = space.floor_plane(floor)
             print(f"[서랍 계획] {level}층을 열어 안쪽을 관측합니다. 대상 {[p['label'] for p in remaining]}", flush=True)
             self.drawer(level, True)
-            self.joint(f"{level}층 서랍 관측 자세", floor["observe_joints"])
-            time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
-            observation = vision.observe_drawer(self.robot, calibration, floor)
-            occupancy = space.build_occupancy(floor, observation)
-            print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
-            self.save_occupancy_image(level, floor, occupancy)
-            placed, failed = {}, {}
-            if not occupancy.trusted:
-                failed = {i: "서랍 안쪽 깊이를 충분히 관측하지 못해(가림·반사) 빈 자리를 확인할 수 없습니다." for i in range(len(remaining))}
-            else:
-                plane = space.floor_plane(floor)
+            placed_here, pushes_here, todo = [], 0, list(remaining)
+            while todo:
+                self.joint(f"{level}층 서랍 관측 자세", floor["observe_joints"])
+                time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
+                observation = vision.observe_drawer(self.robot, calibration, floor)
+                occupancy = space.build_occupancy(floor, observation)
+                print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
+                self.save_occupancy_image(level, floor, occupancy)
+                current_picks = list(todo)
+                if not occupancy.trusted:
+                    for pick in current_picks:
+                        rejected[pick["label"]] = f"{level}층: 서랍 안쪽 깊이를 충분히 관측하지 못해(가림·반사) 빈 자리를 확인할 수 없습니다."
+                        print(f"[서랍 계획] {pick['label']} {level}층 불가: {rejected[pick['label']]}", flush=True)
+                    break
 
                 def place_pose(index, placement, *, above=False):
-                    pick = remaining[index]
+                    pick = current_picks[index]
                     x, y = placement.xy
                     z = plane[0] * x + plane[1] * y + plane[2] + pick["hold_offset"] + PLACE_GAP_MM
                     angle = math.remainder(pick["angles"][0] + placement.rotation_deg, 360.)
@@ -985,60 +1057,78 @@ class LabMotion:
                     return all(self.pose_reachable(place_pose(index, placement, above=above)) for above in (False, True))
 
                 shapes = []
-                for pick in remaining:
+                for pick in current_picks:
                     item = pick["item"]
                     x_axis = Rotation.from_euler("ZYZ", pick["angles"], degrees=True).apply([1., 0., 0.])
                     closing = math.degrees(math.atan2(x_axis[1], x_axis[0]))
                     shapes.append(space.ItemShape(pick["label"], np.asarray(item.footprint, dtype=float),
                                                   pick["opening"] / 10., closing, item.width_mm))
-                placed, failed = space.plan_items(occupancy, shapes, accept=reachable)
-            if placed:
-                self.save_occupancy_image(level, floor, occupancy, tag="plan")
-            for index, reason in failed.items():
-                rejected[remaining[index]["label"]] = f"{level}층: {reason}"
-                print(f"[서랍 계획] {remaining[index]['label']} {level}층 불가: {reason}", flush=True)
-            order = list(placed)  # plan_items 의 계획 순서(큰 물품 먼저)를 그대로 실행한다
-            for index in order:
-                placement = placed[index]
-                print(f"[서랍 계획] {remaining[index]['label']} → {level}층 ({placement.xy[0]:.0f}, {placement.xy[1]:.0f}) mm, "
-                      f"회전 {placement.rotation_deg:+.0f}°, 여유 {placement.clearance_mm:.0f} mm", flush=True)
-            if order:
-                operator(f"{[remaining[i]['label'] for i in order]}를 {level}층 계획 위치에 놓습니다. 이동 경로를 확인했습니다.")
-            for index in order:
-                pick, placement = remaining[index], placed[index]
-                slot_above, slot_place = place_pose(index, placement, above=True), place_pose(index, placement)
-                self.taught("tray_scan")
-                current, _ = self.robot.tcp()
-                self.robot.move_camera_view(current, pick["above"])
-                self.open_for_item(pick["opening"], pick["label"])
-                time.sleep(1.)
-                self.line(pick["pick"], speed=25.)
-                self.grip_item(pick["label"])
-                operator(f"{pick['label']} 물품이 그리퍼에 정상적으로 잡혔습니다.")
-                self.line(pick["above"])
-                self.joint("서랍 Safe Point", SAFE)
-                current, _ = self.robot.tcp()
-                self.robot.move_camera_view(current, slot_above)
-                # 살포시 놓기: 접근은 보통 속도로 놓을 높이 위 PLACE_HOVER_MM 까지, 마지막은 천천히 내려 바닥 위 PLACE_GAP_MM 에서 놓는다.
-                hover = [*slot_place[:2], slot_place[2] + PLACE_HOVER_MM, *slot_place[3:]]
-                self.line(hover, speed=35.)
-                self.line(slot_place, speed=PLACE_FINAL_SPEED_MM_S)
-                time.sleep(PLACE_SETTLE_SECONDS)
-                # 계획은 이 벌림 폭의 손가락 스윕 기준이다. 전체 개방("o")은 이웃·벽에 닿을 수 있어 쓰지 않는다.
-                self.robot.gripper(str(pick["opening"]))
-                time.sleep(PLACE_SETTLE_SECONDS)
-                self.line(slot_above)
+                if self.wall_push and pushes_here < MAX_PUSHES_PER_LEVEL:
+                    steps, failed = space.plan_items_with_push(
+                        occupancy, shapes, pushable_labels=self.pushable_labels, accept=reachable,
+                        accept_push=lambda push: self.push_reachable(floor, push))
+                else:
+                    placed_plan, failed = space.plan_items(occupancy, shapes, accept=reachable)
+                    steps = [("place", index, placement) for index, placement in placed_plan.items()]
+                if any(step[0] == "place" for step in steps):
+                    self.save_occupancy_image(level, floor, occupancy, tag="plan")
+                for index, reason in failed.items():
+                    rejected[current_picks[index]["label"]] = f"{level}층: {reason}"
+                    print(f"[서랍 계획] {current_picks[index]['label']} {level}층 불가: {reason}", flush=True)
+                for step in steps:
+                    if step[0] == "push":
+                        print(f"[서랍 계획] {step[1].label}를 {step[1].distance_mm:.0f} mm 벽 쪽으로 밀어 자리를 만듭니다.", flush=True)
+                    else:
+                        placement = step[2]
+                        print(f"[서랍 계획] {current_picks[step[1]]['label']} → {level}층 ({placement.xy[0]:.0f}, {placement.xy[1]:.0f}) mm, "
+                              f"회전 {placement.rotation_deg:+.0f}°, 여유 {placement.clearance_mm:.0f} mm", flush=True)
+                if steps:
+                    operator(f"{level}층 계획 동작 {len(steps)}개(밀기 {sum(s[0] == 'push' for s in steps)}개)를 실행합니다. 이동 경로를 확인했습니다.")
+                pushed = False
+                for step in steps:
+                    if step[0] == "push":
+                        self.execute_push(floor, step[1])
+                        pushes_here += 1
+                        pushed = True
+                        break  # look again before doing anything else: the drawer is not what we planned from any more
+                    index, placement = step[1], step[2]
+                    pick = current_picks[index]
+                    slot_above, slot_place = place_pose(index, placement, above=True), place_pose(index, placement)
+                    self.taught("tray_scan")
+                    current, _ = self.robot.tcp()
+                    self.robot.move_camera_view(current, pick["above"])
+                    self.open_for_item(pick["opening"], pick["label"])
+                    time.sleep(1.)
+                    self.line(pick["pick"], speed=25.)
+                    self.grip_item(pick["label"])
+                    operator(f"{pick['label']} 물품이 그리퍼에 정상적으로 잡혔습니다.")
+                    self.line(pick["above"])
+                    self.joint("서랍 Safe Point", SAFE)
+                    current, _ = self.robot.tcp()
+                    self.robot.move_camera_view(current, slot_above)
+                    # 살포시 놓기: 접근은 보통 속도로 놓을 높이 위 PLACE_HOVER_MM 까지, 마지막은 천천히 내려 바닥 위 PLACE_GAP_MM 에서 놓는다.
+                    hover = [*slot_place[:2], slot_place[2] + PLACE_HOVER_MM, *slot_place[3:]]
+                    self.line(hover, speed=35.)
+                    self.line(slot_place, speed=PLACE_FINAL_SPEED_MM_S)
+                    time.sleep(PLACE_SETTLE_SECONDS)
+                    # 계획은 이 벌림 폭의 손가락 스윕 기준이다. 전체 개방("o")은 이웃·벽에 닿을 수 있어 쓰지 않는다.
+                    self.robot.gripper(str(pick["opening"]))
+                    time.sleep(PLACE_SETTLE_SECONDS)
+                    self.line(slot_above)
+                    placed_here.append(pick)
+                todo = [pick for pick in current_picks if not any(pick is done for done in placed_here)]
+                if not pushed:
+                    break
             self.drawer(level, False)
-            for index in order:
-                record(remaining[index]["label"], "BELONGING", f"drawer:main:level:{level}")
-            remaining = [pick for index, pick in enumerate(remaining) if index not in placed]
+            for pick in placed_here:
+                record(pick["label"], "BELONGING", f"drawer:main:level:{level}")
+            remaining = [pick for pick in remaining if not any(pick is done for done in placed_here)]
         if remaining:
             labels = [pick["label"] for pick in remaining]
             print(f"[서랍 계획] 두 층 모두 적합한 자리를 찾지 못해 집지 않은 물품: {labels}", flush=True)
             for label in labels:
                 print(f"  - {label}: {rejected.get(label, '확인 불가')}", flush=True)
             announce("서랍에 둘 자리가 없는 물품은 집지 않았어요.")
-
 
 def open_storage(path, user_id, display_name):
     from lockerbot_storage import Storage
@@ -1116,6 +1206,8 @@ def run(args):
         motion = LabMotion(robot, teaching, args.drawer_io)
         motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
         motion.soft_grip = not args.no_soft_grip
+        motion.wall_push = args.wall_push
+        motion.pushable_labels = ITEMS if args.push_all else PUSHABLE_LABELS
         print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
         listen_for_wake_word(120.)
         dialog.say("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.")
@@ -1224,6 +1316,10 @@ def main():
                         help="카드 쪽으로 손끝을 더 깊이 넣는 거리. grip TCP z를 이만큼 줄인 것과 같음(기본 25)")
     parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
+    parser.add_argument("--wall-push", action="store_true",
+                        help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
+    parser.add_argument("--push-all", action="store_true",
+                        help="--wall-push 에서 캔·립밤 같은 굴러가거나 쓰러질 수 있는 물품도 밀기 허용")
     parser.add_argument("--no-soft-grip", action="store_true",
                         help="물품 파지력을 낮추지 않고 예전처럼 최대 힘으로 닫음")
     parser.add_argument("--no-preview", action="store_true", help="카드 인식 미리보기 창을 열지 않음")

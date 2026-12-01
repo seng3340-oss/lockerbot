@@ -30,7 +30,6 @@ TTS_VOICE = os.environ.get("LOCKERBOT_TTS_VOICE", "coral")
 EDGE_VOICE = os.environ.get("LOCKERBOT_EDGE_VOICE", "ko-KR-SunHiNeural")
 TTS_STYLE = ("자연스럽고 따뜻한 한국어 존댓말로, 친절한 안내 로봇처럼 또박또박 말해 주세요. "
              "너무 빠르지 않게, 문장 끝은 부드럽게 마무리하세요.")
-PENDING_CONSENT_TEXT = "로봇이 출입증과 맡길 물품을 가져가도 되는지"
 
 
 def listen(timeout: float) -> None:

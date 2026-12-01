@@ -27,7 +27,7 @@ class GraspTargetTests(unittest.TestCase):
 
     def test_card_owner_override_keeps_strict_grasp_confidence_and_rejects_table_target(self):
         vision = object.__new__(vision_module.LabVision)
-        vision._pose_finder, vision._color_finder, vision._any_card_as = "yolo", None, "jihwan_card"
+        vision._any_card_as = "jihwan_card"
         vision._card_model = SimpleNamespace(names={0: "soeun_card"})
         vision._lock, vision._closed = threading.RLock(), False
         vision._source, vision._vision = object(), object()

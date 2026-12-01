@@ -24,7 +24,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-DEFAULT_PATH = Path.home() / ".config/lockerbot/lab-drawer-space.json"
 SOURCE = "realsense_click"
 LEVELS = (1, 2)
 

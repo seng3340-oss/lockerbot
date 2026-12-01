@@ -142,32 +142,6 @@ def listen_for_wake_word(timeout):
         raise RuntimeError("호출어 결과를 읽지 못했습니다.")
 
 
-def speech_task(transcript):
-    line = re.sub(r"[^가-힣]", "", transcript)
-    if any(word in line for word in ("안했", "안해", "아니", "않", "할까", "했어야")):
-        return None
-    arrival = "출근" in line
-    reentry = any(word in line for word in ("복귀", "돌아왔", "돌아와", "외출갔다왔"))
-    if arrival == reentry or "퇴근" in line:
-        return None
-    return "CHECK_IN" if arrival else "RETURN"
-
-
-def read_task():
-    text = input("[용건 입력] 출근 / 복귀: ").strip()
-    task = speech_task(text)
-    if task is None:
-        raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
-    print(f"[터미널 입력] {text!r} → {task}", flush=True)
-    return task
-
-
-def consent(transcript):
-    line = re.sub(r"[^가-힣]", "", transcript)
-    return bool(re.fullmatch(r"(?:(?:네|예|응|어|그래|좋아)(?:요)?)(?:가져가(?:세요|도돼(?:요)?)?)?"
-                             r"|가져가(?:세요|도돼(?:요)?)", line))
-
-
 def identify_user(face, args):
     """Face-database name -> user id. An unknown face is only accepted in the explicit test mode."""
     if face not in (None, "Unknown"):
@@ -1173,7 +1147,7 @@ def run(args):
     vision = LabVision(face_settings(args), args.card_weights, args.item_weights,
                        colors_path=TRACKER / "colors.json",
                        any_card_as="pending" if args.accept_any_card else None,
-                       preview=not args.no_preview, card_pose_finder=args.card_pose)
+                       preview=not args.no_preview)
     dialog = DIALOG or new_dialog(args)
     robot = None
     try:
@@ -1310,8 +1284,6 @@ def main():
     parser.add_argument("--test-user", default="jihwan", help="--test-unknown-face 일 때 사용할 사용자 ID")
     parser.add_argument("--no-voice", action="store_true", help="음성 안내(TTS) 끄기. 화면 출력만")
     parser.add_argument("--typed-input", action="store_true", help="마이크 대신 키보드로 대답 입력")
-    parser.add_argument("--card-pose", choices=("yolo", "color"), default="yolo",
-                        help="카드 집기점 계산용 검출기: yolo=출입증 모델(기본), color=v5 빨강/초록 색 검출")
     parser.add_argument("--card-reach-mm", type=float, default=CARD_REACH_MM, metavar="MM",
                         help="카드 쪽으로 손끝을 더 깊이 넣는 거리. grip TCP z를 이만큼 줄인 것과 같음(기본 25)")
     parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
@@ -1421,7 +1393,7 @@ def main():
         with LabVision(face_settings(args), args.card_weights, args.item_weights,
                        colors_path=TRACKER / "colors.json",
                        any_card_as="pending" if args.accept_any_card else None,
-                       preview=not args.no_preview, card_pose_finder=args.card_pose) as vision:
+                       preview=not args.no_preview) as vision:
             import lab_dialog
 
             listen_for_wake_word(120.)

@@ -13,9 +13,14 @@ from .vendor import card_seg
 
 class BadgePerception:
     def __init__(self, camera, detector, *, conf=0.70, timeout=10.0, label=None,
-                 pose_rules=None, confirm_frames=3, match_iou=0.4):
+                 pose_rules=None, confirm_frames=3, match_iou=0.4,
+                 face=None, users_by_face=None, face_confirm_frames=5):
         self.camera = camera
         self.detector = detector
+        # 얼굴 인식기 (adapters.FaceRecognizer). None 이면 얼굴 단계 없이 카드만.
+        self.face = face
+        self.users_by_face = dict(users_by_face or {})
+        self.face_confirm_frames = face_confirm_frames
         self.conf = conf
         self.timeout = timeout
         self.label = label
@@ -49,10 +54,32 @@ class BadgePerception:
     def _confirmer(self):
         return card_seg.DetectionConfirmation(self.confirm_frames, self.match_iou, self.conf, 0)
 
-    def _context(self, render):
+    def _context(self, render, hint="카드를 한 장만 보여 주세요."):
         def feedback(stage, _progress, _count, message):
-            render(self.overlay, f"{stage} · {message}\n카드를 한 장만 보여 주세요.")
+            render(self.overlay, f"{stage} · {message}\n{hint}")
         return core.LoopCtx(time.monotonic() + self.timeout, lambda: False, feedback)
+
+    def _recognize_face(self, frame):
+        self.last_frame = frame
+        hit = self.face.recognize(frame)
+        self.overlay = adapters.draw_debug(frame.color, faces=[hit] if hit is not None else [])
+        return hit
+
+    def identify_face(self, render):
+        """perception_node FACE 모드와 같은 판단: 같은 등록자가 연속으로 잡혀야 인정.
+
+        반환: core.IdentifyOutcome (user_id, display_name, confidence). 실패하면 RuntimeError.
+        """
+        if self.face is None:
+            raise RuntimeError("얼굴 인식기가 준비되지 않았습니다.")
+        outcome = core.run_face(
+            self.camera.stream(), self._recognize_face,
+            self._context(render, "카메라를 바라봐 주세요."),
+            self.users_by_face, self.face_confirm_frames, self.timeout,
+        )
+        if not outcome.success:
+            raise RuntimeError(f"얼굴 인식 실패: {outcome.message}")
+        return outcome
 
     def recognize(self, render):
         # BADGE_OWNER와 같은 연속 검출 판단. 여기서는 소유자 인증 대신 모델 라벨 반환.

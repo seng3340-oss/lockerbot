@@ -1,7 +1,7 @@
 """학습한 출입증 YOLO-seg와 공통 perception 로직으로 v5 카드 집기를 시험한다."""
 
 import argparse
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -59,14 +59,59 @@ def config_path(name):
         return Path(name)
 
 
-def default_weights():
-    suffix = Path("training/card_train/runs/segment/team_card/weights/best.pt")
+def find_in_project(suffix):
+    """소스/설치 위치와 현재 폴더의 상위에서 lockerbot 프로젝트 안의 파일을 찾는다."""
+    suffix = Path(suffix)
     for origin in (Path(__file__).resolve(), Path.cwd()):
         for parent in (origin, *origin.parents):
             candidate = parent / suffix
             if candidate.is_file():
                 return candidate
     return Path.home() / "lockerbot" / suffix
+
+
+def default_weights():
+    return find_in_project("training/card_train/runs/segment/team_card/weights/best.pt")
+
+
+def default_face_db(backend):
+    # face_test.py enroll 이 기본으로 저장하는 위치 (모델마다 파일이 따로 있음).
+    return find_in_project(f"training/face_recognition_test/face_db_{backend}.npz")
+
+
+@dataclass
+class IdentityRules:
+    """얼굴 DB 이름 → 사용자, 카드 라벨 → 사용자 연결표 (config/identities.yaml)."""
+    users_by_face: dict = field(default_factory=dict)   # face_name -> (user_id, display_name)
+    badge_owner: dict = field(default_factory=dict)     # badge_label -> user_id
+    require_match: bool = True                          # 얼굴 주인 == 카드 주인일 때만 집기
+
+    @classmethod
+    def load(cls, path, require_match=True):
+        import yaml
+        data = {}
+        if path is not None and Path(path).expanduser().is_file():
+            with open(Path(path).expanduser(), encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+        users = data.get("users", []) or []
+        return cls(
+            users_by_face={str(u["face_name"]): (str(u["user_id"]), str(u.get("display_name", "")))
+                           for u in users if u.get("face_name") and u.get("user_id")},
+            badge_owner={str(u["badge_label"]): str(u["user_id"])
+                         for u in users if u.get("badge_label") and u.get("user_id")},
+            require_match=require_match,
+        )
+
+    def check_badge(self, user, label):
+        """얼굴로 확인한 사람과 카드 라벨의 주인이 같은지 본다. 다르면 집지 않는다."""
+        if not self.require_match:
+            return
+        owner = self.badge_owner.get(label)
+        name = user.display_name or user.user_id
+        if owner is None:
+            raise RuntimeError(f"카드 '{label}'의 주인이 identities.yaml에 없어 {name}님 카드인지 확인할 수 없습니다.")
+        if owner != user.user_id:
+            raise RuntimeError(f"얼굴({name})과 카드('{label}') 주인이 달라 카드를 집지 않습니다.")
 
 
 def arguments():
@@ -81,6 +126,18 @@ def arguments():
     parser.add_argument("--card-label", default=None, help="특정 학습 클래스만 허용 (예: soeun_card)")
     parser.add_argument("--serial", default="", help="RealSense 시리얼 번호")
     parser.add_argument("--robot-prefix", default="/dsr01/dsr_controller2")
+    face = parser.add_argument_group("얼굴 인식 (인사 자세에서 카드 인식 전에 실행)")
+    face.add_argument("--skip-face", action="store_true", help="얼굴 인식 없이 기존처럼 카드만 인식")
+    face.add_argument("--face-backend", choices=("insightface", "sface"), default="insightface")
+    face.add_argument("--face-db", type=Path, default=None,
+                      help="face_test.py enroll 로 만든 얼굴 DB (기본 training/face_recognition_test/face_db_<backend>.npz)")
+    face.add_argument("--face-threshold", type=float, default=-1.0, help="-1 = 모델 기본값 (insightface 0.40)")
+    face.add_argument("--face-margin", type=float, default=0.05)
+    face.add_argument("--face-confirm", type=int, default=5, help="같은 사람이 연속으로 잡혀야 하는 프레임 수")
+    face.add_argument("--identities", type=Path, default=config_path("identities.yaml"),
+                      help="얼굴 이름·카드 라벨 → user_id 연결표")
+    face.add_argument("--no-badge-match", action="store_true",
+                      help="얼굴 주인과 카드 주인이 달라도 집기 진행")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--teach", action="store_true", help="직접교시로 대기·인사·카드 자세 저장")
     mode.add_argument("--execute", action="store_true", help="저장한 자세로 실기 집기 실행")
@@ -90,6 +147,10 @@ def arguments():
         parser.error("--conf는 0보다 크고 1 이하여야 합니다")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout은 유한한 양수여야 합니다")
+    if args.face_confirm < 1:
+        parser.error("--face-confirm은 1 이상이어야 합니다")
+    if args.face_db is None:
+        args.face_db = default_face_db(args.face_backend)
     return args
 
 
@@ -329,12 +390,25 @@ def read_model_target(perception, label, robot, calibration, view, render):
     return target
 
 
-def handover(robot, poses, perception, calibration, render):
+def identify_person(perception, render):
+    """인사 자세에서 얼굴 인식 모델로 누구인지 확인한다 (perception_node FACE 모드와 같은 판단)."""
+    user = perception.identify_face(render)
+    name = user.display_name or user.user_id
+    print(f"[얼굴 인식] {name} ({user.user_id}) 유사도 {user.confidence:.2f}.", flush=True)
+    render(perception.overlay, f"{name}님 확인.\n출입증 카드를 보여 주세요.")
+    return user
+
+
+def handover(robot, poses, perception, calibration, render, identity=None):
     countdown(perception, render, "시작 대기 · 잠시 후 카메라를 들어요.")
     if robot is not None:
         move_view(robot, poses["waiting"], poses["greeting"])
 
+    # 1) 얼굴로 사람 확인 → 2) 같은 인사 자세에서 카드 라벨 인식 → 3) 주인 일치 확인
+    user = identify_person(perception, render) if identity is not None else None
     label, overlay = perception.recognize(render)
+    if user is not None:
+        identity.check_badge(user, label)
     ask = f"{label} 인식 성공.\n카드를 기울여 고정하고 손을 빼 주세요."
     render(overlay, ask)
     print(f"[카드 인식] {label}. 카드 확인 자세로 이동.", flush=True)
@@ -424,12 +498,31 @@ def run(args):
         ))
         if args.card_label and args.card_label not in detector.names.values():
             raise ValueError(f"모델에 없는 카드 클래스: {args.card_label}. 실제 클래스: {detector.names}")
+        identity = face = None
+        if not args.skip_face:
+            # 얼굴 모델도 로봇이 움직이기 전에 한 번만 불러옵니다 (perception_node FACE와 같은 어댑터).
+            identity = IdentityRules.load(args.identities, require_match=not args.no_badge_match)
+            face = adapters.FaceRecognizer(
+                args.face_backend, str(args.face_db.expanduser()), args.face_threshold, args.face_margin,
+                cpu=args.device == "cpu",
+            )
+            if not identity.users_by_face:
+                # 연결표가 없으면 얼굴 DB 이름을 그대로 사용자 이름으로 쓰고, 카드 주인 비교는 끈다.
+                print("[얼굴 인식] identities.yaml에 face_name이 없어 DB 이름을 그대로 쓰고 카드 주인 비교를 생략해.",
+                      flush=True)
+                identity.users_by_face = {n: (n, n) for n in face.matcher.people}
+                identity.require_match = False
+            missing = sorted(set(face.matcher.people) - set(identity.users_by_face))
+            if missing:
+                print(f"[얼굴 인식] identities.yaml에 연결되지 않은 얼굴 DB 이름: {', '.join(missing)}", flush=True)
         camera = adapters.FrameGrabber(adapters.RealSenseCamera(
             width=CLOSE_CAMERA_SIZE[0], height=CLOSE_CAMERA_SIZE[1], serial=args.serial,
         ))
         perception = BadgePerception(
             camera, detector, conf=args.conf, timeout=args.timeout, label=args.card_label,
             pose_rules=core.PoseRules(min_depth_m=MIN_CARD_DEPTH_MM / 1000),
+            face=face, users_by_face=identity.users_by_face if identity else None,
+            face_confirm_frames=args.face_confirm,
         )
         fonts = [FONT_PATH, "/usr/share/fonts/truetype/nanum/NanumGothic.ttf"]
         font_path = next((p for p in fonts if Path(p).is_file()), None)
@@ -438,7 +531,7 @@ def run(args):
         if robot is not None:
             prepare_handover(robot, poses)
         handover(robot, poses, perception, calibration,
-                 lambda overlay, subtitle: show(overlay, subtitle, font))
+                 lambda overlay, subtitle: show(overlay, subtitle, font), identity=identity)
     finally:
         if perception is not None:
             perception.close()

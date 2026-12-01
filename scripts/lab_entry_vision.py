@@ -7,13 +7,9 @@ LabVision owns a single D435i (color + depth aligned to color) and reuses
   * the v5 card tracker geometry (card_tcp_tracking_test: read_card, to_card_pose,
     nearest_grasp_point) so card_target() returns the very same CardPose type.
 
-The caller must put two folders that live OUTSIDE this repository on sys.path before constructing
-LabVision (they are imported lazily in __init__):
-  * card_tcp_tracking_test            -> track_card*.py (robot services, hand-eye, card pose)
-  * color_card_test_team_bundle/tools/color_card_test -> card_vision.py only: RealSenseSource (D435i color+depth),
-    Intrinsics, card_3d and det_from_mask (3D card geometry), draw_detections. The folder is the team's red/green
-    card colour test; its colour finder (model_detectors.py) is NOT used here - cards are recognised by the trained
-    YOLO card model.
+The caller must put the card tracker folder that lives OUTSIDE this repository (card_tcp_tracking_test:
+track_card*.py) on sys.path before constructing LabVision; it is imported lazily in __init__. Camera access,
+the 3D card geometry and the overlay drawing live in lab_card_geometry.py (colour-free).
 
 This module never talks to the robot itself: card_target()/scan_items() only call the
 read-only `robot.flange()` / `robot.tcp()` of the object passed in (a v5 HandoverRobot).
@@ -180,11 +176,10 @@ def _relaxed_match(first, second):
 
 
 class _YoloCardFinder:
-    """card_vision-style finder (`find(image)`) whose classes are the trained YOLO labels.
+    """Card finder (`find(image)`) whose classes are the trained YOLO labels.
 
-    The v5 read_card()/matching_cards() only need the card_vision detection dict, so each
-    YOLO mask goes through card_vision.det_from_mask and the class is then replaced by the
-    YOLO label. The colour-based 'ambiguous' flag is not meaningful here and is cleared.
+    The v5 read_card() only needs the detection dict of lab_card_geometry, so each YOLO mask is turned into
+    one with detection_from_mask and its class is the YOLO label. There is no colour logic.
     """
 
     def __init__(self, owner, label, conf):
@@ -194,20 +189,17 @@ class _YoloCardFinder:
     def find(self, image):
         owner = self.owner
         vision = owner._vision
-        lab = vision.to_lab(image)
         detections = []
         for item in _predict(owner._card_model, image, conf=self.conf,
                              imgsz=owner._imgsz, device=owner._device):
-            detection = vision.det_from_mask(image, item["mask"], owner._refs, owner._params,
-                                             lab=lab, extra={"score": item["conf"],
-                                                             "box_xyxy": item["box"]})
+            detection = vision.detection_from_mask(image.shape, item["mask"],
+                                                   extra={"score": item["conf"], "box_xyxy": item["box"]})
             if detection is None:
                 continue
             # Classroom test mode: any detected card counts as the requested class.
             detection["class"] = self.label if owner._any_card_as else item["label"]
             detection["model_class"] = item["label"]
-            detection["ambiguous"] = False
-            # A tilted card is a perspective quad: the color finder's +/-25% aspect gate rejects it.
+            # A tilted card is a perspective quad: the default +/-25% aspect gate would reject it.
             # The 3D corners (card_3d) are what the grasp uses, so only reject clearly non-card blobs.
             detection["shape_ok"] = bool(detection["fill"] >= YOLO_FILL_MIN
                                          and abs(detection["aspect"] - CARD_ASPECT) <= CARD_ASPECT * YOLO_ASPECT_TOL)
@@ -254,7 +246,7 @@ class LabVision:
     """
 
     def __init__(self, face_models, card_weights, item_weights, *, camera_size=CAMERA_SIZE,
-                 device=None, imgsz=640, colors_path=None, any_card_as=None,
+                 device=None, imgsz=640, any_card_as=None,
                  preview=False, load_face=True):
         # any_card_as: explicit classroom test only. When set, exactly one card of ANY
         # trained class (lower confidence) is reported as this badge class.
@@ -273,8 +265,6 @@ class LabVision:
                 self._load_face(face_models)
             self._card_model = self._load_yolo(card_weights)
             self._item_model = self._load_yolo(item_weights)
-            self._refs = self._vision.load_refs(str(colors_path) if colors_path else None)
-            self._params = self._vision.DetectParams()
             self._source = SharedSource(self._vision.RealSenseSource(width=camera_size[0], height=camera_size[1]))
             if self._preview_enabled:
                 self.start_viewer()
@@ -289,15 +279,14 @@ class LabVision:
     # ------------------------------------------------------------------ setup
     def _import_tracker(self):
         try:
-            import card_vision as vision
+            import lab_card_geometry as vision
             import track_card
             import track_card_v3
             import track_card_v4
             import track_card_v5
         except ImportError as error:
             raise LabVisionError(
-                "sys.path needs the card_tcp_tracking_test directory and the team bundle "
-                f"(tools/color_card_test): {error}") from error
+                f"sys.path needs the card_tcp_tracking_test directory (track_card*.py): {error}") from error
         self._vision = vision
         self._tracker = types.SimpleNamespace(
             transform_points=track_card.transform_points,

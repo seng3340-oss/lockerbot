@@ -17,7 +17,6 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 TRACKER = Path.home() / "card_tcp_tracking_test"
 VOICE = Path.home() / "협동2_단위_테스트/WakeupWord_STT_LLM"
-BUNDLE = Path.home() / "Desktop/color_card_test_team_bundle/tools/color_card_test"
 FACE_MODELS = ROOT / "training/face_recognition_test/models"
 CARD_WEIGHTS = ROOT / "training/card_train/runs/segment/team_card/weights/best.pt"
 ITEM_WEIGHTS = ROOT / "training/object_train/runs/segment/dummy_object/weights/best.pt"
@@ -91,7 +90,7 @@ DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
 
 
 def configure_imports():
-    sys.path[:0] = [str(TRACKER), str(BUNDLE), str(ROOT / "return_selection_dev"),
+    sys.path[:0] = [str(TRACKER), str(ROOT / "return_selection_dev"),
                     str(ROOT / "ws_cobot2/src/lockerbot_storage")]
 
 
@@ -340,8 +339,7 @@ def teach_floor(args):
 
     calibration = load_calibration(args.calibration)
     robot = None
-    vision = LabVision(face_settings(args), args.card_weights, args.item_weights, load_face=False,
-                       colors_path=TRACKER / "colors.json", preview=False)
+    vision = LabVision(face_settings(args), args.card_weights, args.item_weights, load_face=False, preview=False)
     try:
         robot = open_robot(args)
         motion = LabMotion(robot, teaching, args.drawer_io)
@@ -424,7 +422,7 @@ def review_drawer_views(args):
     import select
 
     import cv2
-    from card_vision import RealSenseSource
+    from lab_card_geometry import RealSenseSource
     from lab_entry_vision import CAMERA_SIZE
     from lab_model_layout import cabinet_positions
     from track_card_v4 import stop_if_needed
@@ -1145,7 +1143,6 @@ def run(args):
 
         floors = space.load_space(args.space_file)
     vision = LabVision(face_settings(args), args.card_weights, args.item_weights,
-                       colors_path=TRACKER / "colors.json",
                        any_card_as="pending" if args.accept_any_card else None,
                        preview=not args.no_preview)
     dialog = DIALOG or new_dialog(args)
@@ -1365,7 +1362,7 @@ def main():
         print(json.dumps(teaching, ensure_ascii=False, indent=2))
         return
     for path in (args.poses, args.calibration, args.card_weights, args.item_weights,
-                 VOICE / ".venv/bin/python", BUNDLE / "card_vision.py"):
+                 VOICE / ".venv/bin/python"):
         if not path.is_file():
             parser.error(f"파일을 찾을 수 없습니다. {path}")
     teaching = load_teaching(args.teaching)
@@ -1391,7 +1388,6 @@ def main():
         from lab_entry_vision import LabVision
 
         with LabVision(face_settings(args), args.card_weights, args.item_weights,
-                       colors_path=TRACKER / "colors.json",
                        any_card_as="pending" if args.accept_any_card else None,
                        preview=not args.no_preview) as vision:
             import lab_dialog

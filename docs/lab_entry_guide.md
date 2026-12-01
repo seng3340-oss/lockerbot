@@ -30,7 +30,7 @@
 | 음성 | `WakeupWord_STT_LLM/.venv` (sherpa‑onnx, openai, edge‑tts)와 같은 폴더의 `.env`의 `OPENAI_API_KEY` |
 | 로봇 드라이버 | `bash scripts/start_lockerbot_lab_driver.sh --robot-host 192.168.1.100` (터미널 1) |
 | 서랍 바닥 교시 | 아래 "서랍 자리 계획" |
-| 저장소 밖 폴더 | `~/card_tcp_tracking_test`(카드 파지·hand‑eye), `~/Desktop/color_card_test_team_bundle/tools/color_card_test`(**`card_vision.py`만** 사용: D435i 영상·깊이와 카드 3D 계산. 빨강·초록 색 검출은 쓰지 않고 카드는 학습된 YOLO 모델로 인식) |
+| 저장소 밖 폴더 | `~/card_tcp_tracking_test` 하나(카드 파지·hand‑eye의 `track_card*.py`, `poses_v5.json`, `hand_eye.json`). 카메라·카드 3D 계산은 저장소의 `scripts/lab_card_geometry.py`가 맡고, 팀 색 검출 시험 폴더(color_card_test)는 더 이상 필요 없습니다 |
 
 ## 실행 — 명령 하나
 

@@ -1,0 +1,120 @@
+"""Always-on RealSense viewer: shared source, annotation lifetime, thread start/stop (no camera, no window)."""
+
+from pathlib import Path
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import lab_entry_vision as vm
+
+
+class FakeRealSense:
+    def __init__(self):
+        self.reads, self.block = 0, threading.Event()
+        self.block.set()
+        self.intr = "intrinsics"
+
+    def read(self):
+        self.block.wait(2)
+        self.reads += 1
+        return np.full((48, 64, 3), self.reads % 255, np.uint8), np.zeros((48, 64), np.uint16)
+
+    def release(self):
+        self.released = True
+
+
+def bare_vision(preview=True):
+    vision = object.__new__(vm.LabVision)
+    vision._preview_enabled = preview
+    vision._published = None
+    vision._viewer_stop = threading.Event()
+    vision._viewer_thread = None
+    vision._vision = Mock()
+    vision._source = vm.SharedSource(FakeRealSense())
+    return vision
+
+
+class SharedSourceTests(unittest.TestCase):
+    def test_attributes_pass_through_and_every_read_is_remembered(self):
+        source = vm.SharedSource(FakeRealSense())
+        self.assertEqual("intrinsics", source.intr)
+        image, depth = source.read()
+        self.assertIs(image, source.latest)
+
+    def test_the_viewer_never_steals_a_frame_while_a_recognition_step_is_reading(self):
+        raw = FakeRealSense()
+        raw.block.clear()
+        source = vm.SharedSource(raw)
+        worker = threading.Thread(target=source.read)
+        worker.start()
+        time.sleep(0.1)
+        self.assertIsNone(source.try_read())  # busy: the viewer skips this round
+        raw.block.set()
+        worker.join(2)
+        self.assertIsNotNone(source.try_read())
+        self.assertEqual(2, raw.reads)
+
+
+class ViewerContentTests(unittest.TestCase):
+    def test_idle_shows_the_plain_live_frame_and_recognition_shows_annotations_briefly(self):
+        vision = bare_vision()
+        self.assertIsNone(vision.viewer_frame())  # nothing read yet
+        vision._source.read()
+        plain = vision.viewer_frame()
+        self.assertEqual((48, 64, 3), plain.shape)
+        vision._preview(vision._source.latest, ["FACE ID"], boxes=[((5, 5, 30, 30), "jihwan 0.91")])
+        annotated = vision.viewer_frame()
+        self.assertFalse(np.array_equal(plain, annotated))  # box and text were drawn
+        vision._published = (annotated, time.monotonic() - vm.VIEWER_ANNOTATION_SECONDS - 0.1)
+        self.assertTrue(np.array_equal(plain[30:, :], vision.viewer_frame()[30:, :]))  # stale: back to plain video
+
+    def test_segmentation_outlines_and_labels_are_drawn_on_the_published_frame(self):
+        vision = bare_vision()
+        vision._source.read()
+        frame = np.zeros((48, 64, 3), np.uint8)
+        mask = np.zeros((48, 64), np.uint8)
+        mask[10:30, 12:40] = 255
+        vision._preview(frame, ["ITEM SCAN"], outlines=[(mask, "car_key 0.95")])
+        shown = vision._published[0]
+        self.assertGreater(int(shown[29, 12:40].sum()), 0)  # yellow contour on the mask edge (below the text)
+        self.assertEqual(0, int(shown[40:, 50:].sum()))  # untouched area
+
+    def test_preview_off_publishes_nothing(self):
+        vision = bare_vision(preview=False)
+        vision._preview(np.zeros((8, 8, 3), np.uint8), ["x"])
+        self.assertIsNone(vision._published)
+
+
+class ViewerThreadTests(unittest.TestCase):
+    def test_the_viewer_keeps_showing_frames_until_stopped_and_closes_its_window(self):
+        vision = bare_vision()
+        shown = []
+        with (patch.object(vm.cv2, "namedWindow") as named, patch.object(vm.cv2, "waitKey", return_value=-1),
+              patch.object(vm.cv2, "imshow", side_effect=lambda title, frame: shown.append(title)),
+              patch.object(vm.cv2, "destroyWindow") as destroyed):
+            vision.start_viewer()
+            time.sleep(0.4)
+            vision.stop_viewer()
+        named.assert_called_once()
+        self.assertGreater(len(shown), 3)
+        self.assertEqual({vm.VIEWER_WINDOW}, set(shown))
+        destroyed.assert_called_with(vm.VIEWER_WINDOW)
+        self.assertIsNone(vision._viewer_thread)
+
+    def test_q_does_not_close_the_viewer(self):
+        vision = bare_vision()
+        with (patch.object(vm.cv2, "namedWindow"), patch.object(vm.cv2, "waitKey", return_value=ord("q")),
+              patch.object(vm.cv2, "imshow"), patch.object(vm.cv2, "destroyWindow")):
+            vision.start_viewer()
+            time.sleep(0.3)
+            self.assertTrue(vision._viewer_thread.is_alive())
+            vision.stop_viewer()
+
+
+if __name__ == "__main__":
+    unittest.main()

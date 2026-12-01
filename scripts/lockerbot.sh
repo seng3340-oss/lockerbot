@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Lockerbot 출근 시연을 한 번에 시작한다.
+#   1) 로봇 드라이버(Docker)를 켜고 준비될 때까지 기다린다(이미 떠 있으면 재사용)
+#   2) 얼굴·음성 대화로 출근을 진행한다(RealSense 화면은 계속 표시되고 인식 중에는 박스·정보가 겹쳐 보인다)
+#   3) 끝나면(Ctrl+C 포함) 이 스크립트가 켠 드라이버를 정리한다
+#
+# 사용법: bash scripts/lockerbot.sh [명령] [옵션] [-- lab_entry 추가 인자]
+#   명령  run(기본) | observe(로봇 없이 얼굴·음성·카드 확인) | teach-floor(서랍 바닥 네 점 교시) | check(점검만)
+#   옵션  --robot-host IP     로봇 IP (기본 192.168.1.100, LOCKERBOT_ROBOT_HOST)
+#         --drawer-plan       서랍 빈 자리 계획 사용 / --no-drawer-plan 중앙 슬롯 사용
+#                             (생략하면 서랍 바닥 교시가 1·2층 모두 있을 때만 자동으로 계획 사용)
+#         --keep-driver       끝나도 드라이버를 끄지 않음      --no-driver  드라이버를 켜지 않음(이미 별도로 실행 중)
+#         --driver-wait SEC   드라이버 준비 대기(기본 150)     --dry-run    실행할 명령만 출력
+#         그 밖의 옵션은 lab_entry 로 그대로 전달: --typed-input --no-voice --no-preview --level 1
+#         --test-unknown-face --accept-any-card --card-view-tilt 10 ...
+set -eo pipefail
+
+project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+scripts="$project_root/scripts"
+container="${LOCKERBOT_DRIVER_CONTAINER:-lockerbot_lab_driver}"
+space_file="${LOCKERBOT_SPACE_FILE:-$HOME/.config/lockerbot/lab-drawer-space.json}"
+robot_host="${LOCKERBOT_ROBOT_HOST:-192.168.1.100}"
+drawer_plan="auto" keep_driver=0 want_driver=1 driver_wait=150 dry_run=0
+command="run"
+extra=()
+
+usage() { sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+die() { printf '오류: %s\n' "$*" >&2; exit 2; }
+
+if [[ $# -gt 0 && "$1" != -* ]]; then
+    command="$1"; shift
+fi
+case "$command" in run|observe|teach-floor|check) ;; *) die "알 수 없는 명령: $command (run | observe | teach-floor | check)" ;; esac
+
+while (( $# )); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --robot-host) [[ $# -ge 2 ]] || die "--robot-host 값이 없습니다."; robot_host="$2"; shift ;;
+        --robot-host=*) robot_host="${1#*=}" ;;
+        --drawer-plan) drawer_plan="yes" ;;
+        --no-drawer-plan) drawer_plan="no" ;;
+        --keep-driver) keep_driver=1 ;;
+        --no-driver) want_driver=0 ;;
+        --driver-wait) [[ $# -ge 2 ]] || die "--driver-wait 값이 없습니다."; driver_wait="$2"; shift ;;
+        --dry-run) dry_run=1 ;;
+        --) shift; extra+=("$@"); break ;;
+        *) extra+=("$1") ;;
+    esac
+    shift
+done
+[[ "$robot_host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "로봇 IP 형식이 올바르지 않습니다: $robot_host"
+[[ "$driver_wait" =~ ^[0-9]+$ ]] || die "--driver-wait 는 초 단위 정수여야 합니다."
+
+# 서랍 바닥 교시(1·2층, 영상 클릭으로 저장된 값)가 모두 있는지
+space_ready() {
+    python3 - "$space_file" <<'PY'
+import json, sys
+try:
+    floors = json.load(open(sys.argv[1])).get("floors", {})
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if all(floors.get(str(level), {}).get("source") == "realsense_click" for level in (1, 2)) else 1)
+PY
+}
+
+camera_present() { lsusb 2>/dev/null | grep -qi "realsense"; }
+driver_running() { docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq "$container"; }
+
+plan_args=()
+case "$drawer_plan" in
+    yes) plan_args=(--drawer-plan) ;;
+    auto) if space_ready; then plan_args=(--drawer-plan); fi ;;
+esac
+
+lab=(bash "$scripts/run_lockerbot_lab.sh")
+case "$command" in
+    run) lab_args=(--execute --model-layout --drawer-io controller "${plan_args[@]}" "${extra[@]}") ;;
+    teach-floor) lab_args=(--teach-floor --drawer-io controller "${extra[@]}") ;;
+    observe) lab_args=(--observe "${extra[@]}"); want_driver=0 ;;
+    check) lab_args=() ;;
+esac
+
+if [[ "$command" == "check" ]]; then
+    echo "== Lockerbot 점검 (장비 접속·이동 없음) =="
+    camera_present && echo "  [OK] D435i 인식" || echo "  [주의] D435i 가 USB 에 없습니다"
+    if space_ready; then echo "  [OK] 서랍 바닥 교시 1·2층 있음 → 기본으로 서랍 자리 계획 사용"
+    else echo "  [안내] 서랍 바닥 교시 없음 → 중앙 슬롯 사용 (교시: bash scripts/lockerbot.sh teach-floor)"; fi
+    [[ -x "$(command -v docker)" ]] && driver_running && echo "  [OK] 드라이버 컨테이너 실행 중" || echo "  [안내] 드라이버 컨테이너 꺼짐(run 이 자동으로 켭니다)"
+    exec bash "$scripts/start_lockerbot_lab_driver.sh" --check --robot-host "$robot_host"
+fi
+
+echo "== Lockerbot: $command | 로봇 $robot_host | 서랍 계획: ${plan_args[*]:-중앙 슬롯} =="
+if (( dry_run )); then
+    (( want_driver )) && echo "[드라이버] bash $scripts/start_lockerbot_lab_driver.sh --robot-host $robot_host   (준비될 때까지 최대 ${driver_wait}초 대기)"
+    echo "[실행] ${lab[*]} ${lab_args[*]}"
+    exit 0
+fi
+
+if [[ "$command" != "observe" ]] && ! camera_present; then
+    die "D435i 가 USB 에 없습니다. USB3 포트에 직접 연결한 뒤 lsusb | grep -i realsense 로 확인하세요."
+fi
+
+# 얼굴 DB가 없으면 드라이버를 켜기 전에 알린다(시험용 --test-unknown-face 가 아니면 필요)
+if [[ "$command" == "run" || "$command" == "observe" ]] && [[ " ${extra[*]} " != *" --test-unknown-face "* ]]; then
+    face_dir="$project_root/training/face_recognition_test"
+    if ! compgen -G "$face_dir/face_db_*.npz" >/dev/null && ! compgen -G "$face_dir/models/face_db_*.npz" >/dev/null; then
+        die "얼굴 DB가 없습니다. face_db_insightface.npz 를 $face_dir/ 에 넣으세요(팀 공유본). 시험만 하려면 --test-unknown-face."
+    fi
+fi
+
+driver_pid="" started_driver=0
+cleanup() {
+    trap - EXIT INT TERM
+    if (( started_driver && ! keep_driver )); then
+        echo "[드라이버] 정리합니다."
+        docker stop -t 10 "$container" >/dev/null 2>&1 || true
+        [[ -n "$driver_pid" ]] && wait "$driver_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+if (( want_driver )); then
+    if driver_running; then
+        echo "[드라이버] 이미 실행 중인 $container 를 재사용합니다."
+    else
+        log_dir="$project_root/log/lab_driver"; mkdir -p "$log_dir"
+        driver_log="$log_dir/driver_$(date +%Y%m%d_%H%M%S).log"
+        echo "[드라이버] 시작합니다(로그: $driver_log). 로봇 $robot_host 에 연결합니다."
+        bash "$scripts/start_lockerbot_lab_driver.sh" --robot-host "$robot_host" >"$driver_log" 2>&1 &
+        driver_pid=$! started_driver=1
+        waited=0
+        until docker logs "$container" 2>&1 | grep -q "Configured and activated dsr_controller2"; do
+            if ! kill -0 "$driver_pid" 2>/dev/null; then
+                echo "[드라이버] 도중에 종료되었습니다. 마지막 로그:" >&2; tail -n 15 "$driver_log" >&2; exit 1
+            fi
+            (( waited >= driver_wait )) && { echo "[드라이버] ${driver_wait}초 안에 준비되지 않았습니다. 로그: $driver_log" >&2; exit 1; }
+            sleep 2; waited=$((waited + 2))
+        done
+        echo "[드라이버] 준비 완료(${waited}초). 실행을 시작합니다."
+        sleep 2
+    fi
+fi
+
+set +e
+"${lab[@]}" "${lab_args[@]}"
+status=$?
+set -e
+exit "$status"

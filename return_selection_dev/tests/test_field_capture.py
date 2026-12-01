@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from card_v5_record_bridge import run
-from field_capture import Episode, TASKS, append_row, rows
+from field_capture import Episode, MODELS, TASKS, append_row, model_info, rows
 
 
 class CaptureTests(unittest.TestCase):
@@ -34,6 +34,20 @@ class CaptureTests(unittest.TestCase):
         self.addCleanup(episode.worker.join, 5)
         self.addCleanup(episode.stop)
         return episode
+
+    def test_git_models_are_selectable_and_recorded_with_hash(self):
+        for key, model in MODELS.items():
+            with self.subTest(key=key):
+                info = model_info(key)
+                self.assertEqual(key, info['key'])
+                self.assertTrue(Path(info['path']).is_file())
+                self.assertEqual(64, len(info['sha256']))
+                episode = Episode(self.root / 'capture', self.root, self.trial, 'stage_pick', 'staged',
+                                  'item', 'model test', model_key=key, enable_ros=False)
+                self.addCleanup(episode.stop)
+                self.addCleanup(episode.worker.join, 5)
+                self.assertEqual(info, episode.manifest['model'])
+                episode.finish('unknown', '')
 
     def frame(self, value):
         path = self.cv / 'latest_rgbd.npz'

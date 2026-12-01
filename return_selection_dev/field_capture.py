@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import hashlib
 from collections import Counter
 from datetime import datetime
 from uuid import uuid4
@@ -25,6 +26,22 @@ TASKS = {
 }
 CAMERAS = {'staged': '현장 CV 카메라 창', 'card_v5': '카드 V5 카메라'}
 OUTCOMES = {'unknown': '미확인', 'success': '성공', 'failure': '실패'}
+# 데이터 수집 화면에서 교체 시험할 수 있는 Git 추적 모델 목록이다.
+# 실제 추론기는 LOCKERBOT_CV_MODEL 환경변수를 읽어야 하며, 읽지 않는 기존 실행부에서도
+# 선택 모델·해시가 episode.json에 남아 데이터가 섞이지 않는다.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MODELS = {
+    'object_best': {
+        'title': '물품 세그멘테이션 · dummy_object best',
+        'path': REPO_ROOT / 'training/object_train/runs/segment/dummy_object/weights/best.pt',
+        'family': 'object',
+    },
+    'card_best': {
+        'title': '출입증 세그멘테이션 · team_card best',
+        'path': REPO_ROOT / 'training/card_train/runs/segment/team_card/weights/best.pt',
+        'family': 'card',
+    },
+}
 MIN_FREE = 512 * 1024**2
 
 
@@ -54,6 +71,22 @@ def write_manifest(path, manifest):
     pending = path.with_suffix('.tmp')
     pending.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     pending.replace(path)
+
+
+def model_info(key):
+    """선택한 모델의 존재·경로·SHA-256을 반환한다."""
+    if key not in MODELS:
+        raise ValueError(f'알 수 없는 모델: {key}')
+    item = MODELS[key]
+    path = item['path']
+    if not path.is_file():
+        raise FileNotFoundError(f'모델 파일이 없습니다: {path}')
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return {'key': key, 'title': item['title'], 'family': item['family'],
+            'path': str(path), 'sha256': digest.hexdigest(), 'bytes': path.stat().st_size}
 
 
 def rows(path):
@@ -93,15 +126,18 @@ class FrameArchive:
 
 
 class Episode:
-    def __init__(self, root, runtime, run_dir, task, camera, object_label, context, *, enable_ros=True):
+    def __init__(self, root, runtime, run_dir, task, camera, object_label, context,
+                 *, model_key='object_best', enable_ros=True):
         self.started = time.time()
         stamp = datetime.fromtimestamp(self.started).strftime('%Y%m%d-%H%M%S')
         self.path = root / f'{stamp}-{task}-{uuid4().hex[:8]}'
         self.runtime, self.run_dir = runtime, run_dir
         self.cv_dir = runtime / 'cv_realsense_test/output/window'
         self.pose_path = runtime / 'terminal_runtime/output/robot_pose_history.json'
+        self.model = model_info(model_key)
         self.manifest = {
             'schema_version': 1, 'task': task, 'camera': camera, 'object_label': object_label.strip(),
+            'model': self.model,
             'context': context.strip(), 'state': 'recording', 'outcome': 'unknown',
             'trial_run': run_dir.name,
             'started_unix': self.started, 'clock': 'Unix seconds (host); camera hardware timestamps retain their domain',
@@ -131,6 +167,8 @@ class Episode:
             env.update(RMW_IMPLEMENTATION='rmw_fastrtps_cpp', ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST')
         env['ROS_LOG_DIR'] = str(self.path / 'ros_log')
         env['LOCKERBOT_CAPTURE_OWNER_PID'] = str(os.getpid())
+        env['LOCKERBOT_CV_MODEL'] = self.model['path']
+        env['LOCKERBOT_CV_MODEL_KEY'] = self.model['key']
         self.manifest['ros_domain_id'] = env['ROS_DOMAIN_ID']
         self.manifest['ros_middleware'] = env['RMW_IMPLEMENTATION']
         script = Path(__file__).with_name('field_capture_ros.py')

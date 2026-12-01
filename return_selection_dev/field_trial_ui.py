@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-from field_capture import CAMERAS, OUTCOMES, TASKS, Episode
+from field_capture import CAMERAS, MODELS, OUTCOMES, TASKS, Episode, model_info
 from field_preflight import docker_inventory, preflight_items
 from field_workflows import WORKFLOWS
 
@@ -649,6 +649,7 @@ class FieldTrialUI:
 
         self.capture_task = self.tk.StringVar(value=TASKS['card_pick'])
         self.capture_camera = self.tk.StringVar(value=CAMERAS['card_v5'])
+        self.capture_model = self.tk.StringVar(value=MODELS['object_best']['title'])
         self.capture_object = self.tk.StringVar()
         self.capture_context = self.tk.StringVar()
         self.capture_outcome = self.tk.StringVar(value=OUTCOMES['unknown'])
@@ -665,17 +666,28 @@ class FieldTrialUI:
             return widget
 
         task = field(form, '작업', self.capture_task, TASKS)
-        task.bind('<<ComboboxSelected>>', lambda _event: self.capture_camera.set(
-            CAMERAS['card_v5'] if self.capture_task.get() == TASKS['card_pick'] else CAMERAS['staged']))
+        def update_capture_defaults(_event=None):
+            is_card = self.capture_task.get() == TASKS['card_pick']
+            self.capture_camera.set(CAMERAS['card_v5'] if is_card else CAMERAS['staged'])
+            self.capture_model.set(MODELS['card_best']['title'] if is_card else MODELS['object_best']['title'])
+            self.refresh_model_hint()
+        task.bind('<<ComboboxSelected>>', update_capture_defaults)
         camera = field(form, '영상 소스', self.capture_camera, CAMERAS)
         camera_actions = self.ttk.Frame(form, style='Panel.TFrame')
         camera_actions.pack(fill='x', pady=(0, 6))
         self.add_camera_controls(camera_actions, lambda: (
             'card-preview' if self.capture_camera.get() == CAMERAS['card_v5'] else 'camera'))
         self.capture_camera.trace_add('write', lambda *_args: self.refresh_camera_controls())
+        model = field(form, '시험 모델', self.capture_model,
+                      {key: value['title'] for key, value in MODELS.items()})
+        self.capture_model_hint = self.tk.StringVar()
+        self.label(form, variable=self.capture_model_hint, size=9, color=MUTED, wrap=380).pack(
+            anchor='w', pady=(0, 5))
+        model.bind('<<ComboboxSelected>>', lambda _event: self.refresh_model_hint())
         obj = field(form, '대상 물품 라벨', self.capture_object)
         context = field(form, '시험 조건 · 슬롯 · 초기 상태', self.capture_context)
-        self.capture_settings = ((task, 'readonly'), (camera, 'readonly'), (obj, 'normal'), (context, 'normal'))
+        self.capture_settings = ((task, 'readonly'), (camera, 'readonly'), (model, 'readonly'),
+                                 (obj, 'normal'), (context, 'normal'))
         self.capture_start = self.ttk.Button(form, text='수집 시작', command=self.start_capture, style='Action.TButton')
         self.capture_start.pack(fill='x', pady=(5, 7))
         self.label(form, '현장 CV 창 또는 카드 V5를 별도로 실행하면 영상이 저장됩니다.',
@@ -689,14 +701,28 @@ class FieldTrialUI:
         self.capture_save.pack(fill='x', pady=(5, 6))
         self.capture_open = self.ttk.Button(result, text='저장 폴더 열기', command=self.open_capture)
         self.capture_open.pack(fill='x')
+        self.refresh_model_hint()
+
+    def selected_model_key(self):
+        title = self.capture_model.get()
+        return next(key for key, value in MODELS.items() if value['title'] == title)
+
+    def refresh_model_hint(self):
+        try:
+            info = model_info(self.selected_model_key())
+            self.capture_model_hint.set(f"{info['family']} · {info['bytes'] / 1024 / 1024:.1f} MiB · SHA {info['sha256'][:12]}…")
+        except (OSError, ValueError) as exc:
+            self.capture_model_hint.set(f'모델 확인 실패 · {exc}')
 
     def start_capture(self):
         task = next(key for key, name in TASKS.items() if name == self.capture_task.get())
         camera = next(key for key, name in CAMERAS.items() if name == self.capture_camera.get())
+        model_key = self.selected_model_key()
         try:
             self.episode = Episode(self.capture_root, self.runtime, self.run_dir, task, camera,
-                                   self.capture_object.get(), self.capture_context.get())
-        except OSError as exc:
+                                   self.capture_object.get(), self.capture_context.get(),
+                                   model_key=model_key)
+        except (OSError, ValueError) as exc:
             self.capture_status.set(f'수집 시작 실패 · {exc}')
             return
         self.capture_outcome.set(OUTCOMES['unknown'])
@@ -951,6 +977,9 @@ class FieldTrialUI:
         #         '장비와 주변을 확인했고 실행하시겠습니까?', parent=self.root):
         #     return
         env = dict(os.environ, LOCKERBOT_TRIAL_NAME=self.run_name)
+        if name == 'camera' and self.episode is not None:
+            env['LOCKERBOT_CV_MODEL'] = self.episode.manifest['model']['path']
+            env['LOCKERBOT_CV_MODEL_KEY'] = self.episode.manifest['model']['key']
         if name == 'camera':
             env['LOCKERBOT_CV_DETACH'] = '0'
         episode_path = None

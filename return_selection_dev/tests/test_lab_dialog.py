@@ -106,6 +106,21 @@ class IdentityTests(unittest.TestCase):
             lab.identify_user("Unknown", self.args())
         self.assertEqual("jihwan", lab.identify_user("Unknown", SimpleNamespace(test_unknown_face=True, test_user="jihwan")))
 
+    def test_face_database_is_found_next_to_the_models_folder_and_prefers_insightface(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "face_recognition_test"
+            (root / "models").mkdir(parents=True)
+            args = SimpleNamespace(face_models=root / "models", test_unknown_face=False)
+            self.assertEqual("insightface", lab.face_settings(args)["backend"])  # missing file: default, error is explicit later
+            (root / "face_db_insightface.npz").write_bytes(b"x")
+            settings = lab.face_settings(args)
+            self.assertEqual(root / "face_db_insightface.npz", settings["db"])
+            self.assertEqual("insightface", settings["backend"])
+            (root / "face_db_insightface.npz").unlink()
+            (root / "models" / "face_db_sface.npz").write_bytes(b"x")
+            self.assertEqual("sface", lab.face_settings(args)["backend"])
+
     def test_announce_goes_through_the_dialog_when_one_is_active(self):
         spoken = Mock()
         lab.DIALOG = SimpleNamespace(say=spoken)

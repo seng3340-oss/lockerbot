@@ -100,6 +100,14 @@ if [[ "$command" != "observe" ]] && ! camera_present; then
     die "D435i 가 USB 에 없습니다. USB3 포트에 직접 연결한 뒤 lsusb | grep -i realsense 로 확인하세요."
 fi
 
+# 얼굴 DB가 없으면 드라이버를 켜기 전에 알린다(시험용 --test-unknown-face 가 아니면 필요)
+if [[ "$command" == "run" || "$command" == "observe" ]] && [[ " ${extra[*]} " != *" --test-unknown-face "* ]]; then
+    face_dir="$project_root/training/face_recognition_test"
+    if ! ls "$face_dir"/face_db_*.npz "$face_dir"/models/face_db_*.npz >/dev/null 2>&1; then
+        die "얼굴 DB가 없습니다. face_db_insightface.npz 를 $face_dir/ 에 넣으세요(팀 공유본). 시험만 하려면 --test-unknown-face."
+    fi
+fi
+
 driver_pid="" started_driver=0
 cleanup() {
     trap - EXIT INT TERM

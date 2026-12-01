@@ -250,10 +250,15 @@ def scan_with_retries(vision, robot, calibration, attempts=4):
 
 
 def face_settings(args):
-    insight = args.face_models / "face_db_insightface.npz"
-    backend = "insightface" if insight.is_file() else "sface"
-    return {"db": args.face_models / f"face_db_{backend}.npz", "model_dir": args.face_models,
-            "backend": backend, "empty_db": args.test_unknown_face, "cpu": True}
+    # 팀 얼굴 DB(InsightFace)는 training/face_recognition_test/ 에 둔다. 모델 폴더(models/)에 둔 경우도 찾는다.
+    for folder in (args.face_models.parent, args.face_models):
+        for backend in ("insightface", "sface"):
+            database = folder / f"face_db_{backend}.npz"
+            if database.is_file():
+                return {"db": database, "model_dir": args.face_models, "backend": backend,
+                        "empty_db": args.test_unknown_face, "cpu": True}
+    return {"db": args.face_models.parent / "face_db_insightface.npz", "model_dir": args.face_models,
+            "backend": "insightface", "empty_db": args.test_unknown_face, "cpu": True}
 
 
 def teach_point(args):

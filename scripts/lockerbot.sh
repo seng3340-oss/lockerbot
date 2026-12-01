@@ -72,7 +72,7 @@ case "$drawer_plan" in
     auto) if space_ready; then plan_args=(--drawer-plan); fi ;;
 esac
 
-lab=("$scripts/run_lockerbot_lab.sh")
+lab=(bash "$scripts/run_lockerbot_lab.sh")
 case "$command" in
     run) lab_args=(--execute --model-layout --drawer-io controller "${plan_args[@]}" "${extra[@]}") ;;
     teach-floor) lab_args=(--teach-floor --drawer-io controller "${extra[@]}") ;;

@@ -29,16 +29,44 @@ sys.path.insert(0, str(VOICE_DIR))
 TTS_MODEL = os.environ.get("LOCKERBOT_TTS_MODEL", "gpt-4o-mini-tts")
 TTS_VOICE = os.environ.get("LOCKERBOT_TTS_VOICE", "coral")
 EDGE_VOICE = os.environ.get("LOCKERBOT_EDGE_VOICE", "ko-KR-SunHiNeural")
+TTS_SPEED = float(os.environ.get("LOCKERBOT_TTS_SPEED", "1.5"))  # playback speed (OpenAI path), 1.5 = 1.5x
+EDGE_RATE = os.environ.get("LOCKERBOT_EDGE_RATE", "+43%")  # edge-tts prosody rate: 0.95 (old) x 1.5 = about +43%
+END_SILENCE = float(os.environ.get("LOCKERBOT_STT_END_SILENCE", "0.6"))  # seconds of quiet that end a sentence
+TTS_CACHE = Path(os.environ.get("LOCKERBOT_TTS_CACHE", Path.home() / ".cache/lockerbot/tts"))
 TTS_STYLE = ("자연스럽고 따뜻한 한국어 존댓말로, 친절한 안내 로봇처럼 또박또박 말해 주세요. "
              "너무 빠르지 않게, 문장 끝은 부드럽게 마무리하세요.")
 
 
-def listen(timeout: float) -> None:
+def _short_endpoint():
+    """The team's VoiceSession waits 1.5 s of silence after a sentence; build its recognizer with a shorter wait."""
+    import sherpa_onnx
+
+    original = sherpa_onnx.OnlineRecognizer.from_transducer.__func__
+
+    def from_transducer(cls, *args, **kwargs):
+        kwargs["rule2_min_trailing_silence"] = END_SILENCE
+        return original(cls, *args, **kwargs)
+
+    sherpa_onnx.OnlineRecognizer.from_transducer = classmethod(from_transducer)
+
+
+def listen(timeout: float, armed: bool = False) -> None:
+    """Listen for one sentence. `armed` loads everything first, prints LOCKERBOT_READY and waits for a
+    ``go <seconds>`` line on stdin, so the slow model loading can overlap with the robot speaking."""
     import sounddevice
+
+    _short_endpoint()
     from voice_input import FRAME_BYTES, VoiceSession
 
     voice = VoiceSession()
     voice.ready(follow_up=True)
+    if armed:
+        print("LOCKERBOT_READY", flush=True)
+        line = sys.stdin.readline()
+        if not line.startswith("go"):
+            return
+        parts = line.split()
+        timeout = float(parts[1]) if len(parts) > 1 else timeout
     device = os.environ.get("VOICE_MIC_DEVICE")
     if device is not None and device.isdecimal():
         device = int(device)
@@ -96,8 +124,8 @@ def speak_openai(text: str) -> bool:
                 model=TTS_MODEL, voice=TTS_VOICE, input=text, instructions=TTS_STYLE,
                 response_format="wav") as response:
             response.stream_to_file(path)
-        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)],
-                       check=True, timeout=60)
+        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-af", f"atempo={TTS_SPEED}",
+                        str(path)], check=True, timeout=60)
     return True
 
 
@@ -109,13 +137,20 @@ def speak_edge(text: str) -> bool:
 
     import edge_tts
 
-    async def save(path):
-        await edge_tts.Communicate(text, EDGE_VOICE, rate="-5%").save(path)
+    import hashlib
 
-    with tempfile.TemporaryDirectory() as folder:
-        path = str(Path(folder) / "say.mp3")
-        asyncio.run(asyncio.wait_for(save(path), timeout=12))
-        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path], check=True, timeout=60)
+    async def save(path):
+        await edge_tts.Communicate(text, EDGE_VOICE, rate=EDGE_RATE).save(path)
+
+    # The robot repeats the same sentences every run: keep the synthesized audio so they play with no network wait.
+    key = hashlib.sha1(f"{EDGE_VOICE}|{EDGE_RATE}|{text}".encode("utf-8")).hexdigest()
+    cached = TTS_CACHE / f"{key}.mp3"
+    if not cached.is_file():
+        TTS_CACHE.mkdir(parents=True, exist_ok=True)
+        partial = cached.with_suffix(".part")
+        asyncio.run(asyncio.wait_for(save(str(partial)), timeout=12))
+        partial.replace(cached)
+    subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(cached)], check=True, timeout=60)
     return True
 
 
@@ -131,7 +166,7 @@ def speak(text: str) -> str:
         except Exception as error:  # noqa: BLE001 - any network/auth/package/player failure falls back
             print(f"[음성 합성 {name} 건너뜀] {type(error).__name__}", file=sys.stderr, flush=True)
     if shutil.which("spd-say"):
-        subprocess.run(["spd-say", "-w", "-l", "ko", text], check=False, timeout=30)
+        subprocess.run(["spd-say", "-w", "-r", "50", "-l", "ko", text], check=False, timeout=30)
         return "spd-say"
     return "none"
 
@@ -143,7 +178,9 @@ def main(argv=None) -> int:
         return 2
     command = argv[0]
     if command == "listen":
-        listen(float(argv[1]) if len(argv) > 1 else 20.)
+        armed = "--armed" in argv
+        values = [a for a in argv[1:] if a != "--armed"]
+        listen(float(values[0]) if values else 20., armed)
     elif command == "intent":
         print("LOCKERBOT_INTENT=" + json.dumps(interpret(json.loads(sys.stdin.read())), ensure_ascii=False), flush=True)
     elif command == "speak":

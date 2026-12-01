@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import lab_dialog as dialog_module
@@ -129,6 +129,55 @@ class IdentityTests(unittest.TestCase):
         finally:
             lab.DIALOG = None
         spoken.assert_called_once_with("안내")
+
+
+FAKE_WORKER = """
+import json, sys
+if sys.argv[1] == "speak":
+    print("LOCKERBOT_SPOKE=fake", flush=True)
+elif sys.argv[1] == "listen" and "--armed" in sys.argv:
+    print("LOCKERBOT_READY", flush=True)
+    line = sys.stdin.readline()
+    print("LOCKERBOT_VOICE=" + json.dumps(["result", "armed " + line.split()[1]]), flush=True)
+else:
+    print("LOCKERBOT_VOICE=" + json.dumps(["result", "cold"]), flush=True)
+"""
+
+
+class PrewarmedListenerTests(unittest.TestCase):
+    def dialog(self, folder):
+        worker = Path(folder) / "worker.py"
+        worker.write_text(FAKE_WORKER)
+        dialog = dialog_module.Dialog(folder, speak=True)
+        dialog.python = sys.executable
+        patcher = patch.object(dialog_module, "WORKER", worker)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(dialog.close)
+        return dialog
+
+    def test_the_microphone_process_starts_while_the_robot_speaks_and_is_used_by_hear(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            dialog = self.dialog(folder)
+            dialog.say("안녕하세요")
+            self.assertIsNotNone(dialog._listener)
+            self.assertEqual("armed 7.0", dialog.hear(7.))
+            self.assertIsNone(dialog._listener)  # consumed
+
+    def test_without_a_prewarmed_process_hear_still_listens(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            dialog = self.dialog(folder)
+            self.assertEqual("cold", dialog.hear(5.))
+
+    def test_a_dead_prewarmed_process_falls_back_to_a_cold_listen(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            dialog = self.dialog(folder)
+            dialog.say("안녕하세요")
+            dialog._listener.kill(); dialog._listener.wait()
+            self.assertEqual("cold", dialog.hear(5.))
 
 
 if __name__ == "__main__":

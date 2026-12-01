@@ -39,7 +39,7 @@ STATIONARY_MM = 0.5  # same stop tolerances as track_card_v3.read_card
 STATIONARY_DEG = 0.25
 
 
-PREVIEW_WINDOW = "Lockerbot card view (q: close preview)"
+
 CARD_ASPECT = 85.6 / 54.0  # ID-1 card long/short side
 YOLO_FILL_MIN = 0.70
 YOLO_ASPECT_TOL = 0.50
@@ -51,6 +51,46 @@ RELAXED_MATCH_MM = 15.
 RELAXED_MATCH_DEG = 15.
 ANY_CARD_CONF = 0.35  # --accept-any-card test mode only
 CARD_GRASP_CONF = 0.50  # Independent of the badge identity test override.
+
+VIEWER_WINDOW = "Lockerbot RealSense (live)"
+VIEWER_ANNOTATION_SECONDS = 1.5  # an annotated frame stays on screen this long after the last recognition step
+
+
+class SharedSource:
+    """RealSense source shared by the recognition code and the always-on viewer.
+
+    All reads go through one lock, so the viewer's own reads (while the robot just moves) never steal
+    frames from a recognition step and vice versa. Every frame read is remembered for the viewer.
+    """
+
+    def __init__(self, source):
+        self._source = source
+        self._lock = threading.Lock()
+        self.latest = None
+        self.latest_time = 0.
+
+    def read(self):
+        with self._lock:
+            image, depth = self._source.read()
+        if image is not None:
+            self.latest, self.latest_time = image, time.monotonic()
+        return image, depth
+
+    def try_read(self):
+        """Viewer read: returns the frame, or None while a recognition step is reading."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            image, _ = self._source.read()
+        finally:
+            self._lock.release()
+        if image is not None:
+            self.latest, self.latest_time = image, time.monotonic()
+        return image
+
+    def __getattr__(self, name):  # intr, depth_scale_mm, release, ...
+        return getattr(self._source, name)
+
 
 class LabVisionError(RuntimeError):
     """Camera, model or depth problem. Never means 'nothing found'."""
@@ -218,7 +258,10 @@ class LabVision:
         # "color": v5's OpenCV red/green card finder for the grasp pose (proven in card_tcp_tracking_test);
         # "yolo": the trained card segmenter.
         self._pose_finder = card_pose_finder
-        self._preview_enabled = bool(preview)
+        self._preview_enabled = bool(preview)  # True = always-on live viewer
+        self._published = None  # (annotated frame, monotonic time) from the latest recognition step
+        self._viewer_stop = threading.Event()
+        self._viewer_thread = None
         self._color_finder = None
         self._lock = threading.RLock()
         self._source = None
@@ -236,7 +279,9 @@ class LabVision:
             import model_detectors as models
             self._color_finder = models.CardFinder(
                 models.OpenCVColorDetector(self._refs, self._params), self._refs, self._params)
-            self._source = self._vision.RealSenseSource(width=camera_size[0], height=camera_size[1])
+            self._source = SharedSource(self._vision.RealSenseSource(width=camera_size[0], height=camera_size[1]))
+            if self._preview_enabled:
+                self.start_viewer()
         except BaseException:
             self.close()
             raise
@@ -307,20 +352,81 @@ class LabVision:
 
     # -------------------------------------------------------------- lifecycle
     def close(self):
+        self.stop_viewer()
         with self._lock:
             self._closed = True
             source, self._source = self._source, None
             if source is not None:
                 source.release()
-            if self._preview_enabled:
-                try:
-                    cv2.destroyWindow(PREVIEW_WINDOW)
-                except cv2.error:
-                    pass
 
-    # ---------------------------------------------------------------- preview
-    def _preview(self, image, lines, *, overlay=None, detections=None, boxes=()):
-        """Live camera window (like realsense-viewer) with the card detections and why they pass or not."""
+    # ------------------------------------------------------------ live viewer
+    def start_viewer(self):
+        """Open the live camera window. It stays up for the whole run: plain video while the arm moves,
+        annotated with boxes/outlines/labels while a recognition step is working."""
+        if self._viewer_thread is not None:
+            return
+        self._viewer_stop.clear()
+        self._viewer_thread = threading.Thread(target=self._viewer_loop, name="lockerbot-viewer", daemon=True)
+        self._viewer_thread.start()
+
+    def stop_viewer(self):
+        self._viewer_stop.set()
+        thread, self._viewer_thread = self._viewer_thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.)
+        if thread is not None:
+            try:
+                cv2.destroyWindow(VIEWER_WINDOW)
+            except cv2.error:
+                pass
+
+    def _viewer_loop(self):
+        try:
+            cv2.namedWindow(VIEWER_WINDOW, cv2.WINDOW_NORMAL)
+        except cv2.error as error:
+            print(f"[뷰어 꺼짐] 화면을 열 수 없습니다: {error}", flush=True)
+            return
+        while not self._viewer_stop.is_set():
+            source = self._source
+            if source is None:
+                break
+            try:
+                source.try_read()
+                frame = self.viewer_frame()
+                if frame is not None:
+                    cv2.imshow(VIEWER_WINDOW, frame)
+                cv2.waitKey(15)
+            except (RuntimeError, cv2.error):
+                time.sleep(0.05)
+
+    def viewer_frame(self):
+        """What the window shows now: the latest annotated frame if fresh, else the plain latest frame."""
+        source = self._source
+        if source is None:
+            return None
+        published = self._published
+        if published is not None and time.monotonic() - published[1] < VIEWER_ANNOTATION_SECONDS:
+            return published[0]
+        if source.latest is None:
+            return None
+        frame = source.latest.copy()
+        cv2.putText(frame, "LIVE", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
+        cv2.putText(frame, "LIVE", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (80, 255, 80), 1)
+        return frame
+
+    def _publish(self, frame):
+        self._published = (frame, time.monotonic())
+
+    @staticmethod
+    def _label(out, text, x, y, color=(255, 200, 0), scale=0.55):
+        cv2.putText(out, text, (int(x), int(max(15, y))), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4)
+        cv2.putText(out, text, (int(x), int(max(15, y))), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1)
+
+    def _preview(self, image, lines, *, overlay=None, detections=None, boxes=(), outlines=()):
+        """Annotate a frame with what the recognition step sees and show it in the live viewer.
+
+        boxes: (xyxy, text) rectangles; outlines: (mask, text) segmentation contours with a label.
+        """
         if not self._preview_enabled or image is None:
             return
         try:
@@ -333,19 +439,22 @@ class LabVision:
             for box, text in boxes:
                 x1, y1, x2, y2 = (int(v) for v in box)
                 cv2.rectangle(out, (x1, y1), (x2, y2), (255, 200, 0), 2)
-                cv2.putText(out, text, (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 200, 0), 2)
+                self._label(out, text, x1, y1 - 6)
+            for mask, text in outlines:
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not contours:
+                    continue
+                contour = max(contours, key=cv2.contourArea)
+                cv2.drawContours(out, [contour], -1, (0, 255, 255), 2)
+                x, y, _, _ = cv2.boundingRect(contour)
+                self._label(out, text, x, y - 6, (0, 255, 255))
             y = 24
             for line in lines:
-                cv2.putText(out, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
-                cv2.putText(out, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+                self._label(out, line, 10, y, (255, 255, 255), 0.6)
                 y += 24
-            cv2.imshow(PREVIEW_WINDOW, out)
-            if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
-                self._preview_enabled = False
-                cv2.destroyWindow(PREVIEW_WINDOW)
+            self._publish(out)
         except cv2.error as error:
-            self._preview_enabled = False
-            print(f"[미리보기 꺼짐] 화면을 열 수 없습니다: {error}", flush=True)
+            print(f"[뷰어 표시 실패(무시)] {error}", flush=True)
 
     @staticmethod
     def _detection_lines(detections):
@@ -413,10 +522,14 @@ class LabVision:
             last_name, streak, reason = None, 0, "no face"
             while time.monotonic() < deadline:
                 image, _ = self._read()
+                seen = self._analyze_faces(image)
                 results = [
-                    r for r in self._analyze_faces(image)
+                    r for r in seen
                     if r["score"] >= min_det_score and r["bbox"][2] - r["bbox"][0] >= min_face_px
                 ]
+                self._preview(image, ["FACE ID", f"faces: {len(seen)} (need exactly 1)"],
+                              boxes=[(r["bbox"], f"{r['name']} {r['score']:.2f}"
+                                      + ("" if r in results else " (small/low)")) for r in seen])
                 if len(results) != 1:
                     last_name, streak = None, 0
                     reason = "no face" if not results else f"{len(results)} faces"
@@ -442,9 +555,10 @@ class LabVision:
                                  device=self._device)
                 if self._preview_enabled:
                     colors = self._color_finder.find(image) if self._color_finder is not None else []
-                    self._preview(image, [f"badge check: YOLO cards={len(found)} (need exactly 1)",
+                    self._preview(image, [f"CARD ID: YOLO cards={len(found)} (need exactly 1)",
                                           *self._detection_lines(colors)], detections=colors,
-                                  boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found])
+                                  boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
+                                  outlines=[(f["mask"], "") for f in found])
                 if len(found) != 1:
                     last_label, streak = None, 0
                     reason = "no card" if not found else f"{len(found)} cards"
@@ -471,9 +585,10 @@ class LabVision:
                                  device=self._device)
                 colors = self._color_finder.find(image) if self._color_finder is not None else []
                 valid = self._tracker.matching_cards(colors, "auto")
-                self._preview(image, [f"badge check (any card): YOLO={len(found)} color-valid={len(valid)}",
+                self._preview(image, [f"CARD ID (any card): YOLO={len(found)} color-valid={len(valid)}",
                                       *self._detection_lines(colors)], detections=colors,
-                              boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found])
+                              boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
+                              outlines=[(f["mask"], "") for f in found])
                 if found or len(valid) == 1:
                     streak += 1
                     if streak >= confirm_frames:
@@ -700,9 +815,10 @@ class LabVision:
             keep = ((base[:, 0] >= low[0]) & (base[:, 0] <= high[0])
                     & (base[:, 1] >= low[1]) & (base[:, 1] <= high[1]))
             base = base[keep]
-            polygons, unprojected = [], 0
+            polygons, unprojected, shown = [], 0, []
             for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz, device=self._device):
                 mask = item["mask"]
+                shown.append((mask, f"{item['label']} {item['conf']:.2f}"))
                 footprint = None
                 point = self._mask_point(mask, depth, intr, 100., 1000.)
                 if point is not None:
@@ -723,7 +839,7 @@ class LabVision:
                     polygons.append(cv2.convexHull(cloud[:, :2].astype(np.float32)).reshape(-1, 2).astype(float))
                 else:
                     unprojected += 1  # 마스크가 있는데 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
-            self._preview(image, [f"drawer observe: {len(base)} floor pts, {len(polygons)} items"])
+            self._preview(image, ["DRAWER OBSERVE", f"{len(base)} floor pts, {len(polygons)} items"], outlines=shown)
             return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected)
 
     # ------------------------------------------------------------------ items
@@ -765,13 +881,16 @@ class LabVision:
                     continue  # arm still moving: this frame is not a valid sample
                 taken += 1
                 seen = set()
+                shown = []
                 for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz,
                                      device=self._device):
                     if item["label"] not in wanted:
                         continue
+                    shown.append((item["mask"], f"{item['label']} {item['conf']:.2f}"))
                     camera_point = self._mask_point(item["mask"], depth, intr, min_depth_mm,
                                                     max_depth_mm)
                     if camera_point is None:
+                        shown[-1] = (item["mask"], f"{item['label']} {item['conf']:.2f} (no depth)")
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
                         continue
                     base = np.asarray(tracker.transform_points(camera_point, after, calibration),
@@ -781,6 +900,7 @@ class LabVision:
                     if grasp is None:
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
                         continue
+                    shown[-1] = (item["mask"], f"{item['label']} {item['conf']:.2f} w={grasp[0]:.0f}mm")
                     match = self._nearest_cluster(clusters, item["label"], base, merge_mm, seen)
                     if match is None:
                         match = {"label": item["label"], "points": [], "grasps": [], "outlines": [], "hits": 0}
@@ -791,6 +911,7 @@ class LabVision:
                     match["outlines"].append(hull - base[:2])
                     match["hits"] += 1
                     seen.add(id(match))
+                self._preview(image, ["ITEM SCAN", f"sample {taken}/{samples}, items {len(shown)}"], outlines=shown)
 
             stable = [c for c in clusters if c["hits"] >= need]
             unstable = [c for c in clusters if c["hits"] < need]

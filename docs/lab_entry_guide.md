@@ -31,16 +31,33 @@
 | 로봇 드라이버 | `bash scripts/start_lockerbot_lab_driver.sh --robot-host 192.168.1.100` (터미널 1) |
 | 서랍 바닥 교시 | 아래 "서랍 자리 계획" |
 
-## 실행
+## 실행 — 명령 하나
 
 ```bash
 cd ~/ws_cobot_pjt2
-# 얼굴 → 인사 → 음성 대화 → 출근 (서랍은 중앙 슬롯)
-bash scripts/run_lockerbot_lab.sh --execute --model-layout --drawer-io controller
-# 서랍 안 빈 자리를 영상으로 검증해 배치
-bash scripts/run_lockerbot_lab.sh --execute --drawer-plan --model-layout --drawer-io controller
-# 로봇 없이 얼굴·음성·카드 확인만
-bash scripts/run_lockerbot_lab.sh --observe
+bash scripts/lockerbot.sh                 # 드라이버 켜기 → 준비 대기 → 얼굴·음성 대화로 출근 → 끝나면 드라이버 정리
+bash scripts/lockerbot.sh observe         # 로봇 없이 얼굴·음성·카드 확인만
+bash scripts/lockerbot.sh teach-floor     # 1층→2층 서랍 바닥 네 모서리 교시
+bash scripts/lockerbot.sh check           # 점검만(장비 접속·이동 없음)
+bash scripts/lockerbot.sh --dry-run       # 실행할 명령만 출력
+```
+
+- 로봇 IP 기본값은 `192.168.1.100`(`--robot-host IP` 또는 `LOCKERBOT_ROBOT_HOST`로 변경). 드라이버가 이미 떠 있으면 재사용하고,
+  이 스크립트가 켠 드라이버만 종료 때(Ctrl+C 포함) 끕니다(`--keep-driver`로 유지, `--no-driver`로 켜지 않음).
+- 서랍 바닥 교시가 1·2층 모두 있으면 자동으로 서랍 자리 계획을 쓰고, 없으면 중앙 슬롯을 씁니다(`--drawer-plan` / `--no-drawer-plan`으로 강제).
+- 다른 옵션은 그대로 전달됩니다: `--typed-input`, `--no-voice`, `--no-preview`, `--level 1`, `--test-unknown-face`, `--accept-any-card` 등.
+- D435i가 USB에 없으면 아무것도 켜지 않고 멈춥니다.
+
+### 화면
+RealSense 창(`Lockerbot RealSense (live)`)이 시작부터 끝까지 계속 떠 있습니다. 팔이 이동하는 동안은 영상만 보이고, 얼굴 확인·출입증 확인·카드 집기점·
+물품 스캔·서랍 관측 중에는 인식 박스, 분할 윤곽, 이름·신뢰도·폭 같은 정보가 겹쳐 보입니다. 인식 단계가 끝나면 1.5초 뒤 다시 영상만 보입니다.
+(`q`로 닫히지 않습니다. 끄려면 `--no-preview`.)
+
+개별 명령으로 직접 실행하려면:
+
+```bash
+bash scripts/start_lockerbot_lab_driver.sh --robot-host 192.168.1.100          # 터미널 1
+bash scripts/run_lockerbot_lab.sh --execute --model-layout --drawer-io controller   # 터미널 2
 ```
 
 시험용 옵션(기본은 모두 꺼짐): `--test-unknown-face [--test-user jihwan]` 등록 안 된 얼굴을 지정 사용자로 처리,

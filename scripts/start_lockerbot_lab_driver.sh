@@ -3,7 +3,7 @@
 #
 # 하는 일
 #   - 기존 ros2 브링업(m0609_rg2_bringup bringup.launch.py mode:=real)을 그대로 실행한다.
-#   - coop1에 이미 설치된 ws_dsr overlay(install)를 읽기 전용으로 마운트해 쓴다. 워크스페이스·전역 pip는 수정하지 않는다.
+#   - 이 저장소의 ws_dsr/install(bash scripts/lockerbot.sh setup 이 빌드)을 읽기 전용으로 마운트해 쓴다. 전역 pip는 수정하지 않는다.
 #   - 이미지의 pymodbus 3.16.2(device_id) 와 overlay 의 onrobot_rg_control(slave=, pymodbus<3.10) 차이는
 #     scripts/lab_modbus_compat.py 가 프로세스 메모리에서만 흡수한다(ROS 서비스 /onrobot/sendCommand 등은 그대로).
 #   - 호스트 DDS 를 쓰도록 --network host --ipc host 로 띄운다(--ipc host 없이는 호스트 Fast DDS 클라이언트 응답이 오지 않음을 실측).
@@ -29,7 +29,7 @@ usage() {
   --ros-domain-id N      ROS_DOMAIN_ID (기본: 호스트의 ROS_DOMAIN_ID, 없으면 0)  [LOCKERBOT_LAB_DOMAIN_ID]
   --rmw NAME             RMW 구현 (기본 rmw_fastrtps_cpp; 이미지에 있는 것만 가능) [LOCKERBOT_LAB_RMW]
   --discovery-server A   Fast DDS Discovery Server 주소(host:port). 기본은 사용 안 함 [LOCKERBOT_LAB_DISCOVERY_SERVER]
-  --cobot1-root DIR      coop1 루트 (기본 $HOME/ws_cobot_pjt1; ws_dsr/install 사용)  [LOCKERBOT_COBOT1_ROOT]
+  --cobot1-root DIR      ws_dsr/install 이 있는 루트 (기본: 이 저장소)  [LOCKERBOT_COBOT1_ROOT]
   --image NAME           컨테이너 이미지 (기본 soeun0127/ros2-robot-dev:jazzy-rs)   [LOCKERBOT_LAB_IMAGE]
   --name NAME            컨테이너 이름 (기본 lockerbot_lab_driver)
 모드
@@ -50,7 +50,7 @@ robot_port="${LOCKERBOT_ROBOT_PORT:-12345}"
 domain_id="${LOCKERBOT_LAB_DOMAIN_ID:-${ROS_DOMAIN_ID:-0}}"
 rmw="${LOCKERBOT_LAB_RMW:-rmw_fastrtps_cpp}"
 discovery_server="${LOCKERBOT_LAB_DISCOVERY_SERVER:-}"
-cobot1_root="${LOCKERBOT_COBOT1_ROOT:-$HOME/ws_cobot_pjt1}"
+cobot1_root="${LOCKERBOT_COBOT1_ROOT:-$project_root}"
 image="${LOCKERBOT_LAB_IMAGE:-soeun0127/ros2-robot-dev:jazzy-rs}"
 container_name="lockerbot_lab_driver"
 launch_extra=()
@@ -110,15 +110,15 @@ bad() { printf '  [실패] %s\n' "$*"; failures=$((failures + 1)); }
 
 command -v docker >/dev/null 2>&1 || die "docker 명령을 찾을 수 없습니다."
 docker info >/dev/null 2>&1 || die "docker 데몬에 접근할 수 없습니다(권한 또는 서비스 상태 확인)."
-docker image inspect "$image" >/dev/null 2>&1 || die "로컬에 이미지가 없습니다: $image (자동 pull 하지 않습니다)"
+docker image inspect "$image" >/dev/null 2>&1 || die "로컬에 이미지가 없습니다: $image  → bash scripts/lockerbot.sh setup (또는 docker pull $image)"
 [[ -f "$compat_file" ]] || die "호환 모듈이 없습니다: $compat_file"
 
-cobot1_root="$(cd "$cobot1_root" 2>/dev/null && pwd)" || die "coop1 루트를 찾을 수 없습니다: $cobot1_root"
+cobot1_root="$(cd "$cobot1_root" 2>/dev/null && pwd)" || die "ws_dsr 루트를 찾을 수 없습니다: $cobot1_root"
 ws_dsr="$cobot1_root/ws_dsr"
 overlay_setup="$ws_dsr/install/local_setup.bash"
-[[ -f "$overlay_setup" ]] || die "설치된 overlay 가 없습니다: $overlay_setup"
+[[ -f "$overlay_setup" ]] || die "ws_dsr 빌드(overlay)가 없습니다: $overlay_setup  → bash scripts/lockerbot.sh setup"
 
-# overlay 는 symlink-install 이라 다른 경로(예: ~/ws_cobot_pjt/ws_dsr)를 가리킬 수 있다.
+# overlay 는 symlink-install 이라 다른 경로를 가리킬 수 있다(보통은 이 저장소 안).
 # 그 ws_dsr 루트를 같은 경로로 읽기 전용 마운트해야 컨테이너에서 심볼릭 링크가 풀린다.
 mount_roots=("$ws_dsr")
 while IFS= read -r linked_root; do

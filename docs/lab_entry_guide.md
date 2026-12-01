@@ -17,29 +17,44 @@
 - 외출·퇴근·물품 반환 요청은 의도 해석까지는 되지만 아직 이 시연에 연결되어 있지 않습니다.
   **연결 지점은 `lab_entry.run()`의 `UNSUPPORTED_TASK_TEXT` 분기**입니다. 이 지점에서 `intent`
   (`GO_OUT`, `CHECK_OUT`, `RETURN`, `NEED`)와 인식된 `user`를 받아 외출·퇴근 담당 로직을 호출하면 됩니다.
-- 음성 도구는 `WakeupWord_STT_LLM`의 가상환경에서 `scripts/lab_voice_worker.py`로 실행합니다(로봇 환경에 패키지를 더 깔지 않음).
+- 음성 도구는 `scripts/voice/`(호출어·한국어 인식·GPT 해석)와 `scripts/lab_voice_worker.py`를 쓰며, 오류가 나도 로봇 프로세스가 죽지 않게 별도 프로세스로 실행합니다.
   말하기: edge‑tts(한국어 신경망 음성) → OpenAI TTS → spd‑say 순서로 시도합니다. 마이크가 없거나 네트워크가 끊기면 키보드 입력 +
   키워드 해석으로 자동 전환합니다.
 
-## 준비
+## 처음 한 번 (clone 후)
 
-| 항목 | 위치 / 명령 |
+이 저장소만 있으면 됩니다. 저장소 밖 폴더나 개인 PC의 파일을 쓰지 않습니다.
+
+```bash
+git clone https://github.com/seng3340-oss/lockerbot.git
+cd lockerbot
+bash scripts/lockerbot.sh        # 처음이면 필요한 것을 자동으로 준비한 뒤 실행(또는 준비만: bash scripts/lockerbot.sh setup)
+```
+
+자동으로 준비하는 것(이미 된 것은 건너뜀): ① 파이썬 환경 `.venv`(`scripts/requirements-lab.txt`) ② 한국어 음성 인식 모델을 `models/`로 내려받기(약 420 MB)
+③ `ws_dsr` colcon 빌드(`m0609_rg2_bringup`, `onrobot_rg_control`까지, 처음 한 번 수 분~20분) ④ 로봇 드라이버 Docker 이미지 pull ⑤ `.env` 생성.
+
+**자동으로 안 되는 것(없으면 안내 후 멈춤):**
+
+| 항목 | 방법 |
 | --- | --- |
-| 얼굴 DB | `training/face_recognition_test/face_db_insightface.npz` (개인 얼굴 특징이라 `.gitignore`로 Git 제외. 팀 공유본을 복사) |
-| 얼굴 모델 | `pip install insightface` (처음 실행 때 buffalo_l 자동 다운로드) |
-| 음성 | `WakeupWord_STT_LLM/.venv` (sherpa‑onnx, openai, edge‑tts)와 같은 폴더의 `.env`의 `OPENAI_API_KEY` |
-| 로봇 드라이버 | `bash scripts/start_lockerbot_lab_driver.sh --robot-host 192.168.1.100` (터미널 1) |
-| 서랍 바닥 교시 | 아래 "서랍 자리 계획" |
-| 저장소 밖 폴더 | `~/card_tcp_tracking_test` 하나(카드 파지·hand‑eye의 `track_card*.py`, `poses_v5.json`, `hand_eye.json`). 카메라·카드 3D 계산은 저장소의 `scripts/lab_card_geometry.py`가 맡고, 팀 색 검출 시험 폴더(color_card_test)는 더 이상 필요 없습니다 |
+| 시스템 패키지 | `sudo apt install python3-venv python3-colcon-common-extensions libpoco-dev libportaudio2 ffmpeg usbutils curl bzip2` |
+| ROS 2 Jazzy, Docker | 각 공식 설치 문서. Docker는 `sudo usermod -aG docker $USER` 후 다시 로그인 |
+| 얼굴 DB | `face_db_insightface.npz` 를 `training/face_recognition_test/` 에 복사. 개인 얼굴 특징이라 공개 저장소에 올리지 않고 팀이 따로 공유합니다(시험만 할 때는 `--test-unknown-face`) |
+| `OPENAI_API_KEY` (선택) | `.env` 에 입력. 없으면 키워드 해석 + edge‑tts 음성으로 동작하고, 있으면 GPT‑4o가 용건을 해석합니다 |
+
+저장소에 들어 있는 것: 카드 파지 코드 `scripts/card_tracker/`, 호출어 모델·음성 코드 `scripts/voice/`, 카드·물품 YOLO 가중치, 손‑눈 보정과 교시 자세(`ws_cobot2/.../config/handover_*.json`),
+실험실 서랍 교시값 `config/lab/`(교시를 다시 하면 이 파일이 갱신됩니다).
 
 ## 실행 — 명령 하나
 
 ```bash
-cd ~/ws_cobot_pjt2
+cd lockerbot   # clone 한 폴더
 bash scripts/lockerbot.sh                 # 드라이버 켜기 → 준비 대기 → 얼굴·음성 대화로 출근 → 끝나면 드라이버 정리
 bash scripts/lockerbot.sh observe         # 로봇 없이 얼굴·음성·카드 확인만
 bash scripts/lockerbot.sh teach-floor     # 1층→2층 서랍 바닥 네 모서리 교시
-bash scripts/lockerbot.sh check           # 점검만(장비 접속·이동 없음)
+bash scripts/lockerbot.sh setup           # 처음 준비만 하고 끝냄
+bash scripts/lockerbot.sh check           # 준비 상태 점검만(장비 접속·이동 없음)
 bash scripts/lockerbot.sh --dry-run       # 실행할 명령만 출력
 ```
 

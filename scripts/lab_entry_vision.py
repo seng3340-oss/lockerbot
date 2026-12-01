@@ -4,11 +4,10 @@ LabVision owns a single D435i (color + depth aligned to color) and reuses
   * training/face_recognition_test/face_test.py   (InsightFace/SFace + FaceDB + Matcher)
   * YOLO segmentation weights for team cards (hojin_card, jihwan_card, ...) and
     items (candy_can, car_key, ear_phone_case, lip_balm); labels are used as trained
-  * the v5 card tracker geometry (card_tcp_tracking_test: read_card, to_card_pose,
+  * the v5 card tracker geometry (scripts/card_tracker: read_card, to_card_pose,
     nearest_grasp_point) so card_target() returns the very same CardPose type.
 
-The caller must put the card tracker folder that lives OUTSIDE this repository (card_tcp_tracking_test:
-track_card*.py) on sys.path before constructing LabVision; it is imported lazily in __init__. Camera access,
+The caller must put the card tracker folder (scripts/card_tracker: track_card*.py) on sys.path before constructing LabVision; it is imported lazily in __init__. Camera access,
 the 3D card geometry and the overlay drawing live in lab_card_geometry.py (colour-free).
 
 This module never talks to the robot itself: card_target()/scan_items() only call the
@@ -286,7 +285,7 @@ class LabVision:
             import track_card_v5
         except ImportError as error:
             raise LabVisionError(
-                f"sys.path needs the card_tcp_tracking_test directory (track_card*.py): {error}") from error
+                f"sys.path needs scripts/card_tracker (track_card*.py): {error}") from error
         self._vision = vision
         self._tracker = types.SimpleNamespace(
             transform_points=track_card.transform_points,

@@ -2,13 +2,19 @@
 set -eo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-tracker="${LOCKERBOT_CARD_TRACKER:-$HOME/card_tcp_tracking_test}"
-dsr="${LOCKERBOT_DSR_WS:-$HOME/ws_cobot_pjt1/ws_dsr}"
-python="${LOCKERBOT_LAB_PYTHON:-$tracker/.venv/bin/python}"
+# 모두 이 저장소 안의 파일을 쓴다. 처음 한 번 `bash scripts/lockerbot.sh setup` 이 환경을 만든다.
+dsr="${LOCKERBOT_DSR_WS:-$root/ws_dsr}"
+python="${LOCKERBOT_LAB_PYTHON:-$root/.venv/bin/python}"
+if [[ ! -x "$python" ]]; then
+    echo "오류: 파이썬 환경($python)이 없습니다. 먼저 실행하세요: bash scripts/lockerbot.sh setup" >&2
+    exit 1
+fi
 
 for arg in "$@"; do
     case "$arg" in
         --execute|--teach|--teach=*|--teach-floor|--drawer-cycle|--drawer-cycle=*|--review-drawer-views)
+            [[ -f /opt/ros/jazzy/setup.bash ]] || { echo "오류: ROS 2 Jazzy(/opt/ros/jazzy)가 필요합니다. bash scripts/lockerbot.sh setup 안내를 따르세요." >&2; exit 1; }
+            [[ -f "$dsr/install/local_setup.bash" ]] || { echo "오류: 로봇 메시지 빌드($dsr/install)가 없습니다. 먼저 실행하세요: bash scripts/lockerbot.sh setup" >&2; exit 1; }
             source /opt/ros/jazzy/setup.bash
             source "$dsr/install/local_setup.bash"
             export ROS_DOMAIN_ID="${LOCKERBOT_LAB_DOMAIN_ID:-${ROS_DOMAIN_ID:-0}}"

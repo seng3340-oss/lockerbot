@@ -1,0 +1,26 @@
+# 출근 시연(scripts/lockerbot.sh)이 쓰는 파이썬 패키지. `bash scripts/lockerbot.sh setup` 이 .venv 에 설치한다.
+# ROS 2 Jazzy(python3.12, numpy 1.x)와 같은 인터프리터에서 돌기 때문에 numpy 는 1.26 으로 고정한다.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+numpy==1.26.4
+scipy==1.11.4
+opencv-python==4.9.0.80
+pillow==10.2.0
+pyyaml>=6.0
+
+# 인식: 카드·물품 분할(YOLO), 얼굴(InsightFace), 카메라(D435i)
+torch==2.11.0+cpu
+torchvision==0.26.0+cpu
+ultralytics==8.4.218
+insightface==2.1
+onnxruntime==1.32.0
+pyrealsense2==2.59.2.11152
+
+# 음성: 호출어·한국어 인식·GPT 해석·말하기
+sounddevice==0.5.6
+sherpa-onnx==2.0.3
+openwakeword==0.6.0
+ai-edge-litert==2.4.0
+openai==2.54.0
+python-dotenv>=1.0
+edge-tts==7.4.2

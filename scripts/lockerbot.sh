@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Lockerbot 출근 시연을 한 번에 시작한다.
+# Lockerbot 출근 시연을 한 번에 시작한다. clone 한 저장소만 있으면 된다.
+#   0) 처음 한 번 필요한 것(파이썬 환경, 음성 모델, 로봇 메시지 빌드, 드라이버 이미지)을 자동으로 준비한다
 #   1) 로봇 드라이버(Docker)를 켜고 준비될 때까지 기다린다(이미 떠 있으면 재사용)
 #   2) 얼굴·음성 대화로 출근을 진행한다(RealSense 화면은 계속 표시되고 인식 중에는 박스·정보가 겹쳐 보인다)
 #   3) 끝나면(Ctrl+C 포함) 이 스크립트가 켠 드라이버를 정리한다
 #
 # 사용법: bash scripts/lockerbot.sh [명령] [옵션] [-- lab_entry 추가 인자]
-#   명령  run(기본) | observe(로봇 없이 얼굴·음성·카드 확인) | teach-floor(서랍 바닥 네 점 교시) | check(점검만)
+#   명령  run(기본) | observe(로봇 없이 얼굴·음성·카드 확인) | teach-floor(서랍 바닥 네 점 교시)
+#         setup(처음 준비만 하고 끝냄) | check(준비 상태만 표시)
 #   옵션  --robot-host IP     로봇 IP (기본 192.168.1.100, LOCKERBOT_ROBOT_HOST)
 #         --drawer-plan       서랍 빈 자리 계획 사용 / --no-drawer-plan 중앙 슬롯 사용
 #                             (생략하면 서랍 바닥 교시가 1·2층 모두 있을 때만 자동으로 계획 사용)
@@ -18,19 +20,19 @@ set -eo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 scripts="$project_root/scripts"
 container="${LOCKERBOT_DRIVER_CONTAINER:-lockerbot_lab_driver}"
-space_file="${LOCKERBOT_SPACE_FILE:-$HOME/.config/lockerbot/lab-drawer-space.json}"
+space_file="${LOCKERBOT_SPACE_FILE:-$project_root/config/lab/lab-drawer-space.json}"
 robot_host="${LOCKERBOT_ROBOT_HOST:-192.168.1.100}"
 drawer_plan="auto" keep_driver=0 want_driver=1 driver_wait=150 dry_run=0
 command="run"
 extra=()
 
-usage() { sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { printf '오류: %s\n' "$*" >&2; exit 2; }
 
 if [[ $# -gt 0 && "$1" != -* ]]; then
     command="$1"; shift
 fi
-case "$command" in run|observe|teach-floor|check) ;; *) die "알 수 없는 명령: $command (run | observe | teach-floor | check)" ;; esac
+case "$command" in run|observe|teach-floor|setup|check) ;; *) die "알 수 없는 명령: $command (run | observe | teach-floor | setup | check)" ;; esac
 
 while (( $# )); do
     case "$1" in
@@ -48,6 +50,7 @@ while (( $# )); do
     esac
     shift
 done
+if [[ "$command" == "setup" ]]; then exec bash "$scripts/setup_lab.sh"; fi
 [[ "$robot_host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "로봇 IP 형식이 올바르지 않습니다: $robot_host"
 [[ "$driver_wait" =~ ^[0-9]+$ ]] || die "--driver-wait 는 초 단위 정수여야 합니다."
 
@@ -82,6 +85,8 @@ esac
 
 if [[ "$command" == "check" ]]; then
     echo "== Lockerbot 점검 (장비 접속·이동 없음) =="
+    bash "$scripts/setup_lab.sh" --check || true
+    echo "== 장비 =="
     camera_present && echo "  [OK] D435i 인식" || echo "  [주의] D435i 가 USB 에 없습니다"
     if space_ready; then echo "  [OK] 서랍 바닥 교시 1·2층 있음 → 기본으로 서랍 자리 계획 사용"
     else echo "  [안내] 서랍 바닥 교시 없음 → 중앙 슬롯 사용 (교시: bash scripts/lockerbot.sh teach-floor)"; fi
@@ -96,16 +101,16 @@ if (( dry_run )); then
     exit 0
 fi
 
-if [[ "$command" != "observe" ]] && ! camera_present; then
-    die "D435i 가 USB 에 없습니다. USB3 포트에 직접 연결한 뒤 lsusb | grep -i realsense 로 확인하세요."
+# 처음 실행이면 필요한 환경을 자동으로 준비한다(이미 되어 있으면 바로 지나간다)
+setup_args=(--for run); [[ "$command" == "observe" ]] && setup_args=(--for observe)
+[[ " ${extra[*]} " == *" --test-unknown-face "* ]] && setup_args+=(--skip-face-db)
+if ! bash "$scripts/setup_lab.sh" --check "${setup_args[@]}" >/dev/null 2>&1; then
+    echo "[준비] 처음 실행이거나 빠진 것이 있어 환경을 준비합니다(이미 된 것은 건너뜁니다)."
+    bash "$scripts/setup_lab.sh" "${setup_args[@]}" || die "준비가 끝나지 않았습니다. 위 안내를 따른 뒤 다시 실행하세요."
 fi
 
-# 얼굴 DB가 없으면 드라이버를 켜기 전에 알린다(시험용 --test-unknown-face 가 아니면 필요)
-if [[ "$command" == "run" || "$command" == "observe" ]] && [[ " ${extra[*]} " != *" --test-unknown-face "* ]]; then
-    face_dir="$project_root/training/face_recognition_test"
-    if ! compgen -G "$face_dir/face_db_*.npz" >/dev/null && ! compgen -G "$face_dir/models/face_db_*.npz" >/dev/null; then
-        die "얼굴 DB가 없습니다. face_db_insightface.npz 를 $face_dir/ 에 넣으세요(팀 공유본). 시험만 하려면 --test-unknown-face."
-    fi
+if [[ "$command" != "observe" ]] && ! camera_present; then
+    die "D435i 가 USB 에 없습니다. USB3 포트에 직접 연결한 뒤 lsusb | grep -i realsense 로 확인하세요."
 fi
 
 driver_pid="" started_driver=0

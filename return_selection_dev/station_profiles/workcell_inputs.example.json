@@ -1,0 +1,10 @@
+{
+  "workspace_mm": null,
+  "clearance_mm": null,
+  "finger_axis_tool_deg": null,
+  "car_key_tcp_above_bottom_mm": null,
+  "drawer_mode": "manual",
+  "drawer_level": 1,
+  "joint_speed_deg_s": 10.0,
+  "joint_acceleration_deg_s2": 20.0
+}

@@ -1,0 +1,12 @@
+# 카메라/모델 없이 통신만 확인하는 설정 (task_manager 쪽 연동 테스트용)
+perception_node:
+  ros__parameters:
+    camera_source: mock
+    card_backend: mock
+    card_mock_labels: [hojin_card]
+    item_backend: mock
+    item_mock_labels: [car_key, lip_balm]
+    face_backend: mock
+    face_mock_name: hojin
+    publish_preview: false
+    identities_file: ""               # launch 에서 share/config/identities.yaml 로 채움

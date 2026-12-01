@@ -1,6 +1,10 @@
 # 소지품 파지·이동·복원 실행부
 
-작업 위치는 `/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev`입니다.
+같은 로봇·그리퍼·배선을 사용한다는 확인에 따라 **DO2 열기·DO1 닫기·0.5초 펄스**를 기본 명령 경로로 연결했습니다. 실제 폭·힘 프리셋과 파지 피드백은 별도 확인하며, 요청 폭이 확인한 DO 프리셋과 다르면 이동 전에 차단합니다. 실행 설정은 계속 비활성입니다. [그리퍼 연결 안내](EXISTING_GRIPPER_GUIDE.md), [실물 설정·시험 순서](FIRST_PROJECT_REUSE_GUIDE.md)를 참고하세요.
+
+현재 기본 연결은 기존 프로젝트의 `/onrobot/sendCommand`와 `/onrobot/status`를 사용하는 방식입니다. 별도 Modbus 세션이나 디지털 입력 핀 설정 없이 같은 OnRobot 드라이버를 재사용합니다. 변경한 드라이버·Docker 빌드·연결 방법은 [EXISTING_GRIPPER_GUIDE.md](EXISTING_GRIPPER_GUIDE.md)를 참고하세요. 실제 장비 실행 설정은 계속 비활성입니다.
+
+작업 위치는 `~/lockerbot/return_selection_dev`입니다.
 기존 `lockerbot/`, Git, 다른 조원의 perception/STT/LLM 구현과 공용 ROS 정의는 수정하지 않았습니다.
 현재 배포 설정은 실행 비활성이고 실제 좌표가 없습니다. 검증은 가짜 서비스와 `/tmp`의 전용 DB·실행 기록만 사용합니다. 새 [ROS 실행 노드 검증](ROBOT_EXECUTOR_GUIDE.md)은 실제 ROS 통신으로 테스트 전용 가짜 서비스를 호출하며 장비 드라이버를 기동하지 않습니다.
 
@@ -142,7 +146,7 @@ TransferJournal은 개발 폴더의 transfer_runs 아래 또는 /tmp 아래의 *
 ## 직접 검증
 
 ```bash
-cd "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd ~/lockerbot/return_selection_dev
 pwd -P
 python3 check_item_transfer.py
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_item_transfer.py -v

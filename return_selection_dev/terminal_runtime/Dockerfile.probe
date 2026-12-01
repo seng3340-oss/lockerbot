@@ -1,0 +1,11 @@
+FROM lockerbot-return-selection:jazzy-rs
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libpoco-dev ros-jazzy-backward-ros \
+    && rm -rf /var/lib/apt/lists/*
+COPY robot_src/dsr_common2 /opt/sdk
+COPY pose_probe.cpp /opt/pose_probe.cpp
+RUN g++ -std=c++17 -DDRCF_VERSION=2 -I/opt/sdk/include /opt/pose_probe.cpp \
+      /opt/sdk/lib/jazzy/x86_64/libDRFL.a -lPocoFoundation -lPocoNet -lpthread \
+      -o /opt/pose_probe
+ENTRYPOINT ["/opt/pose_probe"]

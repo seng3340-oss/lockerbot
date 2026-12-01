@@ -17,6 +17,7 @@ import threading
 from .demo_config import _object, _unique_pairs, _invalid_number
 from .doosan_driver import DriverCommand, doosan_posx, rotation_from_quaternion
 from .exception_manager import Action, Context
+from .locations import is_card_holder
 from .perception import Observation, Pose, _pose_problem
 from .robot_connection import ConnectionReport, GuardedRobotConnection
 from .selection import Code, OperationStatus, SelectionError, require_text, require_time
@@ -198,7 +199,9 @@ class ItemTransferExecutor:
         self.now = wall_clock or (lambda: datetime.now(timezone.utc))
         self._lock = threading.Lock()
         self._faulted = False
-        self._static = GuardedRobotConnection(driver.teaching, driver.policy, backend=driver, clock=driver.clock)
+        # A record-only recovery instance deliberately has no robot transport.
+        self._static = (GuardedRobotConnection(driver.teaching, driver.policy, backend=driver, clock=driver.clock)
+                        if driver is not None else None)
 
     def _context(self, step):
         now = self.now()
@@ -258,13 +261,16 @@ class ItemTransferExecutor:
             valid = (temporary is None and item.kind == "BELONGING" and item.status == "ON_TRAY"
                      and is_station(step.source_location, "tray") and is_drawer(step.target_location))
         elif step.operation == "RETURN_ITEM":
+            source_valid = (temporary is None and is_card_holder(step.source_location)
+                            and step.source_location in stations) if item.kind == "ACCESS_CARD" else (
+                                is_drawer(step.source_location) or temporary is not None)
             valid = (item.status == "STORED" and is_station(step.target_location, "tray")
-                     and (is_drawer(step.source_location) or temporary is not None))
+                     and source_valid)
         elif step.operation == "TEMP_MOVE_ITEM":
-            valid = (temporary is None and item.status == "STORED" and is_drawer(step.source_location)
+            valid = (item.kind == "BELONGING" and temporary is None and item.status == "STORED" and is_drawer(step.source_location)
                      and is_station(step.target_location, "buffer"))
         else:
-            valid = (temporary is not None and item.status == "STORED"
+            valid = (item.kind == "BELONGING" and temporary is not None and item.status == "STORED"
                      and step.target_location == temporary["origin_location"])
         if not valid:
             raise SelectionError(Code.INVALID_REQUEST, "물품 상태와 이동 종류·위치가 맞지 않습니다.")
@@ -295,7 +301,7 @@ class ItemTransferExecutor:
     def _prepare(self, step):
         self.policy.require_ready()
         driver = self.driver
-        driver.settings.require_ready(driver.teaching, driver.policy, gripper=True)
+        driver.require_ready(gripper=True)
         for name in ("session_id", "task_id", "step_id", "operation", "user_id", "item_id",
                      "source_location", "target_location", "expected_updated_at"):
             require_text(getattr(step, name), name)
@@ -311,6 +317,7 @@ class ItemTransferExecutor:
                 self.resolve_context, self.transform_pose, self.validate_path, self.verify_placement)):
             raise SelectionError(Code.STATE_UNKNOWN, "영속 실행 기록·인증/DB/인식·TF·경로·적치 확인 연결이 필요합니다.")
         context = self._context(step)
+        driver.validate_gripper_target(context.close_command)
         pick, place = self._base_pose(step.pick_pose, "item_pick"), self._base_pose(step.place_pose, "item_place")
         temporary = self.journal.temporary(step.item_id)
         if step.operation == "RESTORE_ITEM":
@@ -405,6 +412,8 @@ class ItemTransferExecutor:
             return ConnectionReport(OperationStatus(Code.BUSY, "물품 실행 또는 기록 복구 중입니다."), False, True)
         journal_started = False
         try:
+            if self.driver is None:
+                raise SelectionError(Code.STATE_UNKNOWN, "기록 복구 전용 실행부는 로봇 동작을 수행할 수 없습니다.")
             step = self._static.prepare(goal)
             key = json.dumps([step.session_id, step.task_id, step.step_id])
             fingerprint = json.dumps(_encoded(step), sort_keys=True, allow_nan=False)
@@ -493,6 +502,8 @@ class ItemTransferExecutor:
         payload = None
         deadline = None
         try:
+            if self.driver is None:
+                raise SelectionError(Code.STATE_UNKNOWN, "기록 복구 전용 실행부는 물품을 이동할 수 없습니다.")
             # Fingerprint the original ROS-equivalent request before any live lookup.
             key = json.dumps([step.session_id, step.task_id, step.step_id])
             fingerprint = json.dumps(_encoded(step), sort_keys=True, allow_nan=False)
@@ -649,7 +660,12 @@ def connect_item_executor(node, teaching, connection_policy, driver_settings, tr
         raise SelectionError(Code.STATE_UNKNOWN, "영속 실행 기록·인식·TF·경로·목적지 확인 연결이 필요합니다.")
     if journal.blockers():
         raise SelectionError(Code.STATE_UNKNOWN, "미확정 동작·미저장 결과를 먼저 복구해야 합니다. 실제 연결을 차단합니다.")
-    driver_settings.require_ready(teaching, connection_policy, gripper=True)
+    gripper_controller = transport_options.get("gripper_controller")
+    driver_settings.require_ready(teaching, connection_policy, gripper=gripper_controller is None)
+    if gripper_controller is not None:
+        if driver_settings.gripper_enabled is not True:
+            raise SelectionError(Code.STATE_UNKNOWN, "그리퍼 실행이 비활성 상태입니다.")
+        gripper_controller.require_ready()
     from .ros_driver_transport import connect_doosan_backend
     driver = connect_doosan_backend(node, teaching, connection_policy, driver_settings,
                                    validate_path=validate_path, allow_real_robot=True, **transport_options)

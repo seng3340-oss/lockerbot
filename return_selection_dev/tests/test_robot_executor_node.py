@@ -21,6 +21,7 @@ from lockerbot_return_selection.robot_executor_node import (
     RobotExecutorServer, create_robot_executor_node, validate_request,
 )
 from lockerbot_return_selection.selection import Code, OperationStatus, SelectionError
+from lockerbot_return_selection.ros_executor_lifecycle import create_draining_executor
 
 
 class RequestValidationTests(unittest.TestCase):
@@ -140,7 +141,7 @@ HAS_ROS = all(importlib.util.find_spec(name) is not None
 
 @unittest.skipUnless(HAS_ROS, "ROS 인터페이스·드라이버 타입 미설치")
 class NativeRobotExecutorTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, onrobot=False, digital=False):
         import rclpy
         from rclpy.action import ActionClient
         from rclpy.callback_groups import ReentrantCallbackGroup
@@ -150,7 +151,7 @@ class NativeRobotExecutorTests(unittest.TestCase):
         from sensor_msgs.msg import JointState
         from lockerbot_interfaces.action import ExecuteRobotStep
         from lockerbot_return_selection.ros_driver_transport import (
-            SERVICE_SUFFIXES, connect_doosan_backend, driver_service_types,
+            SERVICE_SUFFIXES, DIGITAL_OUTPUT_SUFFIXES, connect_doosan_backend, driver_service_types,
         )
         self.fixture = fixtures.ItemTransferTests()
         self.fixture.setUp()
@@ -178,16 +179,30 @@ class NativeRobotExecutorTests(unittest.TestCase):
         self.settings = replace(f.driver.settings, namespace=self.prefix + "/dsr",
             gripper_service=self.prefix + "/gripper", gripper_topic=self.prefix + "/joints",
             service_timeout_seconds=.5, poll_seconds=.005)
-        self.types = driver_service_types(gripper=True)
+        if digital:
+            onrobot = True
+        if onrobot:
+            self.settings = replace(self.settings, feedback_source="onrobot",
+                status_topic=self.prefix + "/status", open_width_mm=110., width_tolerance_mm=.5,
+                busy_index=None, grip_index=None, joint_name=None, open_joint_rad=None, joint_tolerance_rad=None)
+        if digital:
+            from test_control_box_gripper import digital_settings, FakeDigitalDevice
+            self.settings = digital_settings(self.settings, pulse_seconds=.02)
+            f.transport = FakeDigitalDevice(self.settings, f.fixture.clock)
+        self.status_bits_override = None
+        self.types = driver_service_types(gripper=not digital, digital_output=digital)
         self.dropped_key = None
         self.services = {}
         self.group = ReentrantCallbackGroup()
         for key, service_type in self.types.items():
             name = (self.settings.gripper_service if key == "gripper_command" else
-                    self.settings.namespace + "/" + SERVICE_SUFFIXES[key])
+                    self.settings.namespace + "/" + {**SERVICE_SUFFIXES, **DIGITAL_OUTPUT_SUFFIXES}[key])
             def callback(request, response, key=key):
                 fields = {field: getattr(request, field) for field in request.get_fields_and_field_types()}
                 value = f.transport.call(key, fields, 1.)
+                if onrobot and key == "gripper_command" and fields["command"] == "1100":
+                    f.transport.grip = False
+                    f.transport.joint = f.transport.settings.open_joint_rad
                 if self.dropped_key == key:
                     time.sleep(.7)  # Applied fake command; acknowledgement misses deadline.
                 for field, data in vars(value).items():
@@ -195,12 +210,23 @@ class NativeRobotExecutorTests(unittest.TestCase):
                 return response
             self.services[key] = self.fake_node.create_service(
                 service_type, name, callback, callback_group=self.group)
-        publisher = self.fake_node.create_publisher(JointState, self.settings.gripper_topic, 10)
+        if onrobot:
+            from onrobot_rg_msgs.msg import OnRobotRGInput
+            publisher = self.fake_node.create_publisher(OnRobotRGInput, self.settings.status_topic, 1)
+        else:
+            publisher = self.fake_node.create_publisher(JointState, self.settings.gripper_topic, 10)
         def publish_joint():
-            message = JointState()
-            message.name, message.position = [self.settings.joint_name], [float(f.transport.joint)]
+            if onrobot:
+                message = OnRobotRGInput()
+                message.gfof = 0
+                message.ggwd = message.gwdf = 200 if f.transport.grip else 1100
+                message.gsta = (int(f.transport.busy) | (int(f.transport.grip) << 1)
+                    if self.status_bits_override is None else self.status_bits_override)
+            else:
+                message = JointState()
+                message.name, message.position = [self.settings.joint_name], [float(f.transport.joint)]
             publisher.publish(message)
-        self.fake_node.create_timer(.005, publish_joint, callback_group=self.group)
+        self.joint_timer = self.fake_node.create_timer(.005, publish_joint, callback_group=self.group)
         # This explicit connection targets only our unique fake service namespace.
         backend = connect_doosan_backend(self.node, f.driver.teaching, f.driver.policy,
             self.settings, allow_real_robot=True, validate_path=f.path)
@@ -214,25 +240,32 @@ class NativeRobotExecutorTests(unittest.TestCase):
         self.addCleanup(lambda: self.server.destroy())
         self.client = ActionClient(self.client_node, ExecuteRobotStep, self.prefix + "/execute")
         self.addCleanup(self.client.destroy)
+        self.spin_errors = []
         self.start_spin()
         self.addCleanup(self.stop_spin)
         self.assertTrue(self.client.wait_for_server(timeout_sec=5.))
 
     def start_spin(self):
-        from rclpy.executors import MultiThreadedExecutor
-
-        self.spin = MultiThreadedExecutor(num_threads=6, context=self.context)
+        self.joint_timer.reset()
+        self.spin = create_draining_executor(num_threads=6, context=self.context)
         for node in (self.node, self.fake_node, self.client_node):
             self.spin.add_node(node)
-        self.thread = threading.Thread(target=self.spin.spin, daemon=True)
+        def spin():
+            try:
+                self.spin.spin()
+            except Exception as exc:
+                self.spin_errors.append(exc)
+        self.thread = threading.Thread(target=spin)
         self.thread.start()
 
     def stop_spin(self):
-        if not self.thread.is_alive():
-            return
-        self.spin.shutdown(timeout_sec=5.)
+        self.server.close_admission()
+        self.joint_timer.cancel()
+        if self.thread.is_alive():
+            self.assertTrue(self.spin.shutdown(timeout_sec=5.))
         self.thread.join(timeout=5.)
         self.assertFalse(self.thread.is_alive())
+        self.assertEqual([], self.spin_errors, "ROS 백그라운드 예외를 테스트 실패로 보고합니다.")
 
     def admit(self, goal):
         self.admission_calls += 1
@@ -270,7 +303,8 @@ class NativeRobotExecutorTests(unittest.TestCase):
         f.restart()
 
     def test_default_node_blocks_without_driver_clients(self):
-        node = create_robot_executor_node(context=self.context, action_name=self.prefix + "/disabled")
+        node = create_robot_executor_node(context=self.context, node_name="disabled_executor_test",
+                                          action_name=self.prefix + "/disabled")
         self.spin.add_node(node)
         client = type(self.client)(self.client_node, self.server._action_type, self.prefix + "/disabled")
         try:
@@ -283,9 +317,9 @@ class NativeRobotExecutorTests(unittest.TestCase):
             self.assertEqual([], list(node.clients))
             self.assertEqual([], self.fixture.transport.calls)
         finally:
+            node.robot_executor_server.close_admission()
             self.stop_spin()
             client.destroy()
-            self.spin.remove_node(node)
             node.robot_executor_server.destroy()
             node.destroy_node()
 
@@ -473,6 +507,25 @@ class NativeRobotExecutorTests(unittest.TestCase):
         self.assertFalse(self.wait_future(self.client.send_goal_async(self.goal())).accepted)
         self.assertEqual([], self.fixture.transport.calls)
 
+    def test_shutdown_admission_preserves_active_goal_and_rejects_early_destroy(self):
+        entered, proceed = threading.Event(), threading.Event()
+        original = self.fixture.executor.verify_placement
+        def block(*args):
+            entered.set()
+            if not proceed.wait(5.):raise TimeoutError("test synchronization timeout")
+            return original(*args)
+        self.fixture.executor.verify_placement = block
+        handle = self.wait_future(self.client.send_goal_async(self.goal()))
+        try:
+            self.assertTrue(entered.wait(5.))
+            with self.assertRaises(RuntimeError):
+                self.server.destroy()
+            self.assertFalse(self.wait_future(self.client.send_goal_async(self.goal())).accepted)
+        finally:
+            proceed.set()
+        self.assertTrue(self.wait_future(handle.get_result_async()).result.status.success)
+        self.assertEqual(6, self.fixture.transport.moves)
+
     def test_enabled_server_requires_executor_and_validator(self):
         for options in ({}, {"item_executor": self.fixture.executor}):
             with self.assertRaises(ValueError):
@@ -506,6 +559,12 @@ class NativeRobotExecutorTests(unittest.TestCase):
         self.assertEqual("SUCCESS", response.result.item_result.outcome)
 
     def test_installed_entrypoint_in_separate_process_remains_disabled(self):
+        self.check_installed_entrypoint(signal.SIGINT)
+
+    def test_installed_entrypoint_sigterm_drains_without_cleanup_errors(self):
+        self.check_installed_entrypoint(signal.SIGTERM)
+
+    def check_installed_entrypoint(self, stop_signal):
         from ament_index_python.packages import get_package_prefix, PackageNotFoundError
         try:
             prefix = Path(get_package_prefix("lockerbot_return_selection"))
@@ -527,10 +586,13 @@ class NativeRobotExecutorTests(unittest.TestCase):
         finally:
             self.stop_spin()
             client.destroy()
-            process.send_signal(signal.SIGINT)
+            process.send_signal(stop_signal)
+            process.send_signal(stop_signal)  # 반복 종료 요청도 context를 먼저 파괴하면 안 된다.
             try:
                 stdout, stderr = process.communicate(timeout=8.)
             except subprocess.TimeoutExpired:
                 process.kill()
                 stdout, stderr = process.communicate()
             self.assertEqual(0, process.returncode, stdout + stderr)
+            for marker in ("InvalidHandle", "The following exception was never retrieved", "Exception in thread"):
+                self.assertNotIn(marker, stderr, stdout + stderr)

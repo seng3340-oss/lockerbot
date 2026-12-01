@@ -5,3 +5,11 @@ transfer_runs/
 capture_sessions/
 *.sqlite3
 *.sqlite3-*
+cv_realsense_test/assets/
+cv_realsense_test/output/
+terminal_runtime/output/
+drawer_teaching/output/
+station_briefing/
+reviews/*
+!reviews/cv_session_validation.json
+SAFETY_BRANCH_COMPARISON.md

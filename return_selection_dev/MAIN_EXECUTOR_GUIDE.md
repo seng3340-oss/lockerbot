@@ -93,13 +93,13 @@ steps = (
 ## 직접 확인
 
 ```bash
-cd "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/return_selection_dev"
+cd ~/lockerbot/return_selection_dev
 pwd -P
 
 # 외출: 차키 반환, 출입증 유지
 python3 main_executor_demo.py --scenario go_out
 
-# 퇴근: 차키 + 출입증 반환
+# 퇴근: 1층 차키 + 상단 카드 홀더의 출입증 반환(2층 서랍 개폐 없음)
 python3 main_executor_demo.py --scenario check_out
 
 # 트레이의 이어폰을 2층에 수납
@@ -142,7 +142,7 @@ JSON의 `user`, `items`, 각 시나리오의 `include_item_ids`, `preferred_leve
 
 이번 검증은 새 메인 흐름 29개를 포함한 전체 406개 테스트 통과입니다. 10개 CLI 시나리오에서도 재시작 재접수와 기록 재시도의 추가 이동은 모두 0회였습니다.
 샌드박스에서 DDS 소켓이 차단되어 최초 ROS 통신 검증 1건이 실패했고, localhost 가짜 통신이 허용된 환경에서 전체를 다시 실행해 통과했습니다.
-통과한 실행의 종료 시 기존 ROS 테스트에서 rclpy 객체 정리 경고 1건이 출력되었으며 unittest 종료 코드는 0입니다. 실제 장비는 접속하거나 움직이지 않았습니다.
+당시 실행 종료에서 rclpy 객체 정리 경고가 출력됐습니다. 이후 콜백과 내부 알림 객체의 해제 순서 경합을 재현해 보완했으며, 추가 회귀 검증과 종료 계약은 [ROS_SHUTDOWN_GUIDE.md](ROS_SHUTDOWN_GUIDE.md)에 정리했습니다. 실제 장비는 접속하거나 움직이지 않았습니다.
 
 작업 순서를 바꾸려면 세 업무의 `steps` 목록과 `_do_*`를 우선 검토하면 됩니다.
 물품 수색 순서는 `_find_item()`, 실제 동작 호출은 `_open_drawer`부터 `_transfer`까지 모여 있습니다.

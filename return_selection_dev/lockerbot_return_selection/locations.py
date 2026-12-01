@@ -3,6 +3,11 @@
 import re
 
 
+def is_card_holder(location):
+    """An employee card slot on top of the locker, never a drawer level."""
+    return isinstance(location, str) and re.fullmatch(r"badge-slot:[A-Za-z0-9_-]+", location) is not None
+
+
 def drawer_location(drawer_id, level):
     if not isinstance(drawer_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", drawer_id):
         raise ValueError("서랍 ID는 영문·숫자·밑줄·하이픈으로 지정하세요.")

@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "enabled": false,
-  "namespace": "/dsr01",
+  "namespace": "/dsr01/dsr_controller2",
   "frames": {
     "base_frame": null,
     "tcp_frame": null,
-    "controller_tcp_name": null,
+    "controller_tcp_name": "grip",
     "base_is_dr_base": false
   },
   "motion": {
@@ -21,17 +21,26 @@
   "gripper": {
     "enabled": false,
     "service": "/onrobot/sendCommand",
-    "joint_state_topic": "/gripper_joint_states",
+    "joint_state_topic": "/dsr01/gripper_joint_states",
     "joint_name": null,
     "open_joint_rad": null,
     "joint_tolerance_rad": null,
-    "close_command": null,
+    "close_command": "150",
     "force_limit_confirmed": false,
-    "feedback_source": "tool",
+    "feedback_source": "onrobot",
     "busy_index": null,
     "grip_index": null,
     "busy_active_value": 1,
     "grip_active_value": 1,
-    "feedback_max_age_seconds": 0.5
+    "feedback_max_age_seconds": 0.5,
+    "status_topic": "/onrobot/status",
+    "open_width_mm": 80.0,
+    "width_tolerance_mm": null,
+    "command_source": "control_box_do",
+    "open_do": 2,
+    "close_do": 1,
+    "pulse_seconds": 0.5,
+    "digital_profile_confirmed": false,
+    "digital_close_command": "150"
   }
 }

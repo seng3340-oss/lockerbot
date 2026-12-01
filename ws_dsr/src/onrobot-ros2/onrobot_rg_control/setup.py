@@ -14,7 +14,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob(os.path.join('launch', '*launch.[pxy][yma]*')))
     ],
-    install_requires=['setuptools', 'pymodbus>=3.6,<3.10'],
+    install_requires=['setuptools', 'pymodbus==3.16.2'],
     zip_safe=True,
     maintainer='Makány András',
     maintainer_email='andras.makany@uni-obuda.hu',

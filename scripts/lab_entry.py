@@ -1,0 +1,1320 @@
+"""One on-site Lockerbot check-in or return, using the trained local models."""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from uuid import uuid4
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TRACKER = Path.home() / "card_tcp_tracking_test"
+VOICE = Path.home() / "협동2_단위_테스트/WakeupWord_STT_LLM"
+BUNDLE = Path.home() / "Desktop/color_card_test_team_bundle/tools/color_card_test"
+FACE_MODELS = ROOT / "training/face_recognition_test/models"
+CARD_WEIGHTS = ROOT / "training/card_train/runs/segment/team_card/weights/best.pt"
+ITEM_WEIGHTS = ROOT / "training/object_train/runs/segment/dummy_object/weights/best.pt"
+DIALOG = None  # lab_dialog.Dialog while a voice conversation is active (main() sets it)
+ITEMS = ("candy_can", "car_key", "ear_phone_case", "lip_balm")
+SAFE = [-50.75, 5.41, 75.59, -2.23, 97.93, -48.84]
+DRAWERS = {
+    1: (
+        [-66.92, 25.95, 92.85, -24.86, 73.41, 30.85],
+        [-52.69, 36.07, 76.46, -20.53, 84.16, 40.44],
+        [-52.69, 36.0, 76.35, -20.52, 84.33, 40.38],
+    ),
+    2: (
+        [-66.93, 21.68, 86.09, -23.93, 83.45, 26.2],
+        [-52.7, 32.66, 69.29, -20.48, 94.08, 36.73],
+        [-52.7, 32.53, 68.83, -20.5, 94.62, 36.52],
+    ),
+}
+WRIST_MARGIN_DEG = 8.  # v5와 같은 손목 여유
+MAX_CARD_APPROACH_TURN_DEG = 140.  # 카드 접근 MoveJ에서 허용하는 최대 관절 회전
+CARD_FINAL_JOINT_SPEED_DEG_S = 12.  # 카드 진입·인출 관절 이동 속도
+# 서랍 중앙(교시점) 기준 칸 위치(BASE mm). X는 서랍이 열리는 방향, Y는 서랍 폭 방향. 물품 수에 따라 겹치지 않게 나눈다.
+DRAWER_SLOT_OFFSETS = {
+    1: ((0., 0.),),
+    2: ((0., -35.), (0., 35.)),
+    3: ((-35., -35.), (-35., 35.), (35., 0.)),
+    4: ((-35., -35.), (-35., 35.), (35., -35.), (35., 35.)),
+}
+ITEM_OPENING_MARGIN_MM = 22.  # 물품 폭에 더하는 RG2 벌림 여유(좌우 합계)
+RG2_MAX_OPENING_MM = 110.
+ITEM_GRASP_DEPTH_MIN_MM = 12.  # 윗면에서 내려가 잡는 깊이 범위(높이의 절반을 이 안으로 제한)
+ITEM_GRASP_DEPTH_MAX_MM = 30.
+ITEM_EXTRA_GRASP_DEPTH_MM = 15.
+ITEM_TABLE_CLEARANCE_MM = 6.  # 손끝이 테이블 위 이 높이 아래로 내려가지 않음
+NEIGHBOR_WARNING_MM = 60.  # 물품 중심 간 거리가 이보다 가까우면 경고
+CARD_REACH_MM = 25.  # 손끝(grip TCP)을 J6 쪽으로 짧게 본 것과 같게, 카드 쪽으로 더 깊이 들어가는 거리
+CARD_MIN_HEIGHT_ABOVE_TABLE_MM = 25.
+CARD_PRESENT_SECONDS = 3.  # 카드를 기울여 고정할 시간(v5 카운트다운)
+TRAY_POINTS = ("tray_scan", "tray_pick_axis", "tray_corner_a", "tray_corner_b")
+CARD_POINTS = ("card_drop_above", "card_drop_release")
+DRAWER_POINTS = ("drawer_center_above", "drawer_center_place")
+TEACH_POINTS = CARD_POINTS + TRAY_POINTS + DRAWER_POINTS
+MODEL_ANCHOR_LEVEL = 2  # cabinet_positions()/REFERENCE_UPPER_GRIP 이 2층 닫힌 손잡이 기준
+DRAWER_VIEW_POINTS = ("drawer_view_1", "drawer_view_2")  # 열린 서랍 안쪽 관측 자세(--teach-floor 가 사용)
+SPACE_FILE = Path.home() / ".config/lockerbot/lab-drawer-space.json"
+PLACE_GAP_MM = 4.  # 놓을 때 물품 바닥과 서랍 바닥 사이 간격
+PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
+DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
+
+
+def configure_imports():
+    sys.path[:0] = [str(TRACKER), str(BUNDLE), str(ROOT / "return_selection_dev"),
+                    str(ROOT / "ws_cobot2/src/lockerbot_storage")]
+
+
+def announce(text):
+    if DIALOG is not None:
+        DIALOG.say(text)
+        return
+    print(text, flush=True)
+    try:
+        subprocess.run(["spd-say", "-w", "-l", "ko", text], timeout=8, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def voice_worker():
+    sys.path.insert(0, str(VOICE))
+    import numpy as np
+    import sounddevice
+    from openwakeword.model import Model
+    from voice_input import FRAME_BYTES, WAKE_MODEL
+
+    wake = Model(wakeword_models=[str(WAKE_MODEL)], inference_framework="tflite")
+    device = os.environ.get("VOICE_MIC_DEVICE")
+    if device is not None and device.isdecimal():
+        device = int(device)
+    print("[마이크] Hello ROKEY 대기", file=sys.stderr)
+    with sounddevice.RawInputStream(samplerate=16000, channels=1, dtype="int16", device=device,
+                                    blocksize=FRAME_BYTES // 2) as stream:
+        while True:
+            raw, overflow = stream.read(FRAME_BYTES // 2)
+            if overflow:
+                wake.reset()
+                continue
+            scores = wake.predict(np.frombuffer(raw, dtype="<i2"))
+            if scores[WAKE_MODEL.stem] > 0.3:
+                print("LOCKERBOT_WAKE=1", flush=True)
+                return
+
+
+def listen_for_wake_word(timeout):
+    python = VOICE / ".venv/bin/python"
+    try:
+        result = subprocess.run([str(python), "-u", str(Path(__file__).resolve()), "--voice-worker", "wake"],
+                                stdout=subprocess.PIPE, check=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Hello ROKEY 호출을 기다리는 시간이 지났습니다.") from exc
+    if "LOCKERBOT_WAKE=1" not in result.stdout.splitlines():
+        raise RuntimeError("호출어 결과를 읽지 못했습니다.")
+
+
+def speech_task(transcript):
+    line = re.sub(r"[^가-힣]", "", transcript)
+    if any(word in line for word in ("안했", "안해", "아니", "않", "할까", "했어야")):
+        return None
+    arrival = "출근" in line
+    reentry = any(word in line for word in ("복귀", "돌아왔", "돌아와", "외출갔다왔"))
+    if arrival == reentry or "퇴근" in line:
+        return None
+    return "CHECK_IN" if arrival else "RETURN"
+
+
+def read_task():
+    text = input("[용건 입력] 출근 / 복귀: ").strip()
+    task = speech_task(text)
+    if task is None:
+        raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
+    print(f"[터미널 입력] {text!r} → {task}", flush=True)
+    return task
+
+
+def consent(transcript):
+    line = re.sub(r"[^가-힣]", "", transcript)
+    return bool(re.fullmatch(r"(?:(?:네|예|응|어|그래|좋아)(?:요)?)(?:가져가(?:세요|도돼(?:요)?)?)?"
+                             r"|가져가(?:세요|도돼(?:요)?)", line))
+
+
+def identify_user(face, args):
+    """Face-database name -> user id. An unknown face is only accepted in the explicit test mode."""
+    if face not in (None, "Unknown"):
+        return face
+    if face == "Unknown" and args.test_unknown_face:
+        print(f"[교육장 테스트] 등록되지 않은 얼굴을 {args.test_user} 로 처리합니다.", flush=True)
+        return args.test_user
+    raise RuntimeError(f"등록된 얼굴이 아닙니다. 관측: {face!r}")
+
+
+def new_dialog(args):
+    import lab_dialog
+
+    return lab_dialog.Dialog(VOICE, speak=not args.no_voice, typed=args.typed_input)
+
+
+UNSUPPORTED_TASK_TEXT = {
+    "GO_OUT": "외출", "CHECK_OUT": "퇴근", "RETURN": "물품 반환", "NEED": "물품 반환",
+}
+
+
+def operator(prompt):
+    """Log each step without waiting for a confirmation keystroke."""
+    print(f"[자동 진행] {prompt}", flush=True)
+
+
+def load_teaching(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def model_teaching(robot, card_view, calibration, level=MODEL_ANCHOR_LEVEL, *, include_drawer_center=True):
+    # 카드 상판·테이블 모델은 항상 2층 닫힌 손잡이(REFERENCE_UPPER_GRIP)에 맞춘 값이다. 물품 층 우선순위(--level)와 무관하다.
+    if level != MODEL_ANCHOR_LEVEL:
+        raise ValueError("모델 좌표의 기준 손잡이는 2층입니다.")
+    from lab_model_layout import TABLE_CENTER, cabinet_positions, camera_centered_pose
+
+    current, solution = robot.tcp()
+    joints = robot.request("joints").pos
+    flange = robot.flange()
+    robot.validate_view_target(joints, current)
+    closed_handle = robot.request("view_fk", pos=DRAWERS[level][0], ref=0).conv_posx
+    if len(closed_handle) != 6 or not all(math.isfinite(value) for value in closed_handle):
+        raise RuntimeError("2층 닫힌 손잡이의 순기구학 값을 읽지 못했습니다.")
+    teaching = cabinet_positions(closed_handle)
+    for distance in (420., 380., 460., 340., 500.):
+        try:
+            pose = camera_centered_pose(TABLE_CENTER, card_view, current, flange, calibration, distance)
+            target = robot.camera_target_joints(pose, joints, solution)
+        except (ValueError, RuntimeError):
+            continue
+        teaching["tray_scan"] = {"tcp": pose, "joints": target.tolist()}
+        break
+    else:
+        raise RuntimeError("카드 관측 방향을 유지하며 테이블 중앙을 볼 수 있는 IK 자세가 없습니다.")
+    for name in (*CARD_POINTS, *(DRAWER_POINTS if include_drawer_center else ())):
+        pose = teaching[name]["tcp"]
+        target = robot.camera_target_joints(pose, joints, solution)
+        teaching[name]["joints"] = target.tolist()
+    print(f"[모델 기준 · BASE mm] 2층 닫힌 손잡이 FK: {list(closed_handle)[:3]}", flush=True)
+    for name in ("tray_scan", "card_drop_release", *(("drawer_center_place",) if include_drawer_center else ())):
+        print(f"[모델 기준 · 확인 필요] {name}: {[round(v, 1) for v in teaching[name]['tcp']]}", flush=True)
+    return teaching
+
+
+def require_vertical_teaching(teaching, names, *, level=None):
+    from scipy.spatial.transform import Rotation
+
+    poses = []
+    for name in names:
+        point = teaching.get(name, {})
+        if not point or (level is not None and point.get("level") != level):
+            raise RuntimeError(f"{name} 교시 자세가 없습니다. --teach {name}으로 저장하세요.")
+        pose = point.get("tcp", [])
+        if len(pose) != 6 or any(not math.isfinite(value) for value in pose):
+            raise RuntimeError(f"{name}의 grip 자세에는 유한한 값 6개가 필요합니다.")
+        poses.append(pose)
+    above, release = poses
+    orientation_above, orientation_release = Rotation.from_euler(
+        "ZYZ", [above[3:], release[3:]], degrees=True)
+    if (math.dist(above[:2], release[:2]) > 3. or above[2] - release[2] < 10.
+            or math.degrees((orientation_above.inv() * orientation_release).magnitude()) > 2.):
+        raise RuntimeError(f"{names[0]}와 {names[1]}의 수직 경로를 다시 교시하세요. "
+                           "같은 XY·그리퍼 방향에서 접근점을 10 mm 이상 높게 잡으세요.")
+    if level is not None and orientation_release.apply([0., 0., 1.])[2] > -0.98:
+        raise RuntimeError("서랍 중앙 적치 자세는 그리퍼가 아래로 향하도록 교시하세요.")
+    return above, release
+
+
+def scan_with_retries(vision, robot, calibration, attempts=4):
+    """이동 직후에는 깊이 영상이 불안정할 수 있어, 잠시 안정시킨 뒤 일시적 실패만 다시 시도한다."""
+    from lab_entry_vision import LabVisionError, LabVisionTimeout
+
+    time.sleep(1.5)  # 도착 직후 자동 노출·깊이 안정화
+    for attempt in range(1, attempts + 1):
+        try:
+            return vision.scan_items(robot, calibration)
+        except (LabVisionError, LabVisionTimeout) as error:
+            if attempt == attempts:
+                raise
+            print(f"[스캔 재시도 {attempt}/{attempts - 1}] {error}", flush=True)
+            time.sleep(1.)
+
+
+def face_settings(args):
+    insight = args.face_models / "face_db_insightface.npz"
+    backend = "insightface" if insight.is_file() else "sface"
+    return {"db": args.face_models / f"face_db_{backend}.npz", "model_dir": args.face_models,
+            "backend": backend, "empty_db": args.test_unknown_face, "cpu": True}
+
+
+def teach_point(args):
+    from track_card import Robot
+    from dsr_msgs2.srv import GetCurrentPosj, GetCurrentTcp, GetRobotState
+
+    robot = Robot(args.prefix, allow_motion=False)
+    try:
+        for key, service, suffix in (
+            ("tcp_name", GetCurrentTcp, "tcp/get_current_tcp"),
+            ("state", GetRobotState, "system/get_robot_state"),
+            ("joints", GetCurrentPosj, "aux_control/get_current_posj"),
+        ):
+            client = robot.node.create_client(service, f"{args.prefix}/{suffix}")
+            if not client.wait_for_service(timeout_sec=3):
+                raise RuntimeError(f"상태 조회 서비스 없음: {client.srv_name}")
+            robot.client[key] = client, service
+        if robot.request("tcp_name").info != "grip" or robot.request("state").robot_state != 1:
+            raise RuntimeError("펜던트에서 grip TCP를 활성화하고 직접교시를 해제한 대기 상태로 두세요.")
+        level = int(args.teach[-1]) if args.teach in DRAWER_VIEW_POINTS else args.level
+        save_teach_point(robot, args.teaching, args.teach, level)
+    finally:
+        robot.close()
+
+
+def save_teach_point(robot, path, name, level):
+    pose, _ = robot.tcp()
+    points = load_teaching(path)
+    points[name] = {"tcp": pose, "joints": list(robot.request("joints").pos)}
+    if name.startswith("drawer_"):
+        points[name]["level"] = level
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(points, indent=2) + "\n")
+    temporary.replace(path)
+    print(f"[교시 저장] {name}: {pose} → {path}", flush=True)
+
+
+def open_robot(args):
+    """HandoverRobot with the same start checks as run(): standby, grip TCP, flange axes."""
+    from track_card import angular_error
+    from track_card_v5 import HandoverRobot
+
+    robot = HandoverRobot(args.prefix)
+    try:
+        robot.require_standby()
+        if robot.request("tcp_name").info != "grip":
+            raise RuntimeError("활성 TCP를 펜던트에서 grip으로 지정해 주세요.")
+        current, _ = robot.tcp()
+        if angular_error(robot.flange(), current) > 2.:
+            raise RuntimeError("활성 grip TCP의 회전축이 저장된 v5 조건과 다릅니다.")
+    except BaseException:
+        robot.close()
+        raise
+    return robot
+
+
+def drawer_view_pose(teaching, level):
+    """Taught open-drawer observation pose (from --teach drawer_view_<층>) or a guidance error."""
+    import numpy as np
+
+    entry = teaching.get(f"drawer_view_{level}")
+    command = f"bash scripts/run_lockerbot_lab.sh --teach drawer_view_{level}"
+    if not entry or entry.get("level") != level:
+        raise RuntimeError(f"{level}층 서랍 관측 자세가 교시되지 않았습니다. 서랍을 연 뒤 안쪽이 보이도록 팔을 직접교시하고 "
+                           f"교시를 해제한 다음  {command}  를 실행하세요(서랍 열기: --drawer-cycle open --level {level} --drawer-io controller).")
+    for key in ("tcp", "joints"):
+        values = np.asarray(entry.get(key, ()), dtype=float)
+        if values.shape != (6,) or not np.isfinite(values).all():
+            raise RuntimeError(f"{level}층 관측 자세의 {key} 값이 올바르지 않습니다. {command} 로 다시 교시하세요.")
+    return entry
+
+
+def teach_floor(args):
+    """Open each drawer, go to its taught observation pose and record four clicked floor corners."""
+    import lab_drawer_space as space
+
+    levels = (args.floor_level,) if args.floor_level else space.LEVELS
+    teaching = load_teaching(args.teaching)
+    views = {level: drawer_view_pose(teaching, level) for level in levels}  # 팔을 움직이기 전에 모두 확인
+    from lab_entry_vision import FloorTeachAborted, LabVision
+    from track_card import load_calibration
+
+    calibration = load_calibration(args.calibration)
+    robot = None
+    vision = LabVision(face_settings(args), args.card_weights, args.item_weights, load_face=False,
+                       colors_path=TRACKER / "colors.json", preview=False)
+    try:
+        robot = open_robot(args)
+        motion = LabMotion(robot, teaching, args.drawer_io)
+        for level in levels:
+            print(f"[바닥 교시] {level}층: 서랍을 열고 교시한 관측 자세로 이동합니다.", flush=True)
+            motion.drawer(level, True)
+            motion.joint(f"{level}층 서랍 관측 자세", views[level]["joints"])
+            time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
+            print("[바닥 교시] 영상에서 바닥 모서리 네 점을 둘레 순서대로 클릭하세요. 클릭은 좌표 기록만 하고 팔은 움직이지 않습니다.", flush=True)
+            try:
+                result = vision.pick_floor_corners(robot, calibration, level)
+            except FloorTeachAborted as error:
+                print(f"[바닥 교시] {error} 서랍을 닫습니다.", flush=True)
+                motion.drawer(level, False)
+                raise
+            record = space.floor_record(level, result["corners"], result["pixels"], result["flange"],
+                                        views[level]["joints"], views[level]["tcp"], result["image_size"], args.calibration)
+            space.save_floor(args.space_file, record)
+            print(f"[바닥 교시 저장] {level}층 평면 오차 {record['plane']['rms_mm']:.1f} mm, 바닥 z {record['floor_z_mm']:.1f} mm "
+                  f"→ {args.space_file}", flush=True)
+            motion.drawer(level, False)
+        print("[바닥 교시] 완료. 이제 --execute --drawer-plan 으로 전체 흐름을 시험할 수 있습니다.", flush=True)
+    finally:
+        vision.close()
+        if robot is not None:
+            robot.close()
+
+
+def drawer_cycle(args):
+    """Open or close one drawer with the proven drawer routine (for teaching the observation pose)."""
+    robot = open_robot(args)
+    try:
+        LabMotion(robot, load_teaching(args.teaching), args.drawer_io).drawer(args.level, args.drawer_cycle == "open")
+        print(f"[서랍] {args.level}층 {'열기' if args.drawer_cycle == 'open' else '닫기'} 완료.", flush=True)
+    finally:
+        robot.close()
+
+
+def confirm_drawer_view(robot, path, level, read_choice):
+    previous_mode = None
+    while True:
+        choice = read_choice(f"[{level}층] 바닥 모서리 네 곳이 보이면 YES, 자세를 조정하려면 NO, 종료는 Q: ")
+        if choice == "Q":
+            raise RuntimeError("관측 자세 확인을 취소했습니다. 열린 서랍과 펜던트 모드를 확인하세요.")
+        if choice == "NO":
+            if previous_mode is None:
+                from dsr_msgs2.srv import GetRobotMode
+
+                robot.require_standby()
+                if "view_mode" not in robot.client:
+                    path_prefix = robot.client["manual"][0].srv_name.rsplit("/", 1)[0]
+                    client = robot.node.create_client(GetRobotMode, f"{path_prefix}/get_robot_mode")
+                    if not client.wait_for_service(timeout_sec=3):
+                        raise RuntimeError("현재 로봇 모드를 조회할 수 없습니다.")
+                    robot.client["view_mode"] = client, GetRobotMode
+                previous_mode = robot.request("view_mode").robot_mode
+                if previous_mode not in (0, 1):
+                    raise RuntimeError(f"관측 자세를 조정할 수 없는 로봇 모드입니다: {previous_mode}")
+                robot.request("manual", robot_mode=0)
+            print("[직접교시] 펜던트/콕핏의 직접교시 버튼을 사용해 자세를 조정하세요. "
+                  "버튼을 놓고 손을 뺀 뒤 화면을 확인하고 YES를 입력하세요.", flush=True)
+            continue
+        if choice != "YES":
+            continue
+        state = robot.request("state").robot_state
+        if state == 4:
+            print("[직접교시] 버튼을 놓고 로봇이 정지한 뒤 다시 YES를 입력하세요.", flush=True)
+            continue
+        robot.require_standby()
+        if robot.request("tcp_name").info != "grip":
+            raise RuntimeError("grip TCP를 선택한 뒤 다시 시작하세요.")
+        if previous_mode == 1:
+            robot.request("manual", robot_mode=previous_mode)
+            robot.require_standby()
+        save_teach_point(robot, path, f"drawer_view_{level}", level)
+        return
+
+
+def review_drawer_views(args):
+    import select
+
+    import cv2
+    from card_vision import RealSenseSource
+    from lab_entry_vision import CAMERA_SIZE
+    from lab_model_layout import cabinet_positions
+    from track_card_v4 import stop_if_needed
+
+    if not sys.stdin.isatty():
+        raise RuntimeError("YES/NO를 입력할 수 있는 터미널에서 실행하세요.")
+    if not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        raise RuntimeError("RealSense 미리보기를 열 수 있는 데스크톱 터미널에서 실행하세요.")
+    levels = (args.floor_level,) if args.floor_level else (1, 2)
+    robot = open_robot(args)
+    camera = None
+    window = "Lockerbot - Drawer view"
+    window_open = False
+    try:
+        motion = LabMotion(robot, {}, args.drawer_io)
+        handle = robot.request("view_fk", pos=DRAWERS[MODEL_ANCHOR_LEVEL][0], ref=0).conv_posx
+        if len(handle) != 6 or not all(math.isfinite(value) for value in handle):
+            raise RuntimeError("2층 닫힌 손잡이의 순기구학 값을 읽지 못했습니다.")
+        target = cabinet_positions(handle)["drawer_center_above"]["tcp"]
+        camera = RealSenseSource(width=CAMERA_SIZE[0], height=CAMERA_SIZE[1])
+        cv2.namedWindow(window)
+        window_open = True
+        for level in levels:
+            print(f"[{level}층] 기존 서랍 위 테스트 목표(grip TCP): {[round(v, 1) for v in target]}", flush=True)
+            if input(f"[{level}층] 서랍이 닫혀 있고 이동 경로가 비었으면 YES: ").strip().upper() != "YES":
+                return
+            motion.drawer(level, True)
+            current, _ = robot.tcp()
+            robot.move_camera_view(current, target)
+
+            def read_choice(prompt):
+                print(prompt, end="", flush=True)
+                while True:
+                    frame, _ = camera.read()
+                    if frame is not None:
+                        cv2.putText(frame, f"Drawer {level} / answer in terminal", (16, 30),
+                                    cv2.FONT_HERSHEY_SIMPLEX, .7, (255, 255, 255), 2)
+                        cv2.imshow(window, frame)
+                    cv2.waitKey(1)
+                    if select.select([sys.stdin], [], [], 0)[0]:
+                        return input().strip().upper()
+
+            confirm_drawer_view(robot, args.teaching, level, read_choice)
+            if input(f"[{level}층] 손을 뺐고 서랍을 닫는 경로가 비었으면 YES: ").strip().upper() != "YES":
+                print(f"[{level}층] 서랍을 열린 상태로 둡니다.", flush=True)
+                return
+            motion.drawer(level, False)
+        print("[관측 자세 교시] 완료. --teach-floor로 바닥 모서리를 기록하세요.", flush=True)
+    except (RuntimeError, KeyboardInterrupt, EOFError):
+        print("[관측 중단] 서랍은 자동 복귀하지 않습니다. 열린 서랍과 펜던트 모드를 확인하세요.", flush=True)
+        stop_if_needed(robot)
+        raise
+    finally:
+        try:
+            try:
+                if window_open:
+                    cv2.destroyWindow(window)
+            finally:
+                if camera is not None:
+                    camera.release()
+        finally:
+            robot.close()
+
+
+def tcp_for_contact(point, angles, correction):
+    from scipy.spatial.transform import Rotation
+
+    axis = Rotation.from_euler("ZYZ", angles, degrees=True).apply([0., 0., 1.])
+    return [*(float(value - correction * direction) for value, direction in zip(point, axis)), *angles]
+
+
+def item_grasp_depth(top_z, table_z, correction):
+    height = top_z - table_z
+    base_depth = max(-correction, min(max(height / 2., ITEM_GRASP_DEPTH_MIN_MM), ITEM_GRASP_DEPTH_MAX_MM))
+    return max(0., min(base_depth + ITEM_EXTRA_GRASP_DEPTH_MM, height - ITEM_TABLE_CLEARANCE_MM))
+
+
+def item_grasp_angles(short_axis_deg, taught_angles):
+    """Point tool Z down and align its closing X axis with the BASE short axis."""
+    if short_axis_deg is None:
+        return taught_angles
+    from scipy.spatial.transform import Rotation
+
+    x, y, _ = Rotation.from_euler("ZYZ", taught_angles, degrees=True).apply([1., 0., 0.])
+    reference = math.degrees(math.atan2(y, x))
+    # Both signs of the closing axis grip identically. Use the nearer sign.
+    closing = reference + math.remainder(short_axis_deg - reference, 180.)
+    return [math.remainder(closing - 180., 360.), 180., 0.]
+
+
+class LabMotion:
+    card_reach_mm = CARD_REACH_MM
+    card_entry = "movej"
+
+    def __init__(self, robot, teaching, drawer_io):
+        self.robot, self.teaching, self.drawer_io = robot, teaching, drawer_io
+        if drawer_io == "controller":
+            from dsr_msgs2.srv import SetCtrlBoxDigitalOutput
+            service, suffix = SetCtrlBoxDigitalOutput, "set_ctrl_box_digital_output"
+        else:
+            from dsr_msgs2.srv import SetToolDigitalOutput
+            service, suffix = SetToolDigitalOutput, "set_tool_digital_output"
+        path = robot.client["state"][0].srv_name.removesuffix("/system/get_robot_state")
+        client = robot.node.create_client(service, f"{path}/io/{suffix}")
+        if not client.wait_for_service(timeout_sec=3):
+            raise RuntimeError(f"서랍 그리퍼 출력 서비스 없음: {client.srv_name}")
+        robot.client["drawer_out"] = client, service
+
+    def joint(self, label, target):
+        from track_card_v5 import view_joint_angles
+
+        self.robot.require_standby()
+        target = view_joint_angles(target).tolist()
+        print(f"[MoveJ] {label} {target}", flush=True)
+        self.robot.request("view_movej", timeout=65., pos=target, vel=18., acc=22., mode=0, sync_type=0)
+        self.robot.require_standby()
+        actual = self.robot.request("joints").pos
+        if max(abs(math.remainder(a - b, 360.)) for a, b in zip(actual, target)) > 2.:
+            raise RuntimeError(f"{label}: 관절 도착 불일치")
+
+    def taught(self, name):
+        self.joint(name, self.teaching[name]["joints"])
+
+    def line(self, target, *, speed=35.):
+        from track_card_v4 import verify_move_arrival
+
+        start, _ = self.robot.tcp()
+        if not self.robot.check_segments(start, (target,), time.monotonic() + 12.):
+            raise RuntimeError("직선 이동 전 역기구학 검사 시간이 지났습니다.")
+        self.robot.move(target, speed_mm_s=speed)
+        verify_move_arrival(self.robot, target)
+
+    def pulse(self, pin):
+        self.robot.require_standby()
+        self.robot.request("drawer_out", index=pin, value=1)
+        try:
+            time.sleep(1.)
+        finally:
+            self.robot.request("drawer_out", index=pin, value=0)
+        time.sleep(1.)
+
+    def drawer(self, level, opening):
+        closed_grasp, open_grasp, lift = DRAWERS[level]
+        self.joint("서랍 Safe Point", SAFE)
+        self.joint("서랍 손잡이 교시 자세", closed_grasp if opening else open_grasp)
+        self.pulse(1)
+        operator(f"{level}층 손잡이가 확실히 파지됐고 이동 경로가 비어 있습니다.")
+        if not opening:
+            self.joint("서랍 닫기 전 UP", lift)
+        start, _ = self.robot.tcp()
+        delta = 155. if opening else -155.
+        self.line([start[0] + delta, *start[1:]])
+        self.pulse(2)
+        self.joint("서랍 Safe Point", SAFE)
+
+    def choose_card_route(self, tracker, view, plan, correction):
+        """과회전·테이블 접촉 없는 카드 접근 자세를 고른다. 이동 명령은 보내지 않는다.
+
+        RG2는 접근축 기준 180° 대칭이라 손가락 앞뒤를 바꾼 자세도 같은 집기다. 두 방향의
+        MoveJ 목표 관절을 비교해 회전이 작고 팔·그리퍼가 테이블에서 충분히 뜬 쪽을 쓴다.
+        """
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        from lab_arm_clearance import path_problem
+
+        poses = (plan.pre_grasp, plan.grasp, plan.lift)
+        flipped_rotation = Rotation.from_euler("ZYZ", poses[1][3:], degrees=True) * Rotation.from_euler("z", 180, degrees=True)
+        flipped_angles = flipped_rotation.as_euler("ZYZ", degrees=True).tolist()
+        candidates = (("기본 손가락 방향", poses),
+                      ("손가락 앞뒤 반대", [[*pose[:3], *flipped_angles] for pose in poses]))
+        joints = np.asarray(tracker.request("joints").pos, dtype=float)
+        _, solution = tracker.tcp()
+        best, reasons = None, []
+        for label, candidate in candidates:
+            corrected = [tcp_for_contact(pose[:3], pose[3:], correction) for pose in candidate]
+            targets = []
+            try:
+                targets.append(np.asarray(tracker.camera_target_joints(corrected[0], joints, solution), dtype=float))
+            except RuntimeError as error:  # PathRejected 포함
+                reasons.append(f"{label}: {error}")
+            # 컨트롤러가 알려 주는 다른 IK 구성도 비교한다(어깨·팔꿈치는 크게 바꾸지 않는 해만).
+            for sol_space in range(8):
+                try:
+                    answer = tracker.request("ik", pos=corrected[0], sol_space=sol_space, ref=0)
+                    angles = np.asarray(answer.conv_posj, dtype=float).copy() if answer is not None else None
+                except (RuntimeError, AttributeError, TypeError, ValueError):
+                    continue
+                if angles is None or angles.shape != (6,) or not np.isfinite(angles).all():
+                    continue
+                for axis in (3, 5):  # J4·J6는 현재 각도와 이어지는 등가 각으로 맞춘다
+                    angles[axis] = joints[axis] + math.remainder(angles[axis] - joints[axis], 360.)
+                if np.any(np.abs(angles) > [360., 360., 150., 360., 360., 360.]):
+                    continue
+                if np.max(np.abs(angles[:3] - joints[:3])) > 60.:
+                    continue
+                try:
+                    tracker.validate_view_target(angles, corrected[0])
+                except RuntimeError:
+                    continue
+                targets.append(angles)
+            for target in targets:
+                turn = float(np.max(np.abs(target - joints)))
+                problem = path_problem(joints, target)
+                if turn > MAX_CARD_APPROACH_TURN_DEG:
+                    problem = problem or f"관절 최대 회전 {turn:.0f}°가 권장 {MAX_CARD_APPROACH_TURN_DEG:.0f}°보다 큽니다"
+                if problem:
+                    reasons.append(f"{label}: {problem}")
+                # 문제가 없는 후보를 먼저, 그다음 회전이 작은 후보를 고른다.
+                rank = (problem is not None, turn)
+                if best is None or rank < best[0]:
+                    best = (rank, label, corrected, target, problem)
+        if best is None:
+            raise RuntimeError("카드 접근 자세의 IK 해를 찾지 못했습니다. 카드 위치를 바꿔 다시 보여 주세요. "
+                               + " | ".join(dict.fromkeys(reasons))[:700])
+        if best[4]:
+            # 요청에 따라 이동을 막지 않는다: 컨트롤러의 외력·충돌 감지와 비상정지에 맡긴다.
+            print(f"[경고] 보수적 기준을 넘지만 카드를 집으러 이동합니다: {best[4]}", flush=True)
+        best = (best[0][1], best[1], best[2], best[3])
+        # move_camera_view 가 이 관절 목표를 그대로 쓰도록 등록한다(없으면 자체 선택).
+        tracker.view_joints[tuple(best[2][0])] = best[3].tolist()
+        print(f"[카드 접근] {best[1]} 선택, 관절 최대 회전 {best[0]:.0f}°, "
+              f"관절 목표 {[round(v, 1) for v in best[3].tolist()]}", flush=True)
+        return best[2]
+
+    def joint_pose(self, tracker, pose, label):
+        """TCP 목표를 관절 이동(MoveJ)으로 천천히 간다.
+
+        카드 앞에서는 손목이 J5≈0(특이점) 근처라 MoveL이 중간에 서고 경로를 벗어난다(실측: J5 7.5°에서 정지).
+        거리가 100 mm 안팎이라 관절 보간으로 가도 손끝 경로 차이는 작고, 특이점 감속·정지가 없다.
+        """
+        import numpy as np
+        from track_card_v4 import verify_move_arrival
+
+        tracker.require_standby()
+        joints = np.asarray(tracker.request("joints").pos, dtype=float)
+        _, solution = tracker.tcp()
+        target = np.asarray(tracker.camera_target_joints(pose, joints, solution), dtype=float)
+        turn = float(np.max(np.abs(target - joints)))
+        print(f"[MoveJ] {label}. 최대 관절 회전 {turn:.1f}°", flush=True)
+        tracker.request("view_movej", timeout=max(15., turn / CARD_FINAL_JOINT_SPEED_DEG_S + 10.),
+                        pos=target.tolist(), vel=CARD_FINAL_JOINT_SPEED_DEG_S, acc=30.,
+                        time=0., radius=0., mode=0, blend_type=0, sync_type=0)
+        verify_move_arrival(tracker, pose)
+
+    def set_singularity_mode(self, mode):
+        """Doosan motion/set_singularity_handling: 0 AVOID(자동 회피, 경로 이탈 가능), 1 TASK_STOP, 2 VAR_VEL(가변 속도)."""
+        from dsr_msgs2.srv import SetSingularityHandling
+
+        path = self.robot.client["state"][0].srv_name.removesuffix("/system/get_robot_state")
+        client = self.robot.node.create_client(SetSingularityHandling, f"{path}/motion/set_singularity_handling")
+        if not client.wait_for_service(timeout_sec=3):
+            raise RuntimeError(f"특이점 처리 서비스 없음: {client.srv_name}")
+        future = client.call_async(SetSingularityHandling.Request(mode=mode))
+        self.robot.rclpy.spin_until_future_complete(self.robot.node, future, timeout_sec=5.)
+        if not future.done() or not future.result().success:
+            raise RuntimeError(f"특이점 처리 모드 {mode} 설정에 실패했습니다.")
+
+    def enter_card(self, tracker, approach, grasp, retreat, settle_seconds):
+        """카드 진입 → RG2 닫기 → 들기 → 접근점 복귀. 기본은 저속 MoveJ, --card-entry movel 이면 가변 속도 MoveL."""
+        if self.card_entry == "movel":
+            from track_card_v5 import STRAIGHT_GRASP_SPEED_MM_S, move_with_recovery
+
+            print("[집기] 특이점 가변 속도(DR_VAR_VEL) 모드로 저속 MoveL 진입.", flush=True)
+            self.set_singularity_mode(2)
+            try:
+                move_with_recovery(tracker, grasp, STRAIGHT_GRASP_SPEED_MM_S, (approach,))
+                self.robot.gripper("c")
+                time.sleep(settle_seconds)
+                move_with_recovery(tracker, retreat, STRAIGHT_GRASP_SPEED_MM_S, (approach,))
+                move_with_recovery(tracker, approach, STRAIGHT_GRASP_SPEED_MM_S, (approach,))
+            finally:
+                try:
+                    self.set_singularity_mode(0)
+                except RuntimeError as error:
+                    print(f"[경고] 특이점 처리 모드를 기본(AVOID)으로 되돌리지 못했습니다: {error}", flush=True)
+            return
+        print("[집기] 카드 앞 손목 특이점을 피해 저속 MoveJ로 진입.", flush=True)
+        self.joint_pose(tracker, grasp, "카드 집기점 진입")
+        self.robot.gripper("c")
+        time.sleep(settle_seconds)
+        self.joint_pose(tracker, retreat, "카드 들기")
+        self.joint_pose(tracker, approach, "접근점 복귀")
+
+    def store_badge(self, tracker, view, target, correction):
+        # 집기 순서는 card_tcp_tracking_test의 v5 execute_card_grasp 와 같다:
+        # MoveJ 접근 → 직선 구간 IK 사전 검사 → 저속 MoveJ 진입(특이점 회피) → RG2 닫기 → 들기 → 접근점 복귀.
+        # 달라지는 점은 마지막에 카드를 홀더가 아니라 수납함 고정 상판에 놓는 것뿐이다.
+        from track_card_v5 import GRIPPER_SETTLE_SECONDS, make_approach_plan
+
+        above, release = require_vertical_teaching(self.teaching, CARD_POINTS)
+        plan = make_approach_plan(view, target)
+        if plan is None:
+            raise RuntimeError("카드 집기점이 v5 접근 범위 밖입니다.")
+        # v5는 접촉 보정 없이 계획 자세를 그대로 쓴다(correction 0).
+        approach, grasp, retreat = self.choose_card_route(tracker, view, plan, 0.)
+        if self.card_reach_mm:
+            # grip TCP를 J6 쪽으로 card_reach_mm 짧게 잡은 것과 같다: 접근점은 그대로 두고 진입점과 들기점만 더 깊이.
+            from scipy.spatial.transform import Rotation
+            axis = Rotation.from_euler("ZYZ", grasp[3:], degrees=True).apply([0., 0., 1.])
+            grasp = [*(float(v) for v in (grasp[:3] + axis * self.card_reach_mm)), *grasp[3:]]
+            retreat = [*(float(v) for v in (retreat[:3] + axis * self.card_reach_mm)), *retreat[3:]]
+            print(f"[집기] 손끝을 카드 쪽으로 {self.card_reach_mm:g} mm 더 깊이 넣습니다.", flush=True)
+        self.robot.gripper("o")
+        tracker.move_camera_view(view, approach)
+        try:
+            checked = tracker.check_segments(approach, (grasp, retreat, approach),
+                                             deadline=time.monotonic() + 8., wrist_margin_deg=WRIST_MARGIN_DEG)
+            if not checked:
+                print("[경고] 최종 직선 경로 사전 검사 시간이 초과됐지만 집기를 계속합니다.", flush=True)
+        except RuntimeError as error:  # PathRejected 포함. 이동 중 오류는 move_with_recovery 가 처리한다.
+            print(f"[경고] 최종 직선 경로 사전 검사에 걸렸지만 집기를 계속합니다: {error}", flush=True)
+        self.enter_card(tracker, approach, grasp, retreat, GRIPPER_SETTLE_SECONDS)
+        print("[카드] 파지 완료. 수납함 고정 상판으로 이동합니다.", flush=True)
+        self.taught("card_drop_above")
+        self.line(release, speed=25.)
+        self.robot.gripper("o")
+        time.sleep(1.)
+        self.line(above, speed=25.)
+        print("[카드] 수납함 고정 상판 위에 놓았습니다.", flush=True)
+
+    def store_items(self, detections, level, correction, record):
+        # The taught corners bound the real tray in BASE XY. Unrelated
+        # detections visible elsewhere in the camera frame never become picks.
+        corners = [self.teaching[name]["tcp"] for name in ("tray_corner_a", "tray_corner_b")]
+        angles = self.teaching["tray_pick_axis"]["tcp"][3:]
+        low, high = [min(c[i] for c in corners) for i in range(2)], [max(c[i] for c in corners) for i in range(2)]
+        bottom = min(c[2] for c in corners)
+        inside = [item for item in detections
+                  if low[0] <= item.xyz[0] <= high[0] and low[1] <= item.xyz[1] <= high[1]]
+        if not inside:
+            if detections:
+                print("[트레이] 관측 결과가 트레이 영역 밖에 있어 제외했습니다.", flush=True)
+            announce("테이블의 시험 영역에서 보관할 물품이 확인되지 않았어요.")
+            return
+        if len(inside) > len(DRAWER_SLOT_OFFSETS):
+            raise RuntimeError(f"서랍에 한 번에 넣을 수 있는 물품은 최대 {len(DRAWER_SLOT_OFFSETS)}개입니다. 서랍은 열지 않았습니다.")
+        lift = 50. if len(inside) == 1 else 80.  # 여러 개일 때는 이웃 물품 위로 충분히 들어 올린다
+        picks = []
+        for item in inside:
+            label, xyz = item.label, item.xyz
+            if label not in ITEMS:
+                raise RuntimeError("트레이에 지원하지 않는 물품이 있습니다.")
+            if not bottom - 8. <= xyz[2] <= bottom + 130.:
+                raise RuntimeError(f"{label}의 깊이 또는 높이를 재확인해 주세요.")
+            # RG2 numeric width commands use tenths of a millimetre.
+            if not math.isfinite(item.width_mm) or not 0. < item.width_mm <= RG2_MAX_OPENING_MM - ITEM_OPENING_MARGIN_MM:
+                raise RuntimeError(f"{label}: 파지 폭과 양쪽 여유를 포함하면 RG2의 110 mm 벌림 범위를 사용할 수 없습니다.")
+            opening = math.ceil((item.width_mm + ITEM_OPENING_MARGIN_MM) * 10.)
+            grasp_angles = item_grasp_angles(item.short_axis_deg, angles)
+            depth = item_grasp_depth(xyz[2], bottom, correction)
+            pick = tcp_for_contact(xyz, grasp_angles, -depth)
+            print(f"[물품 파지 깊이] {label} · 윗면에서 {depth:.1f} mm · 목표 Z {pick[2]:.1f} mm", flush=True)
+            picks.append((label, item, opening, pick, [pick[0], pick[1], xyz[2] + lift, *pick[3:]]))
+        above_place, place = require_vertical_teaching(self.teaching, DRAWER_POINTS, level=level)
+        for first in range(len(picks)):
+            for second in range(first + 1, len(picks)):
+                gap = math.dist(picks[first][3][:2], picks[second][3][:2])
+                if gap < NEIGHBOR_WARNING_MM:
+                    print(f"[경고] {picks[first][0]}와 {picks[second][0]}가 {gap:.0f} mm로 가깝습니다. "
+                          "그리퍼가 이웃 물품에 닿을 수 있어 그대로 진행합니다.", flush=True)
+        slots = DRAWER_SLOT_OFFSETS[len(picks)]
+        for (label, item, opening, _, _), (dx, dy) in zip(picks, slots):
+            direction = "교시 방향" if item.short_axis_deg is None else f"BASE {item.short_axis_deg:.1f}°"
+            print(f"[물품 파지] {label} · 파지 폭 {item.width_mm:.1f} mm · 닫힘 축 {direction} · "
+                  f"RG2 벌림 {opening / 10:.1f} mm · 서랍 칸 ({dx:+.0f}, {dy:+.0f}) mm", flush=True)
+        operator(f"{[pick[0] for pick in picks]} {len(picks)}개와 서랍 {level}층의 빈 칸, 이동 경로를 확인했습니다.")
+        self.drawer(level, True)
+        for (label, item, opening, pick, above), (dx, dy) in zip(picks, slots):
+            self.taught("tray_scan")
+            current, _ = self.robot.tcp()
+            self.robot.move_camera_view(current, above)
+            self.robot.gripper(str(opening))
+            time.sleep(1.)
+            self.line(pick, speed=25.)
+            self.robot.gripper("c")
+            time.sleep(1.)
+            operator(f"{label} 물품이 그리퍼에 정상적으로 잡혔습니다.")
+            self.line(above)
+            self.joint("서랍 Safe Point", SAFE)
+            self.taught("drawer_center_above")
+            slot_above = [above_place[0] + dx, above_place[1] + dy, *above_place[2:]]
+            slot_place = [place[0] + dx, place[1] + dy, *place[2:]]
+            if dx or dy:
+                self.line(slot_above, speed=40.)
+            self.line(slot_place, speed=25.)
+            self.robot.gripper("o")
+            time.sleep(1.)
+            self.line(slot_above)
+            operator(f"{label} 물품이 서랍 안 ({dx:+.0f}, {dy:+.0f}) mm 칸에 놓였습니다.")
+        operator("서랍이 닫히는 경로가 비었습니다.")
+        self.drawer(level, False)
+        for label, *_ in picks:
+            record(label, "BELONGING", f"drawer:main:level:{level}")
+
+
+    def pose_reachable(self, pose):
+        """True if the controller has an in-range IK solution for this TCP pose (no motion)."""
+        import numpy as np
+
+        limit = np.array([360., 360., 150., 360., 360., 360.])
+        for sol_space in range(8):
+            try:
+                answer = self.robot.request("ik", pos=pose, sol_space=sol_space, ref=0)
+                angles = np.asarray(answer.conv_posj, dtype=float) if answer is not None else None
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                continue
+            if angles is not None and angles.shape == (6,) and np.isfinite(angles).all() and np.all(np.abs(angles) <= limit):
+                return True
+        return False
+
+    def save_occupancy_image(self, level, floor, occupancy, tag="observed"):
+        """빈 자리 판단 근거를 눈으로 확인하는 PNG(초록=여유, 빨강=점유/미지, 노랑=바닥 사각형). 실패해도 진행에 영향 없음."""
+        import cv2
+        import numpy as np
+
+        try:
+            grid = occupancy.grid
+            image = np.zeros((grid.height, grid.width, 3), np.uint8)
+            image[occupancy.quad > 0] = (60, 160, 60)
+            image[occupancy.occupied] = (40, 40, 220)
+            image = cv2.resize(image, None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
+            corners = np.round(grid.to_px(np.asarray(floor["corners_base_mm"])[:, :2]) * 4).astype(np.int32)
+            cv2.polylines(image, [corners.reshape(-1, 1, 2)], True, (0, 255, 255), 2)
+            folder = Path.home() / ".local/state/lockerbot"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"drawer_{level}F_{tag}.png"
+            cv2.imwrite(str(path), cv2.flip(image, 0))
+            print(f"[서랍 계획] 점유 지도 저장: {path} (빨강=점유·미지, 초록=여유, 위아래 반전=BASE +Y가 위)", flush=True)
+        except (OSError, ValueError, cv2.error) as error:
+            print(f"[서랍 계획] 점유 지도 저장 실패(무시): {error}", flush=True)
+
+    def prepare_picks(self, detections, correction):
+        """Items inside the taught table area -> pick data (shared by default and planned storing)."""
+        corners = [self.teaching[name]["tcp"] for name in ("tray_corner_a", "tray_corner_b")]
+        angles = self.teaching["tray_pick_axis"]["tcp"][3:]
+        low, high = [min(c[i] for c in corners) for i in range(2)], [max(c[i] for c in corners) for i in range(2)]
+        bottom = min(c[2] for c in corners)
+        inside = [item for item in detections
+                  if low[0] <= item.xyz[0] <= high[0] and low[1] <= item.xyz[1] <= high[1]]
+        picks = []
+        for item in inside:
+            label, xyz = item.label, item.xyz
+            if label not in ITEMS:
+                raise RuntimeError("트레이에 지원하지 않는 물품이 있습니다.")
+            if not bottom - 8. <= xyz[2] <= bottom + 130.:
+                raise RuntimeError(f"{label}의 깊이 또는 높이를 재확인해 주세요.")
+            if not math.isfinite(item.width_mm) or not 0. < item.width_mm <= RG2_MAX_OPENING_MM - ITEM_OPENING_MARGIN_MM:
+                raise RuntimeError(f"{label}: 파지 폭과 양쪽 여유를 포함하면 RG2의 110 mm 벌림 범위를 사용할 수 없습니다.")
+            if len(item.footprint) < 3:
+                raise RuntimeError(f"{label}: 바닥 투영 윤곽을 얻지 못해 서랍 자리를 검증할 수 없습니다. 물품을 화면 안쪽으로 옮겨 다시 스캔하세요.")
+            opening = math.ceil((item.width_mm + ITEM_OPENING_MARGIN_MM) * 10.)
+            grasp_angles = item_grasp_angles(item.short_axis_deg, angles)
+            depth = item_grasp_depth(xyz[2], bottom, correction)
+            pick = tcp_for_contact(xyz, grasp_angles, -depth)
+            print(f"[물품 파지 깊이] {label} · 윗면에서 {depth:.1f} mm · 목표 Z {pick[2]:.1f} mm", flush=True)
+            picks.append({"item": item, "label": label, "opening": opening, "pick": pick,
+                          "above": [pick[0], pick[1], xyz[2] + 80., *pick[3:]],
+                          "hold_offset": pick[2] - bottom, "angles": grasp_angles})
+        return picks, bool(detections)
+
+    def store_items_planned(self, detections, level_order, floors, vision, calibration, correction, record):
+        """Plan every placement from the taught drawer floor BEFORE lifting anything.
+
+        Per level (preferred first): open, look from the taught observation pose, plan outline +
+        wall/neighbour clearance + RG2 finger release space for the remaining items, place only
+        what fits, close. Items that fit on no level are never picked.
+        """
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        import lab_drawer_space as space
+
+        picks, saw_something = self.prepare_picks(detections, correction)
+        if not picks:
+            if saw_something:
+                print("[트레이] 관측 결과가 트레이 영역 밖에 있어 제외했습니다.", flush=True)
+            announce("테이블의 시험 영역에서 보관할 물품이 확인되지 않았어요.")
+            return
+        remaining, rejected = list(picks), {}
+        for level in level_order:
+            if not remaining:
+                break
+            floor = floors[level]
+            print(f"[서랍 계획] {level}층을 열어 안쪽을 관측합니다. 대상 {[p['label'] for p in remaining]}", flush=True)
+            self.drawer(level, True)
+            self.joint(f"{level}층 서랍 관측 자세", floor["observe_joints"])
+            time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
+            observation = vision.observe_drawer(self.robot, calibration, floor)
+            occupancy = space.build_occupancy(floor, observation)
+            print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
+            self.save_occupancy_image(level, floor, occupancy)
+            placed, failed = {}, {}
+            if not occupancy.trusted:
+                failed = {i: "서랍 안쪽 깊이를 충분히 관측하지 못해(가림·반사) 빈 자리를 확인할 수 없습니다." for i in range(len(remaining))}
+            else:
+                plane = space.floor_plane(floor)
+
+                def place_pose(index, placement, *, above=False):
+                    pick = remaining[index]
+                    x, y = placement.xy
+                    z = plane[0] * x + plane[1] * y + plane[2] + pick["hold_offset"] + PLACE_GAP_MM
+                    angle = math.remainder(pick["angles"][0] + placement.rotation_deg, 360.)
+                    return [x, y, z + (PLACE_ABOVE_MM if above else 0.), angle, 180., 0.]
+
+                def reachable(index, placement):
+                    return all(self.pose_reachable(place_pose(index, placement, above=above)) for above in (False, True))
+
+                shapes = []
+                for pick in remaining:
+                    item = pick["item"]
+                    x_axis = Rotation.from_euler("ZYZ", pick["angles"], degrees=True).apply([1., 0., 0.])
+                    closing = math.degrees(math.atan2(x_axis[1], x_axis[0]))
+                    shapes.append(space.ItemShape(pick["label"], np.asarray(item.footprint, dtype=float),
+                                                  pick["opening"] / 10., closing, item.width_mm))
+                placed, failed = space.plan_items(occupancy, shapes, accept=reachable)
+            if placed:
+                self.save_occupancy_image(level, floor, occupancy, tag="plan")
+            for index, reason in failed.items():
+                rejected[remaining[index]["label"]] = f"{level}층: {reason}"
+                print(f"[서랍 계획] {remaining[index]['label']} {level}층 불가: {reason}", flush=True)
+            order = list(placed)  # plan_items 의 계획 순서(큰 물품 먼저)를 그대로 실행한다
+            for index in order:
+                placement = placed[index]
+                print(f"[서랍 계획] {remaining[index]['label']} → {level}층 ({placement.xy[0]:.0f}, {placement.xy[1]:.0f}) mm, "
+                      f"회전 {placement.rotation_deg:+.0f}°, 여유 {placement.clearance_mm:.0f} mm", flush=True)
+            if order:
+                operator(f"{[remaining[i]['label'] for i in order]}를 {level}층 계획 위치에 놓습니다. 이동 경로를 확인했습니다.")
+            for index in order:
+                pick, placement = remaining[index], placed[index]
+                slot_above, slot_place = place_pose(index, placement, above=True), place_pose(index, placement)
+                self.taught("tray_scan")
+                current, _ = self.robot.tcp()
+                self.robot.move_camera_view(current, pick["above"])
+                self.robot.gripper(str(pick["opening"]))
+                time.sleep(1.)
+                self.line(pick["pick"], speed=25.)
+                self.robot.gripper("c")
+                time.sleep(1.)
+                operator(f"{pick['label']} 물품이 그리퍼에 정상적으로 잡혔습니다.")
+                self.line(pick["above"])
+                self.joint("서랍 Safe Point", SAFE)
+                current, _ = self.robot.tcp()
+                self.robot.move_camera_view(current, slot_above)
+                self.line(slot_place, speed=25.)
+                # 계획은 이 벌림 폭의 손가락 스윕 기준이다. 전체 개방("o")은 이웃·벽에 닿을 수 있어 쓰지 않는다.
+                self.robot.gripper(str(pick["opening"]))
+                time.sleep(1.)
+                self.line(slot_above)
+            self.drawer(level, False)
+            for index in order:
+                record(remaining[index]["label"], "BELONGING", f"drawer:main:level:{level}")
+            remaining = [pick for index, pick in enumerate(remaining) if index not in placed]
+        if remaining:
+            labels = [pick["label"] for pick in remaining]
+            print(f"[서랍 계획] 두 층 모두 적합한 자리를 찾지 못해 집지 않은 물품: {labels}", flush=True)
+            for label in labels:
+                print(f"  - {label}: {rejected.get(label, '확인 불가')}", flush=True)
+            announce("서랍에 둘 자리가 없는 물품은 집지 않았어요.")
+
+
+def open_storage(path, user_id, display_name):
+    from lockerbot_storage import Storage
+
+    storage = Storage(path)
+    storage.initialize()
+    try:
+        storage.register_user(user_id, display_name)
+    except sqlite3.IntegrityError:
+        pass
+    return storage
+
+
+def record_store(storage, user_id, item_id, kind, location):
+    rows = {row["item_id"]: row for row in storage.list_items(user_id)}
+    if item_id not in rows:
+        storage.register_item(item_id, user_id, item_id, kind)
+        rows = {row["item_id"]: row for row in storage.list_items(user_id)}
+    storage.record_item_result(user_id, item_id, "STORE", outcome="SUCCESS",
+                               target_location=location, event_id=str(uuid4()),
+                               occurred_at=datetime.now(timezone.utc),
+                               expected_updated_at=rows[item_id]["updated_at"])
+
+
+def run(args):
+    from lab_entry_vision import LabVision
+    from lockerbot_return_selection.entry import EntryRequest, validate_entry
+    from lockerbot_return_selection.selection import AuthenticatedSession
+    from track_card import angular_error, load_calibration
+    from track_card_v4 import stop_if_needed
+    from track_card_v5 import HandoverRobot, load_views, prepare_handover
+    import lab_dialog
+
+    teaching = load_teaching(args.teaching)
+    poses = load_views(args.poses)
+    calibration = load_calibration(args.calibration)
+    floors = None
+    if args.drawer_plan:  # 로봇이 움직이기 전에 클릭으로 교시한 서랍 바닥을 확인한다
+        import lab_drawer_space as space
+
+        floors = space.load_space(args.space_file)
+    vision = LabVision(face_settings(args), args.card_weights, args.item_weights,
+                       colors_path=TRACKER / "colors.json",
+                       any_card_as="pending" if args.accept_any_card else None,
+                       preview=not args.no_preview, card_pose_finder=args.card_pose)
+    dialog = DIALOG or new_dialog(args)
+    robot = None
+    try:
+        robot = HandoverRobot(args.prefix)
+        robot.require_standby()
+        if robot.request("tcp_name").info != "grip":
+            raise RuntimeError("활성 TCP를 펜던트에서 grip으로 지정해 주세요.")
+        current, _ = robot.tcp()
+        if angular_error(robot.flange(), current) > 2.:
+            raise RuntimeError("활성 grip TCP의 회전축이 저장된 v5 조건과 다릅니다.")
+        if args.card_view_dx or args.card_view_tilt:
+            from lab_model_layout import shifted_card_view
+            poses["card_view"] = shifted_card_view(poses["card_view"], current, robot.flange(), calibration,
+                                                   dx_mm=args.card_view_dx, tilt_deg=args.card_view_tilt)
+            print(f"[카드 관측 자세] +X {args.card_view_dx:g} mm, 수직 쪽 {args.card_view_tilt:g}° → "
+                  f"{[round(v, 1) for v in poses['card_view']]}", flush=True)
+        operator("시연 구역이 비어 있고 비상정지 담당자가 대기 중입니다. 확인 후 그리퍼를 열고 고개를 내린 대기 자세로 이동합니다.")
+        # v5와 같은 시작 준비: RG2를 열고 저장한 대기 자세(고개 숙임)로 먼저 간다.
+        # 이미 대기 자세면 이동하지 않는다. 모델 좌표는 이 자세의 관절 구성을 기준으로 계산한다.
+        prepare_handover(robot, poses)
+        robot.require_path_start(poses["waiting"])
+        if args.model_layout:
+            teaching = model_teaching(robot, poses["card_view"], calibration, MODEL_ANCHOR_LEVEL,
+                                      include_drawer_center=not args.drawer_plan)
+            operator("표시된 모델 추정 좌표가 실제 고정 상판, 2층 서랍, 테이블과 맞고 이동 경로가 비어 있습니다.")
+        if set(poses.get("joint_positions", ())) >= {"waiting", "greeting", "card_view"}:
+            for name, joints in poses["joint_positions"].items():
+                if name != "card_view" or not (args.card_view_dx or args.card_view_tilt):
+                    robot.view_joints[tuple(poses[name])] = joints
+        motion = LabMotion(robot, teaching, args.drawer_io)
+        motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
+        print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
+        listen_for_wake_word(120.)
+        dialog.say("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.")
+        robot.move_camera_view(poses["waiting"], poses["greeting"])
+        face = vision.get_face()
+        user = identify_user(face, args)
+        display = lab_dialog.display_name(user)
+        badge_class = f"{user}_card"
+        vision.accept_any_card_as(badge_class if args.accept_any_card else None)
+        dialog.say(f"안녕하세요, {display}님. 만나서 반가워요. 오늘은 어떤 일로 오셨나요?")
+        intent = dialog.ask_task(display)
+        if intent is None:
+            dialog.say("용건을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
+            raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
+        if intent in UNSUPPORTED_TASK_TEXT:
+            dialog.say(f"{UNSUPPORTED_TASK_TEXT[intent]} 업무는 아직 이 시연에 연결되지 않았어요. "
+                       "출근하실 때 다시 불러 주세요.")
+            print(f"[연결 대기] {intent}: 외출·퇴근 담당 로직이 이 지점에 연결됩니다(lab_entry.run).", flush=True)
+            return
+        task = "CHECK_IN" if intent == "CHECK_IN" else "RETURN"
+        now = datetime.now(timezone.utc)
+        session = AuthenticatedSession(str(uuid4()), user, now + timedelta(minutes=10), True)
+        storage = open_storage(args.db, user, display)
+        if task == "CHECK_IN":
+            require_vertical_teaching(teaching, CARD_POINTS)
+            dialog.say(f"출근을 도와드릴게요. {display}님의 출입증을 카메라에 보여 주세요.")
+            label = vision.get_badge()
+            print(f"[카드 인식] {label}" + (" (교육장 테스트: 아무 카드나 수락)" if args.accept_any_card else ""), flush=True)
+            if lab_dialog.card_owner(label) != user:
+                dialog.say(f"이 출입증은 {lab_dialog.display_name(lab_dialog.card_owner(label))}님 것 같아요. "
+                           f"{display}님의 출입증으로 다시 시도해 주세요.")
+                raise RuntimeError(f"{display} 출입증과 일치하지 않습니다. 관측: {label}")
+            approved = dialog.ask_yes_no(
+                f"{display}님 출입증이 확인됐어요. 출입증과 맡기실 물품을 제가 보관해도 괜찮을까요?", display) is True
+            if not approved:
+                dialog.say("알겠어요. 보관 없이 마칠게요.")
+            request = EntryRequest(session.session_id, str(uuid4()), task,
+                                   badge_item_id=badge_class, badge_owner_id=user, capture_approved=approved)
+            validate_entry(request, session, now, {}, "tray:1")
+            motion.robot.move_camera_view(poses["greeting"], poses["card_view"])
+            announce("카드를 로봇 방향으로 기울여 고정하고 손을 빼 주세요.")
+            # v5와 같이 YES 없이 짧은 카운트다운 뒤 새 깊이 영상으로 바로 집는다.
+            vision.show_card_preview(CARD_PRESENT_SECONDS, "Tilt the card toward the robot")
+            table_z = min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b"))
+            target = vision.card_target(robot, calibration, label,
+                                        min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
+            current, _ = robot.tcp()
+            motion.store_badge(robot, current, target, args.contact_z)
+            record_store(storage, user, badge_class, "ACCESS_CARD", "cabinet-top:temporary")
+        else:
+            validate_entry(EntryRequest(session.session_id, str(uuid4()), task),
+                           session, now, {}, "tray:1")
+        surface = "테이블 중앙" if args.model_layout else "트레이"
+        announce(f"맡길 물품이 있다면 {surface}에 놓아 주세요.")
+        operator(f"{surface}에 물품을 배치했고 작업 공간에서 손을 뺐습니다.")
+        motion.taught("tray_scan")
+        detections = scan_with_retries(vision, robot, calibration)
+        print(f"[{surface} 스캔 · BASE mm] {detections}", flush=True)
+        save = lambda label, kind, location: record_store(storage, user, label, kind, location)
+        if args.drawer_plan:
+            import lab_drawer_space as space
+
+            level_order = (args.level, *(lv for lv in space.LEVELS if lv != args.level))
+            motion.store_items_planned(detections, level_order, floors, vision, calibration, args.contact_z, save)
+        else:
+            motion.store_items(detections, args.level, args.contact_z, save)
+        storage.record_attendance(user, task, event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc))
+        announce(f"{display}님, 모두 마쳤어요. 오늘도 좋은 하루 보내세요!")
+    except BaseException:
+        if robot is not None:
+            try:
+                stop_if_needed(robot)
+            except RuntimeError as stop_error:
+                print(f"[로봇 상태] {stop_error}", file=sys.stderr)
+        raise
+    finally:
+        try:
+            vision.close()
+        finally:
+            if robot is not None:
+                robot.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--layout-preview", action="store_true", help="가상 치수로 추정한 위치 출력. ROS 연결 없음")
+    mode.add_argument("--observe", action="store_true", help="호출·얼굴·터미널 입력·카드 분류 확인")
+    mode.add_argument("--teach", choices=(*TEACH_POINTS, *DRAWER_VIEW_POINTS))
+    mode.add_argument("--teach-floor", action="store_true",
+                      help="1층→2층 서랍을 열고 교시한 관측 자세에서 바닥 모서리 네 점을 영상 클릭으로 저장")
+    mode.add_argument("--drawer-cycle", choices=("open", "close"),
+                      help="--level 서랍을 기존 루틴으로 열기/닫기(관측 자세 교시 준비용)")
+    mode.add_argument("--review-drawer-views", action="store_true",
+                      help="1층→2층 순서로 기존 서랍 상공에서 RealSense로 보고 YES로 자세 저장, NO로 직접교시")
+    mode.add_argument("--voice-worker", choices=("wake",), help=argparse.SUPPRESS)
+    parser.add_argument("--test-unknown-face", action="store_true",
+                        help="교육장 시험 전용: 등록되지 않은 얼굴을 --test-user 로 처리(기본은 등록된 얼굴만 허용)")
+    parser.add_argument("--test-user", default="jihwan", help="--test-unknown-face 일 때 사용할 사용자 ID")
+    parser.add_argument("--no-voice", action="store_true", help="음성 안내(TTS) 끄기. 화면 출력만")
+    parser.add_argument("--typed-input", action="store_true", help="마이크 대신 키보드로 대답 입력")
+    parser.add_argument("--card-pose", choices=("yolo", "color"), default="yolo",
+                        help="카드 집기점 계산용 검출기: yolo=출입증 모델(기본), color=v5 빨강/초록 색 검출")
+    parser.add_argument("--card-reach-mm", type=float, default=CARD_REACH_MM, metavar="MM",
+                        help="카드 쪽으로 손끝을 더 깊이 넣는 거리. grip TCP z를 이만큼 줄인 것과 같음(기본 25)")
+    parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
+                        help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
+    parser.add_argument("--no-preview", action="store_true", help="카드 인식 미리보기 창을 열지 않음")
+    parser.add_argument("--accept-any-card", action="store_true",
+                        help="교육장 시험 전용: 카드가 보이면 종류와 무관하게 인식된 사용자 본인 출입증으로 처리")
+    parser.add_argument("--prefix", default="/dsr01/dsr_controller2")
+    parser.add_argument("--drawer-io", choices=("controller", "tool"))
+    parser.add_argument("--level", choices=(1, 2), type=int, default=2)
+    parser.add_argument("--drawer-plan", action="store_true",
+                        help="교시한 서랍 바닥과 물품 윤곽으로 빈 자리를 검증해 배치(기본 중앙 슬롯 대신). 먼저 --teach-floor 필요")
+    parser.add_argument("--floor-level", choices=(1, 2), type=int, default=None,
+                        help="--teach-floor 또는 --review-drawer-views 를 지정한 한 층에만 실행")
+    parser.add_argument("--space-file", type=Path, default=SPACE_FILE, help="클릭으로 저장한 서랍 바닥 파일")
+    parser.add_argument("--model-layout", action="store_true", help="테이블 중앙과 가상 치수 기반 적치점 사용")
+    parser.add_argument("--card-view-dx", type=float, default=60., metavar="MM",
+                        help="카드 관측 카메라를 BASE +X로 옮기는 거리(기본 60)")
+    parser.add_argument("--card-view-tilt", type=float, default=15., metavar="DEG",
+                        help="카드 관측 카메라 광축을 수직에 가깝게 세우는 각도(기본 15, 0이면 원래 자세)")
+    parser.add_argument("--contact-z", type=float, default=-10., metavar="MM")
+    parser.add_argument("--teaching", type=Path, default=Path.home() / ".config/lockerbot/lab-teaching.json")
+    parser.add_argument("--db", type=Path, default=Path.home() / ".local/state/lockerbot/lab.sqlite3")
+    parser.add_argument("--poses", type=Path, default=TRACKER / "poses_v5.json")
+    parser.add_argument("--calibration", type=Path, default=TRACKER / "hand_eye.json")
+    parser.add_argument("--face-models", type=Path, default=FACE_MODELS)
+    parser.add_argument("--card-weights", type=Path, default=CARD_WEIGHTS)
+    parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
+    args = parser.parse_args()
+    args.prefix = args.prefix.rstrip("/")
+    global DIALOG
+    if args.voice_worker:
+        voice_worker()
+        return
+    configure_imports()
+    if args.execute or args.observe:
+        DIALOG = new_dialog(args)
+    if args.teach:
+        teach_point(args)
+        return
+    if args.teach_floor or args.drawer_cycle or args.review_drawer_views:
+        if args.drawer_io is None:
+            parser.error("펜던트 배선에 맞춰 --drawer-io controller 또는 tool을 지정하세요.")
+        if args.review_drawer_views:
+            review_drawer_views(args)
+        elif args.teach_floor:
+            if not args.calibration.is_file():
+                parser.error(f"파일을 찾을 수 없습니다. {args.calibration}")
+            try:  # 카메라·로봇보다 먼저, 관측 자세가 없으면 교시 방법을 안내한다
+                for level in ((args.floor_level,) if args.floor_level else (1, 2)):
+                    drawer_view_pose(load_teaching(args.teaching), level)
+            except RuntimeError as error:
+                parser.error(str(error))
+            import pyrealsense2 as rs
+
+            if not rs.context().query_devices():
+                parser.error("D435i가 감지되지 않습니다. USB 연결을 확인하세요.")
+            teach_floor(args)
+        else:
+            drawer_cycle(args)
+        return
+    if args.layout_preview:
+        from lab_model_layout import REFERENCE_UPPER_GRIP, TABLE_CENTER, cabinet_positions, camera_centered_pose
+        from track_card import load_calibration
+        from track_card_v5 import load_views
+
+        teaching = cabinet_positions(REFERENCE_UPPER_GRIP)
+        card = load_views(args.poses)["card_view"]
+        teaching["table_scan_nominal"] = {"tcp": camera_centered_pose(
+            TABLE_CENTER, card, [0., 0., 249.3, 0., 0., 0.], [0.] * 6,
+            load_calibration(args.calibration), 420.)}
+        print("가상 기준 미리보기 · BASE mm. 실물 위치는 닫힌 손잡이 FK와 활성 grip TCP로 다시 산출합니다.")
+        print(json.dumps(teaching, ensure_ascii=False, indent=2))
+        return
+    for path in (args.poses, args.calibration, args.card_weights, args.item_weights,
+                 VOICE / ".venv/bin/python", BUNDLE / "card_vision.py"):
+        if not path.is_file():
+            parser.error(f"파일을 찾을 수 없습니다. {path}")
+    teaching = load_teaching(args.teaching)
+    if args.execute and args.drawer_plan:  # 바닥 교시가 없으면 카메라·로봇 확인 전에 방법을 안내한다
+        import lab_drawer_space as space
+
+        try:
+            space.load_space(args.space_file)
+        except space.SpaceError as error:
+            parser.error(str(error))
+    import pyrealsense2 as rs
+
+    devices = [d.get_info(rs.camera_info.name) for d in rs.context().query_devices()]
+    missing = [name for name in TEACH_POINTS if name not in teaching]
+    if not (args.execute or args.observe):
+        print("[파일 검사] v5 자세, hand-eye, 카드·물품 가중치, 음성 환경 확인")
+        print("[RealSense]", devices)
+        print("[교시 미입력]", ", ".join(missing) or "없음")
+        return
+    if not devices:
+        parser.error("D435i가 감지되지 않습니다. USB 연결을 확인하세요.")
+    if args.observe:
+        from lab_entry_vision import LabVision
+
+        with LabVision(face_settings(args), args.card_weights, args.item_weights,
+                       colors_path=TRACKER / "colors.json",
+                       any_card_as="pending" if args.accept_any_card else None,
+                       preview=not args.no_preview, card_pose_finder=args.card_pose) as vision:
+            import lab_dialog
+
+            listen_for_wake_word(120.)
+            face = vision.get_face()
+            print(f"[얼굴] {face!r}")
+            user = identify_user(face, args)
+            display = lab_dialog.display_name(user)
+            vision.accept_any_card_as(f"{user}_card" if args.accept_any_card else None)
+            dialog = DIALOG or new_dialog(args)
+            dialog.say(f"안녕하세요, {display}님. 오늘은 어떤 일로 오셨나요?")
+            intent = dialog.ask_task(display)
+            print(f"[용건] {intent}", flush=True)
+            if intent == "CHECK_IN":
+                dialog.say("출입증을 카메라에 보여 주세요.")
+                label = vision.get_badge()
+                print(f"[카드] {label} → {'일치' if lab_dialog.card_owner(label) == user else '불일치'}", flush=True)
+        return
+    if args.drawer_io is None:
+        parser.error("펜던트 배선에 맞춰 --drawer-io controller 또는 tool을 지정하세요.")
+    if not math.isfinite(args.contact_z) or not -20. <= args.contact_z <= 0.:
+        parser.error("--contact-z는 grip 기준 -20~0 mm만 허용합니다.")
+    if (not math.isfinite(args.card_view_dx) or not math.isfinite(args.card_view_tilt)
+            or abs(args.card_view_dx) > 150. or not 0. <= args.card_view_tilt <= 30.):
+        parser.error("--card-view-dx는 ±150 mm, --card-view-tilt는 0~30° 안에서 지정하세요.")
+    if not math.isfinite(args.card_reach_mm) or not 0. <= args.card_reach_mm <= 60.:
+        parser.error("--card-reach-mm는 0~60 mm 안에서 지정하세요.")
+    if args.drawer_plan:
+        import lab_drawer_space as space
+
+        try:
+            space.load_space(args.space_file)
+        except space.SpaceError as error:
+            parser.error(str(error))
+    elif args.model_layout and args.level != 2:
+        parser.error("모델 기반 실물 시험은 2층 서랍만 지원합니다.")
+    required = [name for name in TEACH_POINTS if not (args.drawer_plan and name in DRAWER_POINTS)]
+    if not args.model_layout and [name for name in required if name not in teaching]:
+        parser.error("실물 교시 누락: " + ", ".join(name for name in required if name not in teaching) + ". --teach로 먼저 기록하세요.")
+    if not args.model_layout:
+        require_vertical_teaching(teaching, CARD_POINTS)
+        if not args.drawer_plan:
+            require_vertical_teaching(teaching, DRAWER_POINTS, level=args.level)
+    run(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except EOFError:
+        sys.exit("터미널 입력이 끊겨 시험을 종료합니다.")
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

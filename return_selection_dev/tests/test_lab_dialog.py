@@ -1,0 +1,120 @@
+"""Terminal conversation (speak / listen / understand) with a fake voice worker; no mic, network or robot."""
+
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import lab_dialog as dialog_module
+import lab_entry as lab
+
+
+class FakeWorker:
+    """Plays back scripted microphone sentences and GPT intents; records what the robot said."""
+
+    def __init__(self, heard=(), intents=(), mic_ok=True, llm_ok=True):
+        self.heard, self.intents = list(heard), list(intents)
+        self.mic_ok, self.llm_ok = mic_ok, llm_ok
+        self.spoken, self.payloads = [], []
+
+    def __call__(self, args, stdin=None, timeout=60):
+        if args[0] == "speak":
+            self.spoken.append(args[1])
+            return "LOCKERBOT_SPOKE=edge-tts\n"
+        if args[0] == "listen":
+            if not self.mic_ok:
+                raise OSError("no microphone")
+            text = self.heard.pop(0) if self.heard else ""
+            return "LOCKERBOT_VOICE=" + json.dumps(["result" if text else "timeout", text], ensure_ascii=False) + "\n"
+        if args[0] == "intent":
+            self.payloads.append(json.loads(stdin))
+            if not self.llm_ok:
+                raise OSError("no network")
+            return "LOCKERBOT_INTENT=" + json.dumps({"intent": self.intents.pop(0)}) + "\n"
+        raise AssertionError(args)
+
+
+def make(worker, typed_answers=()):
+    answers = list(typed_answers)
+    return dialog_module.Dialog("/nonexistent", runner=worker, input_fn=lambda prompt: answers.pop(0))
+
+
+class DialogTests(unittest.TestCase):
+    def test_everything_the_robot_says_is_spoken_and_printed(self):
+        worker = FakeWorker()
+        make(worker).say("안녕하세요")
+        self.assertEqual(["안녕하세요"], worker.spoken)
+
+    def test_check_in_by_voice_uses_the_llm_intent(self):
+        worker = FakeWorker(heard=["나 출근했어"], intents=["CHECK_IN"])
+        self.assertEqual("CHECK_IN", make(worker).ask_task("유지환"))
+        self.assertEqual("나 출근했어", worker.payloads[0]["transcript"])
+        self.assertEqual("유지환", worker.payloads[0]["employee"])
+
+    def test_an_ambiguous_arrival_is_clarified_before_acting(self):
+        worker = FakeWorker(heard=["나 왔어", "외출했다가 돌아왔어"], intents=["ARRIVAL", "RESUME"])
+        dialog = make(worker)
+        self.assertEqual("RESUME", dialog.ask_task("유지환"))
+        self.assertTrue(any("출근하시는 건가요" in line for line in worker.spoken))
+
+    def test_silence_is_asked_again_and_gives_up_after_the_attempts(self):
+        worker = FakeWorker(heard=["", "", ""])
+        self.assertIsNone(make(worker).ask_task("유지환", attempts=3))
+        self.assertEqual(3, sum("잘 듣지 못했어요" in line for line in worker.spoken))
+
+    def test_without_the_llm_a_keyword_fallback_still_understands_check_in(self):
+        worker = FakeWorker(heard=["출근했어요"], llm_ok=False)
+        self.assertEqual("CHECK_IN", make(worker).ask_task("유지환"))
+
+    def test_a_broken_microphone_falls_back_to_typing_once_and_stays_there(self):
+        worker = FakeWorker(mic_ok=False, intents=["CHECK_IN"])
+        dialog = make(worker, typed_answers=["나 출근했어"])
+        self.assertEqual("CHECK_IN", dialog.ask_task("유지환"))
+        self.assertTrue(dialog._mic_failed)
+
+    def test_consent_yes_no_and_unclear(self):
+        yes = FakeWorker(heard=["응 가져가"], intents=["YES"])
+        self.assertTrue(make(yes).ask_yes_no("가져가도 될까요?", "유지환"))
+        self.assertEqual(dialog_module.CONSENT_QUESTION, yes.payloads[0]["pending_offer"])
+        no = FakeWorker(heard=["아니요"], intents=["NO"])
+        self.assertFalse(make(no).ask_yes_no("가져가도 될까요?", "유지환"))
+        unclear = FakeWorker(heard=["음...", "글쎄"], intents=["UNKNOWN", "UNKNOWN"])
+        self.assertIsNone(make(unclear).ask_yes_no("가져가도 될까요?", "유지환"))
+
+    def test_keyword_fallback_never_confuses_negated_or_other_tasks(self):
+        for text, expected in (("나 출근 안 했어", "UNKNOWN"), ("퇴근할게", "CHECK_OUT"), ("외출 갔다 왔어", "RESUME"),
+                               ("잠깐 외출할게", "GO_OUT"), ("네", "YES"), ("아니요", "NO")):
+            with self.subTest(text=text):
+                self.assertEqual(expected, dialog_module.keyword_intent(text))
+
+
+class IdentityTests(unittest.TestCase):
+    def args(self, **values):
+        return SimpleNamespace(test_unknown_face=False, test_user="jihwan", **values)
+
+    def test_registered_faces_map_to_their_own_user_and_card(self):
+        for name in ("jihwan", "seungmuk", "hojin", "soeun"):
+            self.assertEqual(name, lab.identify_user(name, self.args()))
+        self.assertEqual("seungmuk", dialog_module.card_owner("seungmuk_card"))
+        self.assertEqual("유지환", dialog_module.display_name("jihwan"))
+
+    def test_an_unknown_face_is_refused_unless_the_explicit_test_option_is_given(self):
+        with self.assertRaisesRegex(RuntimeError, "등록된 얼굴이 아닙니다"):
+            lab.identify_user("Unknown", self.args())
+        self.assertEqual("jihwan", lab.identify_user("Unknown", SimpleNamespace(test_unknown_face=True, test_user="jihwan")))
+
+    def test_announce_goes_through_the_dialog_when_one_is_active(self):
+        spoken = Mock()
+        lab.DIALOG = SimpleNamespace(say=spoken)
+        try:
+            lab.announce("안내")
+        finally:
+            lab.DIALOG = None
+        spoken.assert_called_once_with("안내")
+
+
+if __name__ == "__main__":
+    unittest.main()

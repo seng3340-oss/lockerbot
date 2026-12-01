@@ -1,0 +1,396 @@
+"""Taught drawer floor space and footprint-based placement planning.
+
+Pure numpy/cv2: no ROS, no camera, no robot. Everything is in robot BASE millimetres.
+
+* A floor record is written ONLY from four corner clicks on a live RealSense image
+  (source == "realsense_click"). Model estimates or empty values are never accepted.
+* ``build_occupancy`` turns one stationary observation of an open drawer into an occupancy raster:
+  segmented item outlines, anything measurably above the floor plane, and floor cells with no
+  trusted depth all count as occupied.
+* ``plan_slot`` searches position and rotation of the real item outline. The item outline (plus
+  wall/neighbour clearance) and the RG2 finger pads at release must both fit; approach and retreat
+  are vertical, so the swept area equals the release envelope.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+DEFAULT_PATH = Path.home() / ".config/lockerbot/lab-drawer-space.json"
+SOURCE = "realsense_click"
+LEVELS = (1, 2)
+
+RASTER_MM = 2.0
+MIN_SIDE_MM = 40.
+MIN_AREA_MM2 = 4000.
+MAX_PLANE_RMS_MM = 6.
+MAX_PLANE_SLOPE = 0.15  # about 8.5 degrees; a drawer floor is nearly horizontal
+OCCUPIED_HEIGHT_MM = 12.  # above the floor plane = something is there (noise is below 6 mm RMS)
+MIN_COVERAGE = 0.6
+
+WALL_MARGIN_MM = 4.  # item outline to wall
+ITEM_CLEARANCE_MM = 8.  # item outline to a neighbouring item
+FINGER_THICKNESS_MM = 12.  # RG2 finger pad thickness along the closing axis
+FINGER_LENGTH_MM = 30.  # pad length across the closing axis
+FINGER_WALL_MARGIN_MM = 2.
+FINGER_ITEM_CLEARANCE_MM = 3.
+ANGLE_STEP_DEG = 15.
+ROTATION_PENALTY_MM_PER_DEG = 0.05
+MAX_ACCEPT_CHECKS = 40
+
+
+class SpaceError(RuntimeError):
+    """Taught drawer space is missing or not trustworthy."""
+
+
+# ----------------------------------------------------------------------------- floor records
+def fit_plane(points):
+    """Least-squares z = a*x + b*y + c. Returns (a, b, c, rms_mm)."""
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3 or len(points) < 3 or not np.isfinite(points).all():
+        raise ValueError("평면을 맞출 유한한 3D 점이 3개 이상 필요합니다.")
+    design = np.column_stack((points[:, 0], points[:, 1], np.ones(len(points))))
+    if np.linalg.matrix_rank(design) < 3:
+        raise ValueError("네 점이 한 직선 위에 있습니다.")
+    coefficients, *_ = np.linalg.lstsq(design, points[:, 2], rcond=None)
+    residual = points[:, 2] - design @ coefficients
+    return (*[float(v) for v in coefficients], float(math.sqrt(np.mean(residual ** 2))))
+
+
+def polygon_area(xy):
+    xy = np.asarray(xy, dtype=float)
+    x, y = xy[:, 0], xy[:, 1]
+    return float(abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) / 2.)
+
+
+def validate_corners(corners):
+    """Raise ValueError (Korean message) unless four clicked BASE points form a usable floor."""
+    corners = np.asarray(corners, dtype=float)
+    if corners.shape != (4, 3) or not np.isfinite(corners).all():
+        raise ValueError("서랍 바닥 모서리는 유한한 BASE 좌표 네 개여야 합니다.")
+    xy = corners[:, :2]
+    edges = np.roll(xy, -1, axis=0) - xy
+    lengths = np.linalg.norm(edges, axis=1)
+    if lengths.min() < MIN_SIDE_MM:
+        raise ValueError(f"변 길이가 {lengths.min():.0f} mm로 너무 짧습니다(최소 {MIN_SIDE_MM:.0f} mm).")
+    turns = edges[:, 0] * np.roll(edges[:, 1], -1) - edges[:, 1] * np.roll(edges[:, 0], -1)
+    if not (np.all(turns > 0) or np.all(turns < 0)):
+        raise ValueError("모서리가 둘레 순서가 아니거나 볼록 사각형이 아닙니다. 둘레를 따라 순서대로 다시 클릭하세요.")
+    if polygon_area(xy) < MIN_AREA_MM2:
+        raise ValueError(f"바닥 면적 {polygon_area(xy):.0f} mm²가 너무 작습니다.")
+    a, b, _, rms = fit_plane(corners)
+    if rms > MAX_PLANE_RMS_MM:
+        raise ValueError(f"네 점이 한 평면에서 {rms:.1f} mm 벗어납니다(허용 {MAX_PLANE_RMS_MM:.0f} mm). 깊이가 튄 모서리를 다시 클릭하세요.")
+    if abs(a) > MAX_PLANE_SLOPE or abs(b) > MAX_PLANE_SLOPE:
+        raise ValueError("바닥 평면이 너무 기울어 있습니다. 바닥 모서리가 맞는지 확인하세요.")
+    return a, b, rms
+
+
+def floor_record(level, corners, pixels, flange, observe_joints, observe_tcp, image_size, calibration_path):
+    """Build the dict that is saved for one level. Validates; raises ValueError."""
+    a, b, rms = validate_corners(corners)
+    _, _, c, _ = fit_plane(corners)
+    for name, values in (("관측 관절", observe_joints), ("관측 TCP", observe_tcp), ("flange", flange)):
+        values = np.asarray(values, dtype=float)
+        if values.shape != (6,) or not np.isfinite(values).all():
+            raise ValueError(f"{name} 값은 유한한 숫자 6개여야 합니다.")
+    return {
+        "level": int(level), "source": SOURCE,
+        "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "observe_joints": [float(v) for v in observe_joints], "observe_tcp": [float(v) for v in observe_tcp],
+        "flange_at_click": [float(v) for v in flange],
+        "pixels": [[float(u), float(v)] for u, v in pixels],
+        "corners_base_mm": np.asarray(corners, dtype=float).tolist(),
+        "plane": {"a": a, "b": b, "c": c, "rms_mm": rms},
+        "floor_z_mm": float(np.mean(np.asarray(corners)[:, 2])),
+        "image_size": [int(image_size[0]), int(image_size[1])],
+        "calibration_file": str(calibration_path),
+    }
+
+
+def validate_floor_record(record, level):
+    """Re-validate a stored record from its raw clicked points (never trust stored derived values)."""
+    if not isinstance(record, dict) or record.get("source") != SOURCE or record.get("level") != level:
+        raise SpaceError(f"{level}층 바닥 교시가 실제 영상 클릭으로 저장된 값이 아닙니다.")
+    try:
+        validate_corners(record["corners_base_mm"])
+        joints = np.asarray(record["observe_joints"], dtype=float)
+        if joints.shape != (6,) or not np.isfinite(joints).all():
+            raise ValueError("관측 관절값이 올바르지 않습니다.")
+    except (KeyError, ValueError, TypeError) as error:
+        raise SpaceError(f"{level}층 바닥 교시 값이 올바르지 않습니다: {error}") from error
+    return record
+
+
+def floor_plane(record):
+    a, b, c, _ = fit_plane(record["corners_base_mm"])
+    return a, b, c
+
+
+def teach_hint(levels=LEVELS):
+    return ("서랍 바닥 교시가 없습니다. 아래 순서로 만드세요.\n"
+            "  1) 서랍을 연 상태에서 서랍 안쪽이 보이는 관측 자세로 팔을 직접교시한 뒤, 교시를 해제하고 "
+            "grip TCP 대기 상태에서  bash scripts/run_lockerbot_lab.sh --teach drawer_view_<층>\n"
+            "     (서랍 열기/닫기: bash scripts/run_lockerbot_lab.sh --drawer-cycle open --level <층> --drawer-io controller)\n"
+            "  2) bash scripts/run_lockerbot_lab.sh --teach-floor --drawer-io controller   (1층→2층 순서로 서랍을 열고 "
+            f"{' '.join(f'{lv}층' for lv in levels)} 바닥 모서리 네 점을 영상에서 클릭)")
+
+
+def load_space(path, levels=LEVELS):
+    path = Path(path)
+    if not path.is_file():
+        raise SpaceError(f"{path} 가 없습니다.\n{teach_hint(levels)}")
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise SpaceError(f"{path}를 읽을 수 없습니다: {error}") from error
+    floors = data.get("floors", {}) if isinstance(data, dict) else {}
+    result, missing = {}, []
+    for level in levels:
+        record = floors.get(str(level))
+        if record is None:
+            missing.append(level)
+        else:
+            result[level] = validate_floor_record(record, level)
+    if missing:
+        raise SpaceError(f"{'·'.join(str(v) for v in missing)}층 바닥 교시가 없습니다.\n{teach_hint(missing)}")
+    return result
+
+
+def save_floor(path, record):
+    """Merge one validated floor record into the file (atomic replace; other levels are kept)."""
+    path = Path(path)
+    validate_floor_record(record, record["level"])
+    data = {"version": 1, "floors": {}}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text())
+            if isinstance(loaded, dict) and isinstance(loaded.get("floors"), dict):
+                data = loaded
+        except (OSError, ValueError):
+            pass
+    data["floors"][str(record["level"])] = record
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    os.replace(temporary, path)
+
+
+# ----------------------------------------------------------------------------- raster helpers
+@dataclass(frozen=True)
+class Grid:
+    x0: float
+    y0: float
+    width: int
+    height: int
+    step: float = RASTER_MM
+
+    def to_px(self, xy):
+        xy = np.asarray(xy, dtype=float)
+        return (xy - [self.x0, self.y0]) / self.step
+
+    def fill(self, polygon, mask=None, value=1):
+        """Rasterise a BASE-mm polygon (sub-pixel accurate)."""
+        mask = np.zeros((self.height, self.width), np.uint8) if mask is None else mask
+        points = np.round(self.to_px(polygon) * 16.).astype(np.int32).reshape(-1, 1, 2)
+        cv2.fillPoly(mask, [points], value, shift=4)
+        return mask
+
+
+def make_grid(quad_xy, pad_mm=12.):
+    quad_xy = np.asarray(quad_xy, dtype=float)
+    low, high = quad_xy.min(axis=0) - pad_mm, quad_xy.max(axis=0) + pad_mm
+    return Grid(float(low[0]), float(low[1]), int(math.ceil((high[0] - low[0]) / RASTER_MM)) + 1,
+                int(math.ceil((high[1] - low[1]) / RASTER_MM)) + 1)
+
+
+def _disc(radius_mm):
+    radius = max(1, int(math.ceil(radius_mm / RASTER_MM)))
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+
+
+def rotate(points, degrees):
+    angle = math.radians(degrees)
+    matrix = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+    return np.asarray(points, dtype=float) @ matrix.T
+
+
+# ----------------------------------------------------------------------------- occupancy
+@dataclass
+class DrawerObservation:
+    """One stationary look into an open drawer, in BASE mm."""
+    points: np.ndarray  # (N, 3) valid depth points near the floor quad
+    item_polygons: list = field(default_factory=list)  # list of (M, 2) outlines of segmented items
+    pixel_count: int = 0
+    unprojected: int = 0  # segmented items whose outline could not be projected (treated as untrusted)
+
+
+@dataclass
+class Occupancy:
+    grid: Grid
+    quad: np.ndarray  # uint8 mask of the clicked floor quadrilateral
+    occupied: np.ndarray  # bool: anything that must not be covered
+    coverage: float  # fraction of the usable floor with trusted depth
+    trusted: bool
+    detail: str
+
+    def add_item(self, polygon):
+        self.grid.fill(polygon, self.occupied.view(np.uint8))
+
+
+def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
+    corners = np.asarray(floor["corners_base_mm"], dtype=float)
+    grid = make_grid(corners[:, :2])
+    quad = grid.fill(corners[:, :2])
+    core = cv2.erode(quad, _disc(WALL_MARGIN_MM))
+    a, b, c = floor_plane(floor)
+    hit = np.zeros((grid.height, grid.width), np.uint8)
+    tall = np.zeros_like(hit)
+    points = np.asarray(observation.points, dtype=float).reshape(-1, 3)
+    if len(points):
+        px = np.floor(grid.to_px(points[:, :2]) + 0.5).astype(int)
+        inside = (px[:, 0] >= 0) & (px[:, 0] < grid.width) & (px[:, 1] >= 0) & (px[:, 1] < grid.height)
+        px, points = px[inside], points[inside]
+        hit[px[:, 1], px[:, 0]] = 1
+        above = points[:, 2] - (a * points[:, 0] + b * points[:, 1] + c) > OCCUPIED_HEIGHT_MM
+        tall[px[above, 1], px[above, 0]] = 1
+    covered = cv2.dilate(hit, _disc(4.))
+    usable = int(core.sum())
+    coverage = float((covered & core).sum()) / usable if usable else 0.
+    # Isolated noisy cells are not objects; a real item is a patch of tall cells.
+    tall = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    occupied = (tall > 0) | ((core > 0) & (covered == 0))  # no trusted depth = unknown = blocked
+    for polygon in observation.item_polygons:
+        grid.fill(polygon, occupied.view(np.uint8))
+    trusted = coverage >= min_coverage and observation.unprojected == 0
+    detail = f"깊이 신뢰 면적 {coverage * 100:.0f}% (최소 {min_coverage * 100:.0f}%), 높이 점유 셀 {int((tall > 0).sum())}개, " \
+             f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개"
+    return Occupancy(grid, quad, occupied, coverage, trusted, detail)
+
+
+# ----------------------------------------------------------------------------- planning
+@dataclass(frozen=True)
+class ItemShape:
+    label: str
+    outline: np.ndarray  # (N, 2) outline relative to the grasp point, BASE axes
+    opening_mm: float  # RG2 opening while releasing
+    closing_axis_deg: float  # BASE angle of the closing axis at pick time
+    grip_width_mm: float | None = None  # item width between the pads at release start
+
+
+@dataclass(frozen=True)
+class Placement:
+    xy: tuple
+    rotation_deg: float
+    clearance_mm: float
+    polygon: np.ndarray
+    fingers: tuple
+
+
+def _kernel(polygons):
+    extent = max(float(np.abs(p).max()) for p in polygons if len(p)) / RASTER_MM
+    half = int(math.ceil(extent)) + 2
+    kernel = np.zeros((2 * half + 1, 2 * half + 1), np.uint8)
+    for polygon in polygons:
+        points = np.round((np.asarray(polygon) / RASTER_MM + half) * 16.).astype(np.int32).reshape(-1, 1, 2)
+        cv2.fillPoly(kernel, [points], 1, shift=4)
+    return kernel.astype(np.float32), half
+
+
+def finger_polygons(opening_mm, closing_axis_deg, grip_width_mm=None):
+    """Area swept by the two RG2 finger pads while releasing (BASE axes, relative to the grasp point).
+
+    The pads start touching the item (inner faces at +/- grip_width/2) and open to +/- opening/2, so the
+    swept strip runs from the item face to the final open position plus the pad thickness. Without a
+    grip width only the final open position is used.
+    """
+    u = np.array([math.cos(math.radians(closing_axis_deg)), math.sin(math.radians(closing_axis_deg))])
+    v = np.array([-u[1], u[0]])
+    inner_start = opening_mm / 2. if grip_width_mm is None else min(grip_width_mm, opening_mm) / 2.
+    near, far = inner_start, opening_mm / 2. + FINGER_THICKNESS_MM
+    pads = []
+    for side in (-1., 1.):
+        pads.append(np.array([side * a * u + b * FINGER_LENGTH_MM / 2. * v
+                              for a, b in ((near, -1.), (far, -1.), (far, 1.), (near, 1.))]))
+    return tuple(pads)
+
+
+def _blocked_overlap(blocked, kernel, half):
+    """True where the kernel overlaps a blocked cell. Cells outside the raster count as blocked."""
+    padded = cv2.copyMakeBorder(blocked, half, half, half, half, cv2.BORDER_CONSTANT, value=1.0)
+    overlap = cv2.filter2D(padded, -1, kernel, anchor=(half, half), borderType=cv2.BORDER_CONSTANT)
+    return overlap[half:-half, half:-half] > 0.5
+
+
+def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
+    """Best free position/rotation for one item, or (None, reason).
+
+    ``accept(Placement) -> bool`` lets the caller veto candidates (e.g. unreachable poses).
+    """
+    grid, quad, occupied = occupancy.grid, occupancy.quad, occupancy.occupied.astype(np.uint8)
+    outside = quad == 0
+    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | (cv2.dilate(occupied, _disc(ITEM_CLEARANCE_MM)) > 0)
+    finger_blocked = (cv2.erode(quad, _disc(FINGER_WALL_MARGIN_MM)) == 0) | \
+                     (cv2.dilate(occupied, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0)
+    item_map, finger_map = item_blocked.astype(np.float32), finger_blocked.astype(np.float32)
+    clearance = cv2.distanceTransform((~(outside | (occupied > 0))).astype(np.uint8), cv2.DIST_L2, 3) * RASTER_MM
+    outline = np.asarray(shape.outline, dtype=float)
+    candidates, item_fits, finger_fits = [], False, False
+    for rotation in np.arange(0., 360., angle_step):
+        item_kernel, item_half = _kernel([rotate(outline, rotation)])
+        pads = finger_polygons(shape.opening_mm, shape.closing_axis_deg + rotation, shape.grip_width_mm)
+        finger_kernel, finger_half = _kernel(pads)
+        item_bad = _blocked_overlap(item_map, item_kernel, item_half)
+        finger_bad = _blocked_overlap(finger_map, finger_kernel, finger_half)
+        item_fits |= bool((~item_bad).any())
+        finger_fits |= bool((~finger_bad).any())
+        rows, cols = np.nonzero(~item_bad & ~finger_bad)
+        wrapped = abs(math.remainder(rotation, 360.))
+        for row, col in zip(rows, cols):
+            score = float(clearance[row, col]) - ROTATION_PENALTY_MM_PER_DEG * wrapped
+            candidates.append((score, int(row), int(col), float(rotation)))
+    if not candidates:
+        if not item_fits:
+            return None, "물품 윤곽이 벽·기존 물품 여유를 포함해 들어갈 빈 곳이 없습니다."
+        if not finger_fits:
+            return None, "윤곽은 들어가지만 RG2 손가락 접근·놓기·후퇴 여유가 없습니다."
+        return None, "윤곽과 손가락 여유를 동시에 만족하는 자리가 없습니다."
+    candidates.sort(key=lambda entry: -entry[0])
+    checked = 0
+    for score, row, col, rotation in candidates:
+        xy = (grid.x0 + col * grid.step, grid.y0 + row * grid.step)
+        placement = Placement(
+            xy, rotation, float(clearance[row, col]), rotate(outline, rotation) + xy,
+            tuple(pad + xy for pad in finger_polygons(shape.opening_mm, shape.closing_axis_deg + rotation, shape.grip_width_mm)))
+        if accept is None or accept(placement):
+            return placement, ""
+        checked += 1
+        if checked >= MAX_ACCEPT_CHECKS:
+            break
+    return None, "빈 자리는 있지만 로봇이 도달하거나 접근할 수 없는 자세입니다."
+
+
+def plan_items(occupancy, shapes, *, accept=None):
+    """Plan several items on one level, largest first; each placement becomes occupied for the next.
+
+    Returns (placed: {index: Placement}, failed: {index: reason}).
+    """
+    order = sorted(range(len(shapes)), key=lambda i: -polygon_area(shapes[i].outline) if len(shapes[i].outline) >= 3 else 0.)
+    placed, failed = {}, {}
+    for index in order:
+        checker = None if accept is None else (lambda placement, i=index: accept(i, placement))
+        placement, reason = plan_slot(occupancy, shapes[index], accept=checker)
+        if placement is None:
+            failed[index] = reason
+        else:
+            placed[index] = placement
+            occupancy.add_item(placement.polygon)
+    return placed, failed

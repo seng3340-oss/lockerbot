@@ -1,0 +1,68 @@
+# 출근 시연(lab entry) 실행 안내
+
+`scripts/lab_entry.py`는 실물 M0609 + RG2 + D435i로 **출근**을 처음부터 끝까지 진행하는 터미널 시연입니다.
+화면(UI) 없이 터미널에서 말하고 듣습니다.
+
+## 흐름
+
+```text
+"Hello ROKEY" → 고개를 듦(인사 자세) → 얼굴 확인(InsightFace, 팀원 4명)
+  → 로봇이 이름을 불러 인사(TTS) → 마이크로 용건 말하기(STT → GPT‑4o 의도 해석)
+  → 출근: 본인 출입증 확인 → 가져가도 되는지 묻고(음성 예/아니요) → 카드 파지 → 수납함 상판에 놓기
+  → 테이블 중앙 스캔 → 물품이 있으면 서랍을 열어(1·2층 중 빈 자리 검증) 넣고 닫기 → 마무리 인사
+```
+
+- 사용자 확인은 얼굴 DB(`face_db_insightface.npz`)의 이름(`jihwan`, `seungmuk`, `hojin`, `soeun`)을 그대로 사용자 ID로 씁니다.
+  출입증은 `<이름>_card` 클래스이며 얼굴 주인과 다르면 진행하지 않습니다.
+- 외출·퇴근·물품 반환 요청은 의도 해석까지는 되지만 아직 이 시연에 연결되어 있지 않습니다.
+  **연결 지점은 `lab_entry.run()`의 `UNSUPPORTED_TASK_TEXT` 분기**입니다. 이 지점에서 `intent`
+  (`GO_OUT`, `CHECK_OUT`, `RETURN`, `NEED`)와 인식된 `user`를 받아 외출·퇴근 담당 로직을 호출하면 됩니다.
+- 음성 도구는 `WakeupWord_STT_LLM`의 가상환경에서 `scripts/lab_voice_worker.py`로 실행합니다(로봇 환경에 패키지를 더 깔지 않음).
+  말하기: edge‑tts(한국어 신경망 음성) → OpenAI TTS → spd‑say 순서로 시도합니다. 마이크가 없거나 네트워크가 끊기면 키보드 입력 +
+  키워드 해석으로 자동 전환합니다.
+
+## 준비
+
+| 항목 | 위치 / 명령 |
+| --- | --- |
+| 얼굴 DB | `training/face_recognition_test/face_db_insightface.npz` (개인 얼굴 특징이라 `.gitignore`로 Git 제외. 팀 공유본을 복사) |
+| 얼굴 모델 | `pip install insightface` (처음 실행 때 buffalo_l 자동 다운로드) |
+| 음성 | `WakeupWord_STT_LLM/.venv` (sherpa‑onnx, openai, edge‑tts)와 같은 폴더의 `.env`의 `OPENAI_API_KEY` |
+| 로봇 드라이버 | `bash scripts/start_lockerbot_lab_driver.sh --robot-host 192.168.1.100` (터미널 1) |
+| 서랍 바닥 교시 | 아래 "서랍 자리 계획" |
+
+## 실행
+
+```bash
+cd ~/ws_cobot_pjt2
+# 얼굴 → 인사 → 음성 대화 → 출근 (서랍은 중앙 슬롯)
+bash scripts/run_lockerbot_lab.sh --execute --model-layout --drawer-io controller
+# 서랍 안 빈 자리를 영상으로 검증해 배치
+bash scripts/run_lockerbot_lab.sh --execute --drawer-plan --model-layout --drawer-io controller
+# 로봇 없이 얼굴·음성·카드 확인만
+bash scripts/run_lockerbot_lab.sh --observe
+```
+
+시험용 옵션(기본은 모두 꺼짐): `--test-unknown-face [--test-user jihwan]` 등록 안 된 얼굴을 지정 사용자로 처리,
+`--accept-any-card` 카드 종류와 무관하게 본인 카드로 처리, `--typed-input` 마이크 대신 키보드, `--no-voice` 음성 안내 끄기.
+
+## 서랍 자리 계획 (`--drawer-plan`)
+
+```bash
+bash scripts/run_lockerbot_lab.sh --drawer-cycle open --level 1 --drawer-io controller   # 서랍 열기
+bash scripts/run_lockerbot_lab.sh --teach drawer_view_1                                  # 직접교시로 안쪽이 보이는 자세 저장
+bash scripts/run_lockerbot_lab.sh --drawer-cycle close --level 1 --drawer-io controller
+# 2층도 --level 2 / drawer_view_2 로 반복
+bash scripts/run_lockerbot_lab.sh --teach-floor --drawer-io controller                   # 1층→2층 바닥 네 모서리를 영상에서 클릭
+```
+
+클릭은 좌표 기록만 하고 팔은 움직이지 않습니다(`u` 되돌리기, `r` 처음부터, Enter 저장, `q` 취소). 물품 윤곽·기존 물품·RG2 손가락 여유를
+검사해 들어갈 자리가 있을 때만 집습니다. 판단 근거는 `~/.local/state/lockerbot/drawer_<층>F_observed.png`로 저장됩니다.
+
+## 코드 통합 기준 (PR #8 · #9 · #12 이후)
+
+- **기준 흐름은 이 시연(`scripts/lab_entry.py`)** 입니다. 얼굴 → 대화 → 카드 → 서랍 개폐 → 물품 수납이 실물에서 끝까지 검증된 유일한 경로입니다.
+- PR #12의 `depth_grasp_sequence.py`는 단독 시험 스크립트입니다(홈 관측 → 대상 XY 상공 → 근접 재촬영 → 파지). 상황 실행기에 아직 연결되어 있지 않다고
+  PR 문서에도 적혀 있습니다. 이 시연의 `scan_items`(실루엣 투영 폭·짧은 변 방향·파지 깊이)와 목적이 같으므로 **파지 계산은 시연 쪽을 쓰고,
+  PR #12의 "대상 상공 근접 재촬영"과 안전 예외·정지·감시 계층은 다음 단계에서 이 시연의 물품 파지 앞뒤에 끼워 넣는 후속 작업**으로 둡니다.
+- PR #8의 Modbus/DO 전송과 PR #12의 안전 정지·이동 감시는 `ros_driver_transport.py`에서 함께 동작하도록 합쳤습니다.

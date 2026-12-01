@@ -137,7 +137,7 @@ class ReturnPlan:
         return OperationStatus(code, "일부 반환 대상을 확인해야 합니다. 실제 반환은 수행하지 않았습니다.")
 
 
-def validate_context(request, session, now):
+def validate_session(request, session, now):
     require_time(now, "now")
     require_time(session.expires_at, "session.expires_at")
     for field, value in (("session_id", request.session_id), ("task_id", request.task_id),
@@ -149,6 +149,10 @@ def validate_context(request, session, now):
         raise SelectionError(Code.NOT_RECOGNIZED, "사용자 인증이 완료되지 않았습니다.")
     if now >= session.expires_at:
         raise SelectionError(Code.SESSION_EXPIRED, "인증 세션이 만료되었습니다.")
+
+
+def validate_context(request, session, now):
+    validate_session(request, session, now)
     if request.task_type not in ("GO_OUT", "CHECK_OUT"):
         raise SelectionError(Code.INVALID_REQUEST, "외출(GO_OUT)·퇴근(CHECK_OUT)만 지원합니다.")
     if type(request.return_access_card) is not bool:

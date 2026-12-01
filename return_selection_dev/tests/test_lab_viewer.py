@@ -107,6 +107,16 @@ class BadgeWithoutColorFinderTests(unittest.TestCase):
         return vision, patch.object(vm, "_predict", side_effect=lambda *a, **k: [
             card(index, x) for index, x in enumerate(next(frames))])
 
+    def test_the_card_tilt_preview_runs_with_the_yolo_finder_and_shows_the_live_frame(self):
+        vision, predict = self.make(*[["jihwan_card"]] * 100000)
+        vision._preview_enabled = True
+        vision._vision.detection_from_mask = lambda *a, **k: None
+        vision._preview = Mock()
+        vision._detection_lines = lambda detections: []
+        with predict:
+            vision.show_card_preview(.05, "Tilt the card toward the robot")
+        vision._preview.assert_called()
+
     def test_the_viewer_class_has_no_color_finder_left(self):
         self.assertFalse(hasattr(vm.LabVision, "_pose_finder_for"))
         self.assertNotIn("import model_detectors", Path(vm.__file__).read_text())

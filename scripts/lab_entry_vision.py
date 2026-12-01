@@ -480,7 +480,7 @@ class LabVision:
                 return
             with self._lock:
                 image, _ = self._read()
-                detections = self._YoloCardFinder(self, self._any_card_as or "card", CARD_GRASP_CONF).find(image)
+                detections = _YoloCardFinder(self, self._any_card_as or "card", CARD_GRASP_CONF).find(image)
             self._preview(image, [text, f"{max(0., end - time.monotonic()):.0f}s", *self._detection_lines(detections)],
                           detections=detections)
 

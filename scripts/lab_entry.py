@@ -95,6 +95,8 @@ PUSH_CONTACT_MIN_MM = 5.  # 물품 집기가 내려가는 가장 낮은 손끝 �
 PUSH_CONTACT_MAX_MM = 18.
 PUSH_FLOOR_GUARD_MM = 3.  # --push-lower 로 더 내려도 서랍 바닥 위 이 높이 아래로는 가지 않는다
 PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
+DRAWER_ZONE_MARGIN_MM = 40.  # 서랍 바닥 영역에서 이만큼 바깥까지, 바닥 위 DRAWER_ZONE_MIN_Z_MM 이상이면 '서랍 위 작업 구역'
+DRAWER_ZONE_MIN_Z_MM = 30.
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
 PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
 MAX_PUSHES_PER_LEVEL = 3
@@ -1092,6 +1094,17 @@ class LabMotion:
             raise
         verify_move_arrival(self.robot, target)
 
+    def in_drawer_zone(self, floor, tcp):
+        """True when the tool is already above the open drawer (e.g. at its observation pose): no detour is needed."""
+        import numpy as np
+        import lab_drawer_space as space
+
+        corners = np.asarray(floor["corners_base_mm"], dtype=float)
+        low, high = corners[:, :2].min(axis=0) - DRAWER_ZONE_MARGIN_MM, corners[:, :2].max(axis=0) + DRAWER_ZONE_MARGIN_MM
+        a, b, c = space.floor_plane(floor)
+        return bool(np.all(np.asarray(tcp[:2]) >= low) and np.all(np.asarray(tcp[:2]) <= high)
+                    and tcp[2] >= a * tcp[0] + b * tcp[1] + c + DRAWER_ZONE_MIN_Z_MM)
+
     def execute_push(self, floor, push):
         """Nudge one item toward the wall: closed gripper, tilted, slow short strokes, then straight up.
 
@@ -1111,8 +1124,10 @@ class LabMotion:
             self.set_grip_force(PUSH_GRIP_FORCE_N)
         self.robot.gripper("c")
         time.sleep(1.)
-        self.joint("서랍 Safe Point", SAFE)
         current, _ = self.robot.tcp()
+        if not self.in_drawer_zone(floor, current):  # from the drawer's observation pose there is nothing to detour around
+            self.joint("서랍 Safe Point", SAFE)
+            current, _ = self.robot.tcp()
         self.robot.move_camera_view(current, poses["hover"])
         try:
             self.calibrate_force(monitor)

@@ -515,6 +515,26 @@ class PushExecutionTests(unittest.TestCase):
         above = np.asarray(self.activity.line.mock_calls[0].args[0][:3])
         self.assertAlmostEqual(lab.PUSH_DESCENT_GUARD_MM, float(above[2] - start[2]), places=6)
 
+    def test_a_push_from_the_drawer_observation_pose_does_not_detour_through_the_safe_point(self):
+        self.activity.robot.tcp.return_value = ([80., 50., 150., 0., 180., 0.], 0)  # above the drawer floor
+        self.motion.execute_push(record(), self.push(30.))
+        self.assertNotIn(call.joint("서랍 Safe Point", lab.SAFE), self.activity.mock_calls)
+        self.activity.robot.move_camera_view.assert_called_once()
+
+    def test_a_push_started_away_from_the_drawer_still_goes_through_the_safe_point_first(self):
+        self.activity.robot.tcp.return_value = ([400., 200., 300., 0., 180., 0.], 0)  # over the table
+        self.motion.execute_push(record(), self.push(30.))
+        calls = self.activity.mock_calls
+        self.assertIn(call.joint("서랍 Safe Point", lab.SAFE), calls)
+        self.assertLess(calls.index(call.joint("서랍 Safe Point", lab.SAFE)),
+                        min(i for i, c in enumerate(calls) if c[0] == "robot.move_camera_view"))
+
+    def test_a_tool_too_low_inside_the_drawer_is_not_in_the_free_zone(self):
+        motion = object.__new__(lab.LabMotion)
+        self.assertTrue(motion.in_drawer_zone(record(), [80., 50., 100., 0., 180., 0.]))
+        self.assertFalse(motion.in_drawer_zone(record(), [80., 50., 20., 0., 180., 0.]))  # next to the floor
+        self.assertFalse(motion.in_drawer_zone(record(), [80., 400., 100., 0., 180., 0.]))  # far outside in Y
+
     def test_the_same_force_monitor_watches_every_move_of_one_push(self):
         self.motion.execute_push(record(), self.push(30.))
         monitors = {id(c.kwargs["monitor"]) for c in self.activity.guarded.mock_calls}

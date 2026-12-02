@@ -1,0 +1,4 @@
+# lockerbot_world (ontology/SPARQL, behavior tree). Install into the same venv as lockerbot_voice:
+#   PYTHONNOUSERSITE=1 .venv/bin/pip install -r ws_cobot2/src/lockerbot_world/requirements.txt
+rdflib==7.6.0
+py-trees==2.6.0

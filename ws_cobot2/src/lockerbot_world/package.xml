@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>lockerbot_world</name>
+  <version>0.1.0</version>
+  <description>LockerBot world model: ontology (RDF/Turtle) + live state from lockerbot_storage, SPARQL competency queries, world_state_node, action planner (BFS / A*) and behavior-tree executor.</description>
+  <maintainer email="seng3340@users.noreply.github.com">lockerbot team</maintainer>
+  <license>UNLICENSED</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>builtin_interfaces</exec_depend>
+  <exec_depend>lockerbot_interfaces</exec_depend>
+  <exec_depend>lockerbot_storage</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <!-- rdflib, py_trees: pip (lockerbot_voice/requirements.txt) -->
+  <test_depend>python3-pytest</test_depend>
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

@@ -1,0 +1,9 @@
+# Any node -> world_state_node. Runs one named competency query (lockerbot_world/queries.py)
+# over the ontology + live world graph. Raw SPARQL is not accepted.
+string query
+# JSON object with the query's parameters, e.g. {"user": "soeun", "purpose": "lip_care"}.
+string params_json
+---
+lockerbot_interfaces/OperationStatus status
+# JSON array of rows (objects keyed by SELECT variable).
+string result_json

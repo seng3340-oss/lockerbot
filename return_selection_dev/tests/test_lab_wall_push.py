@@ -344,6 +344,36 @@ class GlareRetryFlowTests(unittest.TestCase):
         self.assertAlmostEqual(floor["observe_joints"][0] + lab.DRAWER_REVIEW_J1_DEG[0], turned[0].args[1][0])
 
 
+class NarrowGapPushTests(unittest.TestCase):
+    """Two items only about 34 mm apart: the pusher fits between them because the tip starts only 5 mm behind the face."""
+
+    def two_items(self, gap):
+        top = box(60, 100, 60 + 0., 80)  # pushed toward the +Y wall, the pusher stands in the gap below it
+        low = box(60, 100, 60 - gap - 20., 60 - gap)
+        occ = occupancy(labels=("ear_phone_case", "car_key"), polygons=[top, low])
+        occ.push_directions = ((0., 1.), (0., -1.))
+        return occ
+
+    def test_the_tip_starts_5_mm_behind_the_rear_face(self):
+        self.assertEqual(5., space.PUSH_APPROACH_GAP_MM)
+
+    def test_a_34_mm_gap_is_enough_for_the_pusher_to_go_in_behind_the_item(self):
+        occ = self.two_items(34.)
+        explain = []
+        push = space.plan_push(occ, 0, (0., 1.), explain)
+        self.assertIsNotNone(push, explain)
+        self.assertAlmostEqual(5., float(np.linalg.norm(np.array(push.contact_xy) - np.array(push.start_xy))), places=6)
+
+    def test_the_former_8_mm_approach_gap_would_have_refused_the_same_scene(self):
+        with patch.object(space, "PUSH_APPROACH_GAP_MM", 8.):
+            self.assertIsNone(space.plan_push(self.two_items(34.), 0, (0., 1.)))
+
+    def test_a_much_narrower_gap_is_still_refused(self):
+        explain = []
+        self.assertIsNone(space.plan_push(self.two_items(14.), 0, (0., 1.), explain))
+        self.assertIn("뒤쪽 공간", explain[0])
+
+
 class SidePushOnlyTests(unittest.TestCase):
     """The drawer opens along BASE X: pushing along X would drag the gripper against the drawer."""
 

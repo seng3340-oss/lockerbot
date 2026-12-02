@@ -97,7 +97,7 @@ PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
 PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
 MAX_PUSHES_PER_LEVEL = 3
-PUSHABLE_LABELS = ("car_key", "ear_phone_case")  # 납작한 물품만. 캔·립밤은 굴러가거나 쓰러질 수 있어 제외(--push-all 로 해제)
+PUSHABLE_LABELS = ("car_key", "ear_phone_case", "lip_balm")  # 립밤은 눕혀 놓은 원통이라 긴 방향으로만 민다(옆으로 밀면 굴러감). 캔은 제외(--push-all 로 해제)
 PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
 DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
 
@@ -535,6 +535,7 @@ class LabMotion:
     soft_grip = True
     wall_push = False
     pushable_labels = PUSHABLE_LABELS
+    pending_push = None
     push_force_n = PUSH_FORCE_LIMIT_N  # 밀기 외력 한계(--push-force)
     push_lower_mm = 0.  # 밀기 접촉 높이를 이만큼 더 낮춘다(--push-lower)
     card_holder = None  # lab_card_holder.CardHolder: 교시한 카드 꽂이 자세. None 이면 수납함 상판에 놓는 예전 동작
@@ -1135,6 +1136,27 @@ class LabMotion:
               flush=True)
         return True
 
+    def report_push_result(self, space, occupancy):
+        """After a push: how far the item really moved, compared with the plan, and how far it still is from the wall."""
+        import numpy as np
+
+        pending, self.pending_push = self.pending_push, None
+        if pending is None:
+            return
+        push, before, label = pending
+        direction = np.asarray(push.direction, dtype=float)
+        expected = before + direction * push.distance_mm
+        same = [o for o in occupancy.objects if o.label == label]
+        if not same:
+            print(f"[밀기 확인] {label}를 다시 찾지 못했습니다.", flush=True)
+            return
+        obj = min(same, key=lambda o: float(np.linalg.norm(o.polygon.mean(axis=0) - expected)))
+        shift = obj.polygon.mean(axis=0) - before
+        along, side = float(shift @ direction), float(shift @ np.array([-direction[1], direction[0]]))
+        gap = space.wall_gap_mm(occupancy, obj.polygon, direction)
+        print(f"[밀기 확인] {label}: 계획 {push.distance_mm:.0f} mm → 실제 {along:.0f} mm(옆 {side:+.0f} mm). "
+              f"벽 쪽으로 아직 {gap:.0f} mm 남음(계획 여유 {space.WALL_MARGIN_MM:g} mm).", flush=True)
+
     def store_items_planned(self, detections, level_order, floors, vision, calibration, correction, record):
         """Plan every placement from the taught drawer floor BEFORE lifting anything.
 
@@ -1172,6 +1194,13 @@ class LabMotion:
                 print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
                 self.save_occupancy_image(level, floor, occupancy)
                 self.save_observation(level, observation)
+                for obj in occupancy.objects:
+                    if obj.mask_polygon is not None:
+                        shift = obj.polygon.mean(axis=0) - obj.mask_polygon.mean(axis=0)
+                        print(f"[서랍 계획] {obj.label} 윤곽을 깊이 기준으로 보정: 중심 {shift[0]:+.1f}, {shift[1]:+.1f} mm, "
+                              f"가로·세로 {np.ptp(obj.mask_polygon, axis=0)[0]:.0f}×{np.ptp(obj.mask_polygon, axis=0)[1]:.0f} → "
+                              f"{np.ptp(obj.polygon, axis=0)[0]:.0f}×{np.ptp(obj.polygon, axis=0)[1]:.0f} mm", flush=True)
+                self.report_push_result(space, occupancy)
                 current_picks = list(todo)
                 if not occupancy.trusted:
                     for pick in current_picks:
@@ -1221,6 +1250,8 @@ class LabMotion:
                 pushed = False
                 for step in steps:
                     if step[0] == "push":
+                        moved = occupancy.objects[step[1].object_index]
+                        self.pending_push = (step[1], moved.polygon.mean(axis=0), moved.label)
                         if self.execute_push(floor, step[1]) is False:
                             print("[서랍 계획] 외력을 읽을 수 없어 벽 밀기를 끄고 다시 계획합니다.", flush=True)
                             self.wall_push = False

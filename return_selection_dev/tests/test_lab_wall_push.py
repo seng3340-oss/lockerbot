@@ -177,6 +177,88 @@ class OutwardPushTests(unittest.TestCase):
         self.assertTrue(all(push.direction != (1., 0.) for push in pushes))
 
 
+class DepthOutlineTests(unittest.TestCase):
+    """The depth gives the real footprint; the camera silhouette of a tall item sticks out on the camera side."""
+
+    def build(self, silhouette, slabs, labels=("car_key",)):
+        points = floor_points(extra=[slab(*args) for args in slabs])
+        return space.build_occupancy(record(), space.DrawerObservation(points, silhouette, 0, 0, list(labels)))
+
+    def test_an_oversized_silhouette_is_replaced_by_the_depth_outline(self):
+        occ = self.build([box(60, 112, 35, 65)], [(60, 100, 35, 65)])  # silhouette 12 mm too long on the +x side
+        obj = occ.objects[0]
+        self.assertIsNotNone(obj.mask_polygon)
+        self.assertAlmostEqual(100., obj.polygon[:, 0].max(), delta=2.5)
+        self.assertAlmostEqual(112., obj.mask_polygon[:, 0].max())
+
+    def test_the_planned_push_starts_from_the_depth_face_not_the_silhouette_face(self):
+        occ = self.build([box(48, 100, 35, 65)], [(60, 100, 35, 65)])  # silhouette 12 mm too long on the -x side
+        push = space.plan_push(occ, 0, (1., 0.))
+        self.assertIsNotNone(push)
+        self.assertAlmostEqual(60., push.contact_xy[0], delta=2.5)  # rear face = where the item really is
+
+    def test_a_silhouette_without_matching_depth_is_kept(self):
+        occ = self.build([box(60, 100, 35, 65)], [])  # nothing tall under it
+        self.assertIsNone(occ.objects[0].mask_polygon)
+
+    def test_each_item_gets_its_own_height_not_the_tallest_cell_of_the_drawer(self):
+        occ = self.build([box(20, 50, 35, 65), box(100, 130, 35, 65)],
+                         [(20, 50, 35, 65, 20.), (100, 130, 35, 65, 55.)], labels=("car_key", "ear_phone_case"))
+        self.assertAlmostEqual(20., occ.objects[0].height_mm, delta=3.)
+        self.assertAlmostEqual(55., occ.objects[1].height_mm, delta=3.)
+
+
+class LipBalmPushTests(unittest.TestCase):
+    """A lying lip balm may be pushed along its length (it slides) but never across it (it would roll)."""
+
+    def directions(self, polygon, label="lip_balm"):
+        occ = occupancy(labels=(label,), polygons=[polygon])
+        return {push.direction for push in space._candidate_pushes(occ, {label}, None, [])}
+
+    def test_lip_balm_is_pushable_by_default(self):
+        self.assertIn("lip_balm", lab.PUSHABLE_LABELS)
+        self.assertNotIn("candy_can", lab.PUSHABLE_LABELS)
+
+    def test_a_lip_balm_lying_along_x_is_only_pushed_along_x(self):
+        found = self.directions(box(20, 100, 40, 58))  # 80 x 18 mm, left of the middle
+        self.assertTrue(found)
+        self.assertTrue(all(d[1] == 0. for d in found), found)
+
+    def test_a_lip_balm_lying_along_y_is_only_pushed_along_y(self):
+        found = self.directions(box(30, 48, 38, 62))  # 18 x 24 mm: room behind it for the pusher
+        self.assertTrue(found)
+        self.assertTrue(all(d[0] == 0. for d in found), found)
+
+    def test_other_flat_items_still_go_any_outward_way(self):
+        found = self.directions(box(20, 100, 40, 58), label="car_key")
+        self.assertTrue(any(d[1] != 0. for d in found))
+
+    def test_wall_gap_is_what_is_left_before_the_floor_edge(self):
+        occ = occupancy(polygons=[box(20, 60, 35, 65)])
+        gap = space.wall_gap_mm(occ, box(20, 60, 35, 65), (-1., 0.))
+        self.assertAlmostEqual(20., gap, delta=2.)
+
+
+class PushResultReportTests(unittest.TestCase):
+    def test_the_measured_shift_is_compared_with_the_plan(self):
+        motion = object.__new__(lab.LabMotion)
+        before = np.array([80., 50.])
+        motion.pending_push = (space.Push(0, "car_key", (-1., 0.), 40., (60., 50.), (68., 50.), (28., 50.), 24.), before, "car_key")
+        after = occupancy(polygons=[box(24, 64, 35, 65)])  # moved 36 mm instead of 40
+        with patch("builtins.print") as printed:
+            motion.report_push_result(space, after)
+        text = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        self.assertIn("계획 40 mm → 실제 36 mm", text)
+        self.assertIsNone(motion.pending_push)
+
+    def test_nothing_is_reported_without_a_push(self):
+        motion = object.__new__(lab.LabMotion)
+        motion.pending_push = None
+        with patch("builtins.print") as printed:
+            motion.report_push_result(space, occupancy())
+        printed.assert_not_called()
+
+
 class PushExecutionTests(unittest.TestCase):
     def setUp(self):
         self.activity = Mock()

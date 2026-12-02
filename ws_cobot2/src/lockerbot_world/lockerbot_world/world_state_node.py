@@ -1,10 +1,12 @@
 """world_state_node: keeps the LockerBot world graph and answers named SPARQL queries.
 
-  /lockerbot/world/query   (lockerbot_interfaces/srv/QueryWorld)  named competency query -> JSON rows
-  /lockerbot/world/fact    (std_msgs/String, JSON)                 runtime facts from perception/robot:
+  /lockerbot/world/query   (lockerbot_interfaces/srv/QueryWorld)  ask: named competency query -> JSON rows;
+        query "explore" (params user, text) = Explorer: {"items": [...], "empty": bool, "hint": str|null}
+  /lockerbot/world/fact    (std_msgs/String, JSON)                 tell: runtime facts from perception/robot:
         {"fact": "drawer_open", "location": "drawer:main:level:1", "value": true}
         {"fact": "occludes", "blocker": "item-a", "target": "item-b", "value": true}
         {"fact": "clear_occlusions"}
+        {"fact": "item_at", "item": "item-a", "location": "temp:1", "status": "STORED"}   (executed step)
   /lockerbot/world/snapshot (std_msgs/String, JSON, latched)       published after every change
   ~/reload                 (std_srvs/Trigger)                      re-read the SQLite storage now
 
@@ -71,7 +73,10 @@ class WorldStateNode(Node):
     def on_query(self, request, response):
         try:
             params = json.loads(request.params_json or "{}")
-            rows = self.world.rows(request.query, **params)
+            if request.query == "explore":
+                rows = self.world.ground(params["user"], params["text"])
+            else:
+                rows = self.world.rows(request.query, **params)
             response.result_json = json.dumps(rows, ensure_ascii=False, default=str)
             response.status = OperationStatus(success=True, code=OperationStatus.OK)
         except KeyError as error:
@@ -96,6 +101,8 @@ class WorldStateNode(Node):
                 self.world.set_occlusion(fact["blocker"], fact["target"], bool(fact.get("value", True)))
             elif kind == "clear_occlusions":
                 self.world.clear_occlusions()
+            elif kind == "item_at":
+                self.world.tell_item(fact["item"], fact.get("location", ""), fact.get("status", "STORED"))
             else:
                 raise ValueError(f"unknown fact {kind}")
         except (KeyError, ValueError, json.JSONDecodeError) as error:

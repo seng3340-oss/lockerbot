@@ -101,7 +101,13 @@ class ApproachRobot(Robot):
 
     def gripper(self, command):
         # o는 열기, c는 닫기다. 서비스 응답은 명령 전달을 뜻한다.
-        self.request("gripper", timeout=2, command=command)
+        try:
+            response = self.request("gripper", timeout=2, command=command)
+        except RuntimeError as error:
+            print(f"[그리퍼] 명령 {command!r} 실패: {error}", flush=True)
+            raise
+        print(f"[그리퍼] 명령 {command!r} 수락: {response.message or '-'}", flush=True)
+        return response
 
     def check_path(self, expected_start, destination, deadline):
         return self.check_segments(expected_start, (destination,), deadline)

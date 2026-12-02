@@ -96,6 +96,15 @@ PUSH_CONTACT_MAX_MM = 18.
 PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 DRAWER_ZONE_MARGIN_MM = 40.  # 서랍 바닥 영역에서 이만큼 바깥까지, 바닥 위 DRAWER_ZONE_MIN_Z_MM 이상이면 '서랍 위 작업 구역'
 DRAWER_ZONE_MIN_Z_MM = 30.
+PRESS_FORCE_N = 3.  # 벽쪽 물품을 위에서 누를 때: 수직 외력이 이만큼 변하면 닿은 것으로 보고 멈춘다(2층 서랍 보호)
+PRESS_EXTRA_MM = 4.  # 측정한 윗면보다 이만큼 아래까지만 내려가 본다(닿지 않으면 허공이므로 끌지 않음)
+PRESS_FLOOR_GUARD_MM = 3.  # 누르는 손끝은 서랍 바닥 위 이 높이 아래로 내려가지 않는다
+PRESS_SPEED_MM_S = 5.
+SLIDE_SPEED_MM_S = 8.
+SLIDE_STROKE_MM = 10.  # 끌기를 이 거리씩 끊어 외력을 확인한다
+SLIDE_EXTRA_DOWN_N = 5.  # 끄는 동안 누르는 힘이 처음보다 이만큼 더 커지면 멈춘다
+CARD_PULL_MM = 70.  # 꽂이에서 카드를 뽑을 때 카드 방향으로 드는 거리(꽂이 깊이 약 40 mm + 여유)
+CARD_TRAY_CLEAR_MM = 60.  # 트레이 위 카드 놓기 접근 높이(카드 아래 끝 기준)
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
 PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
 MAX_PUSHES_PER_LEVEL = 3
@@ -197,7 +206,7 @@ def new_dialog(args):
 
 
 UNSUPPORTED_TASK_TEXT = {
-    "GO_OUT": "외출", "CHECK_OUT": "퇴근", "RETURN": "물품 반환", "NEED": "물품 반환",
+    "RETURN": "물품 반환", "NEED": "물품 반환",
 }
 
 
@@ -828,12 +837,30 @@ class LabMotion:
         # 집기 순서는 scripts/card_tracker/track_card_v5.py 의 execute_card_grasp 와 같다:
         # MoveJ 접근 → 직선 구간 IK 사전 검사 → 저속 MoveJ 진입(특이점 회피) → RG2 닫기 → 들기 → 접근점 복귀.
         # 달라지는 점은 마지막에 카드를 홀더가 아니라 수납함 고정 상판에 놓는 것뿐이다.
-        from track_card_v5 import GRIPPER_SETTLE_SECONDS, make_approach_plan
-
         slot = self.card_holder.slot(self.card_user) if self.card_holder is not None else None
         above = release = None
         if slot is None:
             above, release = require_vertical_teaching(self.teaching, CARD_POINTS)
+        self.grab_card(tracker, view, target)
+        if slot is not None:
+            self.insert_card(slot)
+            return
+        print("[카드] 파지 완료. 수납함 고정 상판으로 이동합니다.", flush=True)
+        self.taught("card_drop_above")
+        self.line(release, speed=25.)
+        self.robot.gripper("o")
+        time.sleep(1.)
+        self.line(above, speed=25.)
+        print("[카드] 수납함 고정 상판 위에 놓았습니다.", flush=True)
+
+    def grab_card(self, tracker, view, target, *, lift_mm=None):
+        """v5 카드 집기: MoveJ 접근 → 저속 진입 → RG2 닫기 → 카드 방향으로 들기 → 접근점 복귀(카드를 쥔 채 끝남).
+
+        lift_mm: 카드 방향(손끝 +Z 반대)으로 드는 거리. None 이면 v5 기본(LIFT_MM). 꽂이에서 뽑을 때는 더 길게.
+        """
+        import numpy as np
+        from track_card_v5 import GRIPPER_SETTLE_SECONDS, make_approach_plan
+
         plan = make_approach_plan(view, target)
         if plan is None:
             raise RuntimeError("카드 집기점이 v5 접근 범위 밖입니다.")
@@ -842,6 +869,10 @@ class LabMotion:
             self.robot.gripper("o")
             self.set_grip_force(CARD_GRIP_FORCE_N)  # 카드는 검증된 최대 힘(이전 물품 파지로 낮아진 힘을 되돌린다)
         approach, grasp, retreat = self.choose_card_route(tracker, view, plan, 0.)
+        if lift_mm is not None:
+            from scipy.spatial.transform import Rotation
+            axis = Rotation.from_euler("ZYZ", grasp[3:], degrees=True).apply([0., 0., 1.])  # 카드 안쪽 방향
+            retreat = [*(float(v) for v in (np.asarray(grasp[:3]) - axis * lift_mm)), *grasp[3:]]
         if self.card_reach_mm:
             # grip TCP를 J6 쪽으로 card_reach_mm 짧게 잡은 것과 같다: 접근점은 그대로 두고 진입점과 들기점만 더 깊이.
             from scipy.spatial.transform import Rotation
@@ -859,16 +890,6 @@ class LabMotion:
         except RuntimeError as error:  # PathRejected 포함. 이동 중 오류는 move_with_recovery 가 처리한다.
             print(f"[경고] 최종 직선 경로 사전 검사에 걸렸지만 집기를 계속합니다: {error}", flush=True)
         self.enter_card(tracker, approach, grasp, retreat, GRIPPER_SETTLE_SECONDS)
-        if slot is not None:
-            self.insert_card(slot)
-            return
-        print("[카드] 파지 완료. 수납함 고정 상판으로 이동합니다.", flush=True)
-        self.taught("card_drop_above")
-        self.line(release, speed=25.)
-        self.robot.gripper("o")
-        time.sleep(1.)
-        self.line(above, speed=25.)
-        print("[카드] 수납함 고정 상판 위에 놓았습니다.", flush=True)
 
     def store_items(self, detections, level, correction, record):
         # The taught corners bound the real tray in BASE XY. Unrelated
@@ -1207,6 +1228,114 @@ class LabMotion:
         except PushForceExceeded:
             print(f"[놓기] 바닥에 닿아 그 자리에서 놓습니다(수직 외력 {monitor.peak_z:.1f} N).", flush=True)
 
+    def press_slide(self, floor, slide, top_z, angles):
+        """Take room for the fingers: press the item's top with the closed, vertical gripper and drag it toward the
+        middle of the drawer (it slides with the fingertips by friction).
+
+        1) above the top-face centre (depth outline centre), 2) slow descent watched by the force sensor: it must
+        touch (vertical change PRESS_FORCE_N) before PRESS_EXTRA_MM below the measured top -- no contact means the
+        fingertips would only sweep air, so nothing is dragged, 3) drag in SLIDE_STROKE_MM strokes at the contact
+        height, stopping on a sideways jam or harder pressing, 4) straight up. Returns True when it dragged.
+        """
+        import numpy as np
+        import lab_drawer_space as space
+        from lab_push_force import ForceMonitor, PushForceExceeded
+
+        a, b, c = space.floor_plane(floor)
+        sx, sy = slide.start_xy
+        floor_z = a * sx + b * sy + c
+        bottom = max(top_z - PRESS_EXTRA_MM, floor_z + PRESS_FLOOR_GUARD_MM)
+        if bottom >= top_z:
+            raise RuntimeError(f"{slide.label}: 물품이 너무 낮아 위에서 누를 수 없습니다.")
+        above = [sx, sy, top_z + 20., *angles]
+        lowest = [sx, sy, bottom, *angles]
+        ex, ey = slide.end_xy
+        if not all(self.pose_reachable(p) for p in (above, lowest, [ex, ey, bottom, *angles])):
+            raise RuntimeError(f"{slide.label}: 누르기·끌기 자세에 도달할 수 없습니다.")
+        print(f"[누르고 끌기] {slide.label}: 윗면 Z {top_z:.1f} mm 를 위에서 눌러 {slide.direction} 방향으로 "
+              f"{slide.distance_mm:.0f} mm 끕니다(접촉 {PRESS_FORCE_N:g} N, 최저 Z {bottom:.1f} mm).", flush=True)
+        if self.soft_grip:
+            self.robot.gripper("o")
+            self.set_grip_force(PUSH_GRIP_FORCE_N)
+        self.robot.gripper("c")
+        time.sleep(1.)
+        current, _ = self.robot.tcp()
+        if not self.in_drawer_zone(floor, current):
+            self.joint("서랍 Safe Point", SAFE)
+            current, _ = self.robot.tcp()
+        self.robot.move_camera_view(current, above)
+        press = ForceMonitor(PRESS_FORCE_N / 0.7)  # vertical limit = PRESS_FORCE_N
+        self.calibrate_force(press)
+        dragged = False
+        try:
+            self.guarded_line(lowest, speed=PRESS_SPEED_MM_S, monitor=press)
+            print(f"[누르고 끌기] 윗면 아래 {PRESS_EXTRA_MM:g} mm 까지 내려가도 닿지 않아 끌지 않습니다"
+                  f"(최대 수직 외력 {press.peak_z:.1f} N). 물품 위치·높이를 다시 확인합니다.", flush=True)
+        except PushForceExceeded:
+            contact, _ = self.robot.tcp()
+            print(f"[누르고 끌기] 윗면에 닿았습니다(Z {contact[2]:.1f} mm, 수직 {press.peak_z:.1f} N). 끌기 시작.", flush=True)
+            drag = ForceMonitor(PUSH_FORCE_LIMIT_N, down_ratio=SLIDE_EXTRA_DOWN_N / PUSH_FORCE_LIMIT_N)
+            self.calibrate_force(drag)  # baseline includes the press: only extra resistance counts
+            start = np.array([*contact[:2]])
+            end = np.array(slide.end_xy) + (start - np.array(slide.start_xy))
+            steps = max(1, int(math.ceil(slide.distance_mm / SLIDE_STROKE_MM)))
+            try:
+                for index in range(1, steps + 1):
+                    xy = start + (end - start) * index / steps
+                    self.guarded_line([*xy.tolist(), contact[2], *angles], speed=SLIDE_SPEED_MM_S, monitor=drag)
+                dragged = True
+            except PushForceExceeded as error:
+                print(f"[누르고 끌기 중단] {error}", flush=True)
+                dragged = True  # it may have moved part of the way: look again
+            except RuntimeError as error:
+                print(f"[누르고 끌기 중단] {error}", flush=True)
+                dragged = True
+        current, _ = self.robot.tcp()
+        self.line([*current[:2], max(current[2], top_z) + 30., *current[3:]], speed=30.)
+        self.robot.gripper("o")
+        return dragged
+
+    def card_to_tray(self, slot_xy, rotation_deg, tray_z):
+        """Lower the hanging card (gripped by its top edge) onto the tray and let it go; the card tips over flat.
+
+        Called right after grab_card (the card hangs below the fingertips along the tool Z). The tool is turned straight
+        down keeping its closing direction; the descent is watched and stops when the card's lower edge touches.
+        """
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        from lab_push_force import ForceMonitor, PushForceExceeded
+        from lab_card_geometry import CARD_LONG_MM
+        from track_card_v3 import BITE_MM
+
+        current, _ = self.robot.tcp()
+        x_axis = Rotation.from_euler("ZYZ", current[3:], degrees=True).apply([1., 0., 0.])
+        closing = math.degrees(math.atan2(x_axis[1], x_axis[0])) + rotation_deg
+        angles = [math.remainder(closing - 180., 360.), 180., 0.]
+        hang = CARD_LONG_MM - BITE_MM - self.card_reach_mm  # card below the fingertips
+        contact_z = tray_z + hang
+        hover = [*slot_xy, contact_z + CARD_TRAY_CLEAR_MM, *angles]
+        lowest = [*slot_xy, contact_z - 8., *angles]
+        if not all(self.pose_reachable(p) for p in (hover, lowest)):
+            raise RuntimeError("트레이 위 카드 놓기 자세에 도달할 수 없습니다.")
+        print(f"[카드] 트레이 ({slot_xy[0]:.0f}, {slot_xy[1]:.0f}) 에 내려놓습니다(카드 아래 끝 = 손끝 아래 {hang:.0f} mm).", flush=True)
+        self.taught("tray_scan")
+        self.robot.move_camera_view(self.robot.tcp()[0], hover)
+        monitor = ForceMonitor(PLACE_CONTACT_FORCE_N / 0.7)
+        try:
+            self.calibrate_force(monitor)
+            self.guarded_line(lowest, speed=PLACE_FINAL_SPEED_MM_S, monitor=monitor)
+        except PushForceExceeded:
+            print(f"[카드] 트레이에 닿아 놓습니다(수직 {monitor.peak_z:.1f} N).", flush=True)
+        except (ValueError, RuntimeError) as error:
+            print(f"[카드] 외력을 읽지 못해({error}) 예상 접촉 높이까지만 내려갑니다.", flush=True)
+            self.line([*slot_xy, contact_z + 2., *angles], speed=PLACE_FINAL_SPEED_MM_S)
+        time.sleep(PLACE_SETTLE_SECONDS)
+        self.robot.gripper(str(CARD_RELEASE_OPENING))
+        time.sleep(CARD_RELEASE_SETTLE_SECONDS)
+        current, _ = self.robot.tcp()
+        self.line([*current[:2], current[2] + CARD_TRAY_CLEAR_MM, *current[3:]], speed=30.)
+        return angles
+
     def report_push_result(self, space, occupancy):
         """After a push: how far the item really moved, compared with the plan, and how far it still is from the wall."""
         import numpy as np
@@ -1467,6 +1596,22 @@ def run(args):
         if intent is None:
             dialog.say("용건을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
             raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
+        if intent in ("GO_OUT", "CHECK_OUT"):
+            from lab_departure import run_departure
+
+            if floors is None:  # 반환은 서랍 바닥 교시로 물품 위치를 다시 잡아야 한다
+                import lab_drawer_space as space
+
+                floors = space.load_space(args.space_file)
+            if intent == "CHECK_OUT" and holder is None:
+                raise RuntimeError("퇴근 카드 회수에는 카드 꽂이 교시 좌표가 필요합니다(--card-drop-top 으로는 퇴근할 수 없습니다).")
+            session = AuthenticatedSession(str(uuid4()), user, datetime.now(timezone.utc) + timedelta(minutes=10), True)
+            storage = open_storage(args.db, user, display)
+            run_departure(storage, session, intent, dialog, motion, vision, calibration, floors,
+                          correction=args.contact_z, holder=holder)
+            dialog.say_during(f"{display}님, 다녀오세요." if intent == "GO_OUT" else f"{display}님, 오늘도 수고하셨어요.",
+                              lambda: robot.move_camera_view(robot.tcp()[0], poses["waiting"]))
+            return
         if intent in UNSUPPORTED_TASK_TEXT:
             dialog.say(f"{UNSUPPORTED_TASK_TEXT[intent]} 업무는 아직 이 시연에 연결되지 않았어요. "
                        "출근하실 때 다시 불러 주세요.")

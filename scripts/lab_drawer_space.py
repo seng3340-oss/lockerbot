@@ -597,6 +597,21 @@ def rear_face_point(polygon, center, direction):
     return center + direction * min(hits)
 
 
+def others_mask(occupancy, index):
+    """uint8 occupancy without object `index` (its outline and the depth cells of its side faces next to it)."""
+    grid, polygon = occupancy.grid, occupancy.objects[index].polygon
+    others = occupancy.occupied.astype(np.uint8)
+    own = cv2.dilate(grid.fill(polygon), _disc(6.)) > 0
+    # the object's own depth cells can stick out of its outline (side faces): drop the blob that touches it
+    count, labels = cv2.connectedComponents(others, connectivity=8)
+    touching = {int(v) for v in np.unique(labels[own & (others > 0)]) if v}
+    near = cv2.dilate(grid.fill(polygon), _disc(12.)) > 0
+    for component in touching:
+        others[(labels == component) & near] = 0
+    others[own] = 0
+    return others
+
+
 def plan_push(occupancy, index, direction, explain=None):
     """Largest straight push of object `index` along `direction` that stays clear of walls and neighbours.
 
@@ -611,15 +626,7 @@ def plan_push(occupancy, index, direction, explain=None):
             explain.append(f"{obj.label} {tuple(int(v) for v in direction)}: {reason}")
         return None
     grid, polygon = occupancy.grid, obj.polygon
-    others = occupancy.occupied.astype(np.uint8)
-    own = cv2.dilate(grid.fill(polygon), _disc(6.)) > 0
-    # the object's own depth cells can stick out of its outline (side faces): drop the blob that touches it
-    count, labels = cv2.connectedComponents(others, connectivity=8)
-    touching = {int(v) for v in np.unique(labels[own & (others > 0)]) if v}
-    near = cv2.dilate(grid.fill(polygon), _disc(12.)) > 0
-    for component in touching:
-        others[(labels == component) & near] = 0
-    others[own] = 0
+    others = others_mask(occupancy, index)
     item_blocked = _blocked_by_walls(occupancy, WALL_MARGIN_MM) | (cv2.dilate(others, _disc(PUSH_NEIGHBOR_CLEARANCE_MM)) > 0)
     reach = 0.
     for distance in np.arange(PUSH_STEP_MM, PUSH_MAX_MM + 1e-9, PUSH_STEP_MM):
@@ -787,3 +794,93 @@ def _apply_push(occupancy, push):
     occupancy.grid, occupancy.occupied, occupancy.objects = moved.grid, moved.occupied, moved.objects
     return occupancy
 
+
+
+# ----------------------------------------------------------------------------- taking an item out
+SLIDE_STEP_MM = 2.
+SLIDE_MAX_MM = 40.  # never drag an item farther than this in one press-slide
+SLIDE_MIN_MM = 4.
+SLIDE_CLEARANCE_MM = 6.  # the dragged item keeps this far from walls and other items
+
+
+def object_grasp(obj, label=None):
+    """(width mm, closing axis deg or None, axis period deg) of a drawer object from its depth outline."""
+    from lab_entry_vision import LabVision
+
+    return LabVision._grasp_from_footprint(np.asarray(obj.polygon, dtype=np.float32), label or obj.label)
+
+
+def grasp_clearance(occupancy, index, opening_mm, closing_deg, width_mm, center=None):
+    """None when the two RG2 pads can open to `opening_mm` around object `index` (centre `center`) without touching
+    a wall or another item, else the reason."""
+    obj = occupancy.objects[index]
+    point = np.asarray(obj.center if center is None else center, dtype=float)
+    others = others_mask(occupancy, index)
+    walls = cv2.erode(occupancy.quad, _disc(FINGER_WALL_MARGIN_MM)) == 0
+    near_items = cv2.dilate(others, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0
+    for number, pad in enumerate(finger_polygons(opening_mm, closing_deg, width_mm), 1):
+        pad = pad + point
+        pixels = occupancy.grid.to_px(pad)
+        if np.any(pixels < 0) or np.any(pixels[:, 0] >= occupancy.grid.width) or np.any(pixels[:, 1] >= occupancy.grid.height):
+            return f"손가락 {number}이 서랍 벽 밖으로 나갑니다"
+        cells = occupancy.grid.fill(pad) > 0
+        if np.any(cells & walls):
+            return f"손가락 {number}이 서랍 벽(여유 {FINGER_WALL_MARGIN_MM:g} mm)에 닿습니다"
+        if np.any(cells & near_items):
+            return f"손가락 {number}이 다른 물품(여유 {FINGER_ITEM_CLEARANCE_MM:g} mm)에 닿습니다"
+    return None
+
+
+@dataclass(frozen=True)
+class Slide:
+    """Press object `object_index` from above and drag it straight along `direction` by `distance_mm`."""
+    object_index: int
+    label: str
+    direction: tuple
+    distance_mm: float
+    start_xy: tuple  # centre of the item's top face (where the closed fingertips press)
+    end_xy: tuple
+
+
+def plan_center_slide(occupancy, index, opening_mm, closing_deg, width_mm):
+    """Shortest drag of object `index` toward the middle of the drawer after which the fingers have room.
+
+    Candidate directions: straight to the middle, and the X / Y parts of it. Each step of the drag keeps the item
+    SLIDE_CLEARANCE_MM from walls and other items. Returns (Slide, "") or (None, reason).
+    """
+    obj = occupancy.objects[index]
+    start = np.asarray(obj.center, dtype=float)
+    delta = drawer_center_mm(occupancy) - start
+    if float(np.linalg.norm(delta)) < SLIDE_MIN_MM:
+        return None, "물품이 이미 서랍 가운데에 있습니다"
+    directions = [delta / np.linalg.norm(delta)]
+    for axis in (0, 1):
+        if abs(delta[axis]) >= SLIDE_MIN_MM:
+            unit = np.zeros(2)
+            unit[axis] = math.copysign(1., delta[axis])
+            directions.append(unit)
+    others = others_mask(occupancy, index)
+    blocked = _blocked_by_walls(occupancy, SLIDE_CLEARANCE_MM) | (cv2.dilate(others, _disc(SLIDE_CLEARANCE_MM)) > 0)
+    best, reasons = None, []
+    for direction in directions:
+        limit = min(SLIDE_MAX_MM, float(abs(delta @ direction)))
+        for distance in np.arange(SLIDE_STEP_MM, limit + 1e-9, SLIDE_STEP_MM):
+            shift = direction * distance
+            if (occupancy.grid.fill(obj.polygon + shift).astype(bool) & blocked).any():
+                reasons.append(f"{tuple(round(float(v), 2) for v in direction)} 방향은 {distance - SLIDE_STEP_MM:.0f} mm 에서 막힘")
+                break
+            if distance < SLIDE_MIN_MM:
+                continue
+            moved = occupancy.moved(index, shift)
+            moved.objects[index].center = start + shift
+            if grasp_clearance(moved, index, opening_mm, closing_deg, width_mm) is None:
+                slide = Slide(index, obj.label, tuple(float(v) for v in direction), float(distance),
+                              tuple(float(v) for v in start), tuple(float(v) for v in start + shift))
+                if best is None or slide.distance_mm < best.distance_mm:
+                    best = slide
+                break
+        else:
+            reasons.append(f"{tuple(round(float(v), 2) for v in direction)} 방향으로 {limit:.0f} mm 끌어도 손가락 자리가 생기지 않음")
+    if best is None:
+        return None, "; ".join(reasons) or "끌 방향이 없습니다"
+    return best, ""

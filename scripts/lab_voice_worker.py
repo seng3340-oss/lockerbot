@@ -88,7 +88,45 @@ def listen(timeout: float, armed: bool = False) -> None:
     print("LOCKERBOT_VOICE=" + json.dumps(["timeout", ""], ensure_ascii=False), flush=True)
 
 
+VOICE_PACKAGE = Path(__file__).resolve().parents[1] / "ws_cobot2" / "src" / "lockerbot_voice"
+
+
 def interpret(payload: dict) -> dict:
+    """Intent of one sentence. Default: the cascaded interpreter of the lockerbot_voice package
+    (rules -> GPT with a short prompt; LOCKERBOT_NLU=rules+laya+gpt adds Laya). LOCKERBOT_NLU=v1
+    keeps the original single GPT-4o call below."""
+    name = os.environ.get("LOCKERBOT_NLU", "rules+gpt")
+    if name != "v1":
+        try:
+            return interpret_cascade(payload, name)
+        except ImportError as error:
+            print(f"[해석] lockerbot_voice를 불러오지 못해 원래 GPT 해석을 씁니다: {error}", file=sys.stderr, flush=True)
+    return interpret_v1(payload)
+
+
+def interpret_cascade(payload: dict, name: str) -> dict:
+    if str(VOICE_PACKAGE) not in sys.path:
+        sys.path.insert(0, str(VOICE_PACKAGE))
+    from lockerbot_voice.nlu import build_pipeline
+
+    router = None
+    if "laya" in name:
+        from lockerbot_voice.nlu_eval import load_router
+        router = load_router()
+    pending = payload.get("pending_offer")
+    trace = build_pipeline(name, router, ENV_FILE, os.environ.get("OPENAI_MODEL") or None)(payload["transcript"], pending)
+    parsed = dict(trace.parsed)
+    if parsed.get("intent") in {"YES", "NO"} and not pending:
+        parsed["intent"] = "UNKNOWN"  # a bare yes/no needs a question to answer
+    errors = [s["error"] for s in trace.stages if "error" in s]
+    tokens = trace.tokens
+    print(f"[해석] {name}: {trace.stage} 단계, GPT 토큰 {tokens['input']}+{tokens['output']}, {trace.seconds}s"
+          + (f", 오류 {errors}" if errors else ""), file=sys.stderr, flush=True)
+    parsed["_nlu"] = {"pipeline": name, "stage": trace.stage, "tokens": tokens, "seconds": trace.seconds}
+    return parsed
+
+
+def interpret_v1(payload: dict) -> dict:
     from decision import ITEMS, ONTOLOGY
     from openai_intent import openai_interpreter
 

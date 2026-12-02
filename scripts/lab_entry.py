@@ -1407,6 +1407,7 @@ def run(args):
     from track_card_v4 import stop_if_needed
     from track_card_v5 import HandoverRobot, load_views, prepare_handover
     import lab_dialog
+    import lab_world
 
     teaching = load_teaching(args.teaching)
     poses = load_views(args.poses)
@@ -1463,7 +1464,7 @@ def run(args):
         badge_class = f"{user}_card"
         vision.accept_any_card_as(badge_class if args.accept_any_card else None)
         dialog.say(f"안녕하세요, {display}님. 만나서 반가워요. 오늘은 어떤 일로 오셨나요?")
-        intent = dialog.ask_task(display)
+        intent = dialog.ask_task(display, resolve_arrival=lambda: lab_world.arrival_task(user, args.db))
         if intent is None:
             dialog.say("용건을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
             raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
@@ -1682,6 +1683,7 @@ def main():
                        any_card_as="pending" if args.accept_any_card else None,
                        preview=not args.no_preview) as vision:
             import lab_dialog
+            import lab_world
 
             listen_for_wake_word(120.)
             face = vision.get_face()
@@ -1691,7 +1693,7 @@ def main():
             vision.accept_any_card_as(f"{user}_card" if args.accept_any_card else None)
             dialog = DIALOG or new_dialog(args)
             dialog.say(f"안녕하세요, {display}님. 오늘은 어떤 일로 오셨나요?")
-            intent = dialog.ask_task(display)
+            intent = dialog.ask_task(display, resolve_arrival=lambda: lab_world.arrival_task(user, args.db))
             print(f"[용건] {intent}", flush=True)
             if intent == "CHECK_IN":
                 dialog.say("출입증을 카메라에 보여 주세요.")

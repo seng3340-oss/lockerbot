@@ -6,7 +6,7 @@ Pure numpy/cv2: no ROS, no camera, no robot. Everything is in robot BASE millime
   (source == "realsense_click"). Model estimates or empty values are never accepted.
 * ``build_occupancy`` turns one stationary observation of an open drawer into an occupancy raster:
   segmented item outlines, anything measurably above the floor plane, and floor cells with no
-  trusted depth all count as occupied.
+  trusted depth count as occupied by default (unknown_blocks=False excludes missing depth).
 * ``plan_slot`` searches position and rotation of the real item outline. The item outline (plus
   wall/neighbour clearance) and the RG2 finger pads at release must both fit; approach and retreat
   are vertical, so the swept area equals the release envelope.
@@ -37,8 +37,8 @@ MIN_COVERAGE = 0.6
 
 WALL_MARGIN_MM = 6.  # item outline to wall
 ITEM_CLEARANCE_MM = 8.  # item outline to a neighbouring item
-FINGER_THICKNESS_MM = 12.  # RG2 finger pad thickness along the closing axis
-FINGER_LENGTH_MM = 30.  # pad length across the closing axis
+FINGER_THICKNESS_MM = 13.  # 사용자 승인 실측값: 닫힘 축 방향 손가락 두께(mm)
+FINGER_LENGTH_MM = 21.  # 사용자 승인 실측값: 닫힘 축과 수직인 손가락 길이(mm)
 FINGER_WALL_MARGIN_MM = 2.
 FINGER_ITEM_CLEARANCE_MM = 3.
 ANGLE_STEP_DEG = 15.
@@ -252,6 +252,8 @@ class DrawerObject:
     label: str
     polygon: np.ndarray  # (N, 2) outline in BASE mm
     height_mm: float = 20.
+    mask_polygon: np.ndarray | None = None  # 깊이 보정 전 실루엣: CV 물품과 연결할 때 사용한다.
+    center: np.ndarray | None = None  # 깊이 윤곽의 면적 중심(BASE mm).
 
 
 @dataclass
@@ -263,6 +265,8 @@ class Occupancy:
     trusted: bool
     detail: str
     objects: list = field(default_factory=list)  # DrawerObject: the items that could be pushed
+    hole_mm2: float = 0.
+    specks: int = 0
 
     def add_item(self, polygon, label="", height_mm=20.):
         self.grid.fill(polygon, self.occupied.view(np.uint8))
@@ -277,15 +281,52 @@ class Occupancy:
     def moved(self, index, shift):
         """A copy in which object `index` has been translated by `shift` (dx, dy) mm."""
         copy = Occupancy(self.grid, self.quad, self.occupied.copy(), self.coverage, self.trusted, self.detail,
-                         [DrawerObject(o.label, o.polygon.copy(), o.height_mm) for o in self.objects])
+                         [DrawerObject(o.label, o.polygon.copy(), o.height_mm, o.mask_polygon,
+                                       None if o.center is None else o.center.copy()) for o in self.objects],
+                         self.hole_mm2, self.specks)
         obj = copy.objects[index]
         copy._erase(obj.polygon)
         obj.polygon = obj.polygon + np.asarray(shift, dtype=float)
+        if obj.mask_polygon is not None:
+            obj.mask_polygon = obj.mask_polygon + shift
+        if obj.center is not None:
+            obj.center = obj.center + shift
         self.grid.fill(obj.polygon, copy.occupied.view(np.uint8))
         return copy
 
 
-def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
+# PR #17 공간 판정 수치. 물리 동작·파지 좌표는 변경하지 않는다.
+SPECK_AREA_MM2 = 150.
+DEPTH_OUTLINE_SEARCH_MM = 15.
+DEPTH_OUTLINE_MIN_CELLS = 40
+DEPTH_OUTLINE_AREA_RATIO = (0.45, 1.6)
+
+
+def depth_outline(grid, tall, polygon):
+    """PR #17 재사용: 실루엣 주변 깊이 점으로 물품 윤곽과 중심을 보정한다."""
+    silhouette = grid.fill(polygon)
+    region = (cv2.dilate(silhouette, _disc(DEPTH_OUTLINE_SEARCH_MM)) > 0) & (tall > 0)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(region.astype(np.uint8), connectivity=8)
+    best, best_overlap = 0, 0
+    for index in range(1, count):
+        overlap = int(((labels == index) & (silhouette > 0)).sum())
+        if overlap > best_overlap:
+            best, best_overlap = index, overlap
+    if best == 0 or int(stats[best, cv2.CC_STAT_AREA]) < DEPTH_OUTLINE_MIN_CELLS:
+        return None
+    rows, cols = np.nonzero(labels == best)
+    half = 0.5
+    corners = np.concatenate([np.column_stack((cols + dx, rows + dy)) for dx in (-half, half) for dy in (-half, half)])
+    hull_px = cv2.convexHull(corners.astype(np.float32)).reshape(-1, 2).astype(float)
+    hull = hull_px * grid.step + [grid.x0, grid.y0]
+    ratio = polygon_area(hull) / max(polygon_area(np.asarray(polygon, dtype=float)), 1e-6)
+    if not DEPTH_OUTLINE_AREA_RATIO[0] <= ratio <= DEPTH_OUTLINE_AREA_RATIO[1]:
+        return None
+    center = np.array([cols.mean(), rows.mean()]) * grid.step + [grid.x0, grid.y0]
+    return hull, center
+
+
+def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_blocks=True):
     corners = np.asarray(floor["corners_base_mm"], dtype=float)
     grid = make_grid(corners[:, :2])
     quad = grid.fill(corners[:, :2])
@@ -307,21 +348,45 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
     covered = cv2.dilate(hit, _disc(4.))
     usable = int(core.sum())
     coverage = float((covered & core).sum()) / usable if usable else 0.
-    # Isolated noisy cells are not objects; a real item is a patch of tall cells.
+
     tall = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    occupied = (tall > 0) | ((core > 0) & (covered == 0))  # no trusted depth = unknown = blocked
+
+
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(tall, connectivity=8)
+    specks = 0
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            tall[patch == index] = 0
+            specks += 1
+    hole_mm2 = float(((core > 0) & (covered == 0)).sum()) * RASTER_MM * RASTER_MM
+    unknown = ((core > 0) & (covered == 0)).astype(np.uint8)
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(unknown, connectivity=8)
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            unknown[patch == index] = 0
+            specks += 1
+
+
+    occupied = (tall > 0) | ((unknown > 0) if unknown_blocks else False)
     objects = []
     labels = list(observation.item_labels) + [""] * (len(observation.item_polygons) - len(observation.item_labels))
     for polygon, label in zip(observation.item_polygons, labels):
-        mask = grid.fill(polygon, occupied.view(np.uint8))
-        inside = heights[mask > 0]
-        height = float(np.percentile(inside[inside > 0], 90)) if (inside > 0).any() else 20.
+        silhouette = np.asarray(polygon, dtype=float)
+        found = depth_outline(grid, tall, silhouette) if len(silhouette) >= 3 else None
+        refined, center = (None, silhouette.mean(axis=0)) if found is None else found
+        outline = silhouette if refined is None else refined
+
+        grid.fill(outline, occupied.view(np.uint8))
+        inside = heights[grid.fill(outline) > 0]
+        tall_inside = inside[inside > OCCUPIED_HEIGHT_MM]
+        height = float(np.percentile(tall_inside, 90)) if len(tall_inside) else 20.
         if label:
-            objects.append(DrawerObject(label, np.asarray(polygon, dtype=float), height))
+            objects.append(DrawerObject(label, outline, height, None if refined is None else silhouette, center))
     trusted = coverage >= min_coverage and observation.unprojected == 0
     detail = f"깊이 신뢰 면적 {coverage * 100:.0f}% (최소 {min_coverage * 100:.0f}%), 높이 점유 셀 {int((tall > 0).sum())}개, " \
-             f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개"
-    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects)
+             f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개" \
+             + (f", 깊이 구멍 {hole_mm2:.0f} mm²({'막힘으로 봄' if unknown_blocks else '빈 곳으로 봄'})" if hole_mm2 >= 100. else "") + (f", 잡티 {specks}개 무시" if specks else "")
+    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects, hole_mm2, specks)
 
 
 # ----------------------------------------------------------------------------- planning
@@ -376,6 +441,15 @@ def _blocked_overlap(blocked, kernel, half):
     padded = cv2.copyMakeBorder(blocked, half, half, half, half, cv2.BORDER_CONSTANT, value=1.0)
     overlap = cv2.filter2D(padded, -1, kernel, anchor=(half, half), borderType=cv2.BORDER_CONSTANT)
     return overlap[half:-half, half:-half] > 0.5
+
+
+def _maps(occupancy):
+    occupied = occupancy.occupied.astype(np.uint8)
+    quad = occupancy.quad
+    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | (cv2.dilate(occupied, _disc(ITEM_CLEARANCE_MM)) > 0)
+    finger_blocked = (cv2.erode(quad, _disc(FINGER_WALL_MARGIN_MM)) == 0) | \
+                     (cv2.dilate(occupied, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0)
+    return item_blocked.astype(np.float32), finger_blocked.astype(np.float32)
 
 
 def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
@@ -564,4 +638,3 @@ def _apply_push(occupancy, push):
     moved = occupancy.moved(push.object_index, np.asarray(push.direction) * push.distance_mm)
     occupancy.grid, occupancy.occupied, occupancy.objects = moved.grid, moved.occupied, moved.objects
     return occupancy
-

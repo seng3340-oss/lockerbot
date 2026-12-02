@@ -78,6 +78,43 @@ class FloorRecordTests(unittest.TestCase):
 
 
 class OccupancyTests(unittest.TestCase):
+    def test_pr17_missing_depth_policy_keeps_coverage_guard_and_measured_obstacles(self):
+        points = floor_points()
+        points = points[~((points[:, 0] > 115.) & (points[:, 0] < 155.) &
+                         (points[:, 1] > 45.) & (points[:, 1] < 105.))]
+        observation = space.DrawerObservation(points)
+        guarded = space.build_occupancy(record(), observation)
+        relaxed = space.build_occupancy(record(), observation, unknown_blocks=False)
+        col, row = np.round(relaxed.grid.to_px([135., 75.])).astype(int)
+        self.assertTrue(guarded.occupied[row, col])
+        self.assertFalse(relaxed.occupied[row, col])
+        self.assertTrue(relaxed.trusted)
+        self.assertIn("빈 곳으로 봄", relaxed.detail)
+        self.assertFalse(space.build_occupancy(record(), space.DrawerObservation(points[:100]), unknown_blocks=False).trusted)
+        block = np.array([[x, y, 45.] for x in np.arange(120., 150., 1.) for y in np.arange(60., 90., 1.)])
+        measured = space.build_occupancy(record(), space.DrawerObservation(np.vstack((points, block))), unknown_blocks=False)
+        self.assertTrue(measured.occupied[row, col])
+
+    def test_pr17_small_depth_speck_is_removed_but_a_large_patch_stays(self):
+        small = np.array([[x, y, 45.] for x in np.arange(40., 46., 1.) for y in np.arange(40., 46., 1.)])
+        large = np.array([[x, y, 45.] for x in np.arange(100., 130., 1.) for y in np.arange(60., 90., 1.)])
+        occupancy = space.build_occupancy(record(), space.DrawerObservation(floor_points(extra=(small, large))))
+        for xy, expected in (([43., 43.], False), ([115., 75.], True)):
+            col, row = np.round(occupancy.grid.to_px(xy)).astype(int)
+            self.assertEqual(expected, bool(occupancy.occupied[row, col]))
+        self.assertGreater(occupancy.specks, 0)
+
+    def test_pr17_depth_refinement_retains_original_mask_and_local_height(self):
+        silhouette = box(30., 40.) + [100., 75.]
+        high = np.array([[x, y, 40.] for x in np.arange(85., 111., 1.) for y in np.arange(56., 95., 1.)])
+        other = np.array([[x, y, 100.] for x in np.arange(150., 180., 1.) for y in np.arange(50., 90., 1.)])
+        observation = space.DrawerObservation(floor_points(extra=(high, other)), [silhouette], item_labels=["car_key"])
+        occupancy = space.build_occupancy(record(), observation)
+        target = occupancy.objects[0]
+        self.assertIsNotNone(target.mask_polygon)
+        np.testing.assert_allclose(silhouette, target.mask_polygon)
+        self.assertAlmostEqual(30., target.height_mm)
+
     def observe(self, points, polygons=(), unprojected=0):
         return space.build_occupancy(record(), space.DrawerObservation(points, list(polygons), len(points), unprojected))
 
@@ -147,7 +184,8 @@ class PlannerTests(unittest.TestCase):
         self.assertGreaterEqual(gap, space.ITEM_CLEARANCE_MM - 2.1)
 
     def test_fingers_need_release_space_even_when_the_outline_fits(self):
-        shape = space.ItemShape("a", box(40, 40), 190., 0., 40.)  # pads reach 95 + 12 mm each side
+        # 실측 13×21 mm 손가락으로도 어떤 회전에서든 서랍을 벗어나는 벌림 영역.
+        shape = space.ItemShape("a", box(40, 40), 220., 0., 40.)
         placement, reason = space.plan_slot(self.occupancy(), shape)
         self.assertIsNone(placement)
         self.assertIn("RG2 손가락", reason)

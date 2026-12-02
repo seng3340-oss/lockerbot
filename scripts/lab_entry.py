@@ -16,12 +16,12 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 # Everything the demo needs lives in this repository (set up once with `bash scripts/lockerbot.sh setup`).
-TRACKER = ROOT / "scripts/card_tracker"  # track_card*.py: robot services, hand-eye, card pose
-VOICE = ROOT / "scripts/voice"  # wake word, Korean STT, GPT intent
+TRACKER = Path(os.environ.get("LOCKERBOT_CARD_TRACKER", ROOT / "scripts/card_tracker"))
+VOICE = Path(os.environ.get("LOCKERBOT_VOICE_DIR", ROOT / "scripts/voice"))
 LAB_CONFIG = ROOT / "config/lab"  # taught poses and drawer floors of the lab cell
 PERCEPTION_CONFIG = ROOT / "ws_cobot2/src/lockerbot_perception/config"
 FACE_MODELS = ROOT / "training/face_recognition_test/models"
-CARD_WEIGHTS = ROOT / "training/card_train/runs/segment/team_card/weights/best.pt"
+CARD_WEIGHTS = ROOT / "training/card_model_release/models/EXP03_YOLO26n.pt"
 ITEM_WEIGHTS = ROOT / "training/object_train/runs/segment/dummy_object/weights/best.pt"
 DIALOG = None  # lab_dialog.Dialog while a voice conversation is active (main() sets it)
 ITEMS = ("candy_can", "car_key", "ear_phone_case", "lip_balm")
@@ -93,7 +93,7 @@ DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
 
 
 def configure_imports():
-    sys.path[:0] = [str(TRACKER), str(ROOT / "return_selection_dev"),
+    sys.path[:0] = [str(TRACKER), str(ROOT / "ws_cobot2/src/lockerbot_perception"), str(ROOT / "return_selection_dev"),
                     str(ROOT / "ws_cobot2/src/lockerbot_storage")]
 
 
@@ -112,10 +112,9 @@ def voice_worker():
     sys.path.insert(0, str(VOICE))
     import numpy as np
     import sounddevice
-    from openwakeword.model import Model
-    from voice_input import FRAME_BYTES, WAKE_MODEL
+    from voice_input import FRAME_BYTES, WAKE_MODEL, VoiceSession
 
-    wake = Model(wakeword_models=[str(WAKE_MODEL)], inference_framework="tflite")
+    wake = VoiceSession().wake
     device = os.environ.get("VOICE_MIC_DEVICE")
     if device is not None and device.isdecimal():
         device = int(device)
@@ -134,7 +133,9 @@ def voice_worker():
 
 
 def listen_for_wake_word(timeout):
-    python = sys.executable
+    python = VOICE / ".venv/bin/python"
+    if not python.is_file():
+        python = sys.executable
     try:
         result = subprocess.run([str(python), "-u", str(Path(__file__).resolve()), "--voice-worker", "wake"],
                                 stdout=subprocess.PIPE, check=True, text=True, timeout=timeout)
@@ -503,20 +504,24 @@ def item_grasp_depth(top_z, table_z, correction):
     return max(0., min(base_depth + ITEM_EXTRA_GRASP_DEPTH_MM, height - ITEM_TABLE_CLEARANCE_MM))
 
 
-def item_grasp_angles(short_axis_deg, taught_angles):
-    """Point tool Z down and align its closing X axis with the BASE short axis."""
+def item_grasp_angles(short_axis_deg, taught_angles, period_deg=180.):
+    """Point tool Z down and align its closing X axis with the BASE short axis.
+
+    `period_deg` is 90 for a square item: the pads may close across either pair of sides, so the one nearer the taught
+    closing direction is used (the wrist turns least) and the diagonal is never chosen."""
     if short_axis_deg is None:
         return taught_angles
     from scipy.spatial.transform import Rotation
 
     x, y, _ = Rotation.from_euler("ZYZ", taught_angles, degrees=True).apply([1., 0., 0.])
     reference = math.degrees(math.atan2(y, x))
-    # Both signs of the closing axis grip identically. Use the nearer sign.
-    closing = reference + math.remainder(short_axis_deg - reference, 180.)
+    # Both signs of the closing axis grip identically (and, for a square, both pairs of sides). Use the nearest.
+    closing = reference + math.remainder(short_axis_deg - reference, period_deg)
     return [math.remainder(closing - 180., 360.), 180., 0.]
 
 
 class LabMotion:
+    card_pose_recorder = None  # 출근 동작은 유지하고 실제 파지 자세만 선택적으로 기록한다.
     card_reach_mm = CARD_REACH_MM
     card_entry = "movej"
     soft_grip = True
@@ -732,6 +737,8 @@ class LabMotion:
                 move_with_recovery(tracker, grasp, STRAIGHT_GRASP_SPEED_MM_S, (approach,))
                 self.robot.gripper("c")
                 time.sleep(settle_seconds)
+                if self.card_pose_recorder is not None:
+                    self.card_pose_recorder(grasp, approach, retreat)
                 move_with_recovery(tracker, retreat, STRAIGHT_GRASP_SPEED_MM_S, (approach,))
                 move_with_recovery(tracker, approach, STRAIGHT_GRASP_SPEED_MM_S, (approach,))
             finally:
@@ -744,6 +751,8 @@ class LabMotion:
         self.joint_pose(tracker, grasp, "카드 집기점 진입")
         self.robot.gripper("c")
         time.sleep(settle_seconds)
+        if self.card_pose_recorder is not None:
+            self.card_pose_recorder(grasp, approach, retreat)
         self.joint_pose(tracker, retreat, "카드 들기")
         self.joint_pose(tracker, approach, "접근점 복귀")
 
@@ -815,7 +824,7 @@ class LabMotion:
             if not math.isfinite(item.width_mm) or not 0. < item.width_mm <= RG2_MAX_OPENING_MM - ITEM_OPENING_MARGIN_MM:
                 raise RuntimeError(f"{label}: 파지 폭과 양쪽 여유를 포함하면 RG2의 110 mm 벌림 범위를 사용할 수 없습니다.")
             opening = math.ceil((item.width_mm + ITEM_OPENING_MARGIN_MM) * 10.)
-            grasp_angles = item_grasp_angles(item.short_axis_deg, angles)
+            grasp_angles = item_grasp_angles(item.short_axis_deg, angles, item.axis_period_deg)
             depth = item_grasp_depth(xyz[2], bottom, correction)
             pick = tcp_for_contact(xyz, grasp_angles, -depth)
             print(f"[물품 파지 깊이] {label} · 윗면에서 {depth:.1f} mm · 목표 Z {pick[2]:.1f} mm", flush=True)
@@ -897,17 +906,44 @@ class LabMotion:
         except (OSError, ValueError, cv2.error) as error:
             print(f"[서랍 계획] 점유 지도 저장 실패(무시): {error}", flush=True)
 
-    def prepare_picks(self, detections, correction):
+    def save_observation(self, level, observation):
+        """서랍 관측 원자료(깊이 점·물품 윤곽·종류)를 저장한다. 같은 상황을 오프라인에서 다시 계획해 볼 수 있다."""
+        import numpy as np
+
+        try:
+            folder = Path.home() / ".local/state/lockerbot"
+            folder.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(folder / f"drawer_{level}F_observation.npz", points=np.asarray(observation.points, dtype=np.float32),
+                                polygons=np.array([np.asarray(p, dtype=float) for p in observation.item_polygons], dtype=object),
+                                labels=np.array(observation.item_labels, dtype=str), unprojected=observation.unprojected)
+        except (OSError, ValueError) as error:
+            print(f"[서랍 계획] 관측 원자료 저장 실패(무시): {error}", flush=True)
+
+    def prepare_picks(self, detections, correction, *, source_floor=None, announce_depth=True):
         """Items inside the taught table area -> pick data (shared by default and planned storing)."""
-        corners = [self.teaching[name]["tcp"] for name in ("tray_corner_a", "tray_corner_b")]
+        corners = ([self.teaching[name]["tcp"] for name in ("tray_corner_a", "tray_corner_b")]
+                   if source_floor is None else source_floor["corners_base_mm"])
         angles = self.teaching["tray_pick_axis"]["tcp"][3:]
         low, high = [min(c[i] for c in corners) for i in range(2)], [max(c[i] for c in corners) for i in range(2)]
         bottom = min(c[2] for c in corners)
         inside = [item for item in detections
                   if low[0] <= item.xyz[0] <= high[0] and low[1] <= item.xyz[1] <= high[1]]
+        plane = None
+        if source_floor is not None:
+            import cv2
+            import numpy as np
+            import lab_drawer_space as space
+
+            polygon = np.asarray(source_floor["corners_base_mm"], dtype=np.float32)[:, :2].copy()
+            plane = space.floor_plane(source_floor)
+            inside = [item for item in detections if cv2.pointPolygonTest(polygon, tuple(item.xyz[:2]), False) >= 0]
         picks = []
         for item in inside:
             label, xyz = item.label, item.xyz
+            if plane is not None:
+                bottom = plane[0] * xyz[0] + plane[1] * xyz[1] + plane[2]
+                if xyz[2] <= bottom:
+                    raise RuntimeError(f"{label}: 물품 윗면이 서랍 바닥보다 높지 않습니다.")
             if label not in ITEMS:
                 raise RuntimeError("트레이에 지원하지 않는 물품이 있습니다.")
             if not bottom - 8. <= xyz[2] <= bottom + 130.:
@@ -917,13 +953,15 @@ class LabMotion:
             if len(item.footprint) < 3:
                 raise RuntimeError(f"{label}: 바닥 투영 윤곽을 얻지 못해 서랍 자리를 검증할 수 없습니다. 물품을 화면 안쪽으로 옮겨 다시 스캔하세요.")
             opening = math.ceil((item.width_mm + ITEM_OPENING_MARGIN_MM) * 10.)
-            grasp_angles = item_grasp_angles(item.short_axis_deg, angles)
+            grasp_angles = item_grasp_angles(item.short_axis_deg, angles, item.axis_period_deg)
             depth = item_grasp_depth(xyz[2], bottom, correction)
             pick = tcp_for_contact(xyz, grasp_angles, -depth)
-            print(f"[물품 파지 깊이] {label} · 윗면에서 {depth:.1f} mm · 목표 Z {pick[2]:.1f} mm", flush=True)
+            if announce_depth:
+                print(f"[물품 파지 깊이] {label} · 윗면에서 {depth:.1f} mm · 목표 Z {pick[2]:.1f} mm", flush=True)
             picks.append({"item": item, "label": label, "opening": opening, "pick": pick,
                           "above": [pick[0], pick[1], xyz[2] + 80., *pick[3:]],
-                          "hold_offset": pick[2] - bottom, "angles": grasp_angles})
+                          "hold_offset": pick[2] - bottom, "angles": grasp_angles,
+                          "bottom": bottom, "height": xyz[2] - bottom, "depth": depth})
         return picks, bool(detections)
 
     # ------------------------------------------------------------------ wall push
@@ -1137,6 +1175,12 @@ def run(args):
     from track_card_v5 import HandoverRobot, load_views, prepare_handover
     import lab_dialog
 
+    # 이전 미완료 반환 뒤 공통 시작 동작(그리퍼 열기)을 실행하지 않는다.
+    from lockerbot_storage import Storage
+    for database_path in (args.db,):
+        if database_path.is_file():
+            Storage(database_path).require_no_pending_departure()
+
     teaching = load_teaching(args.teaching)
     poses = load_views(args.poses)
     calibration = load_calibration(args.calibration)
@@ -1196,6 +1240,28 @@ def run(args):
         if intent is None:
             dialog.say("용건을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
             raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
+        if intent in ("GO_OUT", "CHECK_OUT"):
+            from lab_departure import CardDelivery, DepartureMotion, execution_completion, run_departure
+            from lab_drawer_space import load_space
+            from lab_return_press import CenterPressPusher
+
+            session = AuthenticatedSession(str(uuid4()), user, datetime.now(timezone.utc) + timedelta(minutes=10), True)
+            storage = open_storage(args.db, user, display)
+            # 소지품을 선택하지 않으면 서랍 교시·개폐가 필요하지 않다. 실제 대상 층만 지연 로드한다.
+            # 사용자 합의: 명령 정상 처리와 이동 도착을 완료 기준으로 사용한다.
+            pusher = None if args.no_return_push else CenterPressPusher(
+                motion, horizontal_n=args.push_force, target_n=args.press_force, lower_mm=args.push_lower)
+            departure = DepartureMotion(motion, vision, calibration, dialog, execution_completion, pusher)
+            card_handler = CardDelivery(storage, user, departure, args.card_holder_poses,
+                                        threshold_n=args.card_handover_force) if intent == "CHECK_OUT" else None
+            try:
+                run_departure(storage, session, intent, dialog, departure,
+                              floors=lambda levels: load_space(args.space_file, levels=levels), card_handler=card_handler)
+            except Exception as error:
+                dialog.say(f"업무를 완료하지 못했습니다. {error}")
+                raise
+            robot.move_camera_view(robot.tcp()[0], poses["waiting"])
+            return
         if intent in UNSUPPORTED_TASK_TEXT:
             dialog.say(f"{UNSUPPORTED_TASK_TEXT[intent]} 업무는 아직 이 시연에 연결되지 않았어요. "
                        "출근하실 때 다시 불러 주세요.")
@@ -1206,6 +1272,11 @@ def run(args):
         session = AuthenticatedSession(str(uuid4()), user, now + timedelta(minutes=10), True)
         storage = open_storage(args.db, user, display)
         if task == "CHECK_IN":
+            from lab_departure import capture_card_pose, prepare_pose_capture
+
+            prepare_pose_capture(robot, storage)
+            motion.card_pose_recorder = lambda grasp, approach, retreat: capture_card_pose(
+                robot, storage, user, badge_class, grasp, approach, retreat)
             require_vertical_teaching(teaching, CARD_POINTS)
             dialog.say(f"출근을 도와드릴게요. {display}님의 출입증을 카메라에 보여 주세요.")
             label = vision.get_badge()
@@ -1288,6 +1359,18 @@ def main():
                         help="카드 쪽으로 손끝을 더 깊이 넣는 거리. grip TCP z를 이만큼 줄인 것과 같음(기본 25)")
     parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
+    parser.add_argument("--card-holder-poses", type=Path,
+                        default=Path.home() / "r2g-jog/config/taught_poses.yaml" if (Path.home() / "r2g-jog/config/taught_poses.yaml").is_file() else None,
+                        help="퇴근 카드 관측·회수에 사용할 기존 측정 원본 YAML. 원본은 읽기만 함")
+    parser.add_argument("--card-handover-force", type=float, default=3., metavar="N",
+                        help="퇴근 카드 인수의 +Z·옆 방향 공통 변화량 임계값(기본 3 N, 둘 다 연속 2회)")
+    parser.add_argument("--push-force", type=float, default=10., metavar="N",
+                        help="외출·퇴근 밀기의 수평 변화량 한계 2~30 N. 수직은 7 N 유지")
+    parser.add_argument("--press-force", type=float, default=3., metavar="N",
+                        help="1층 반환 물품을 수직으로 누르는 목표 힘(기본 3 N, 수직 중단 한계 7 N 미만)")
+    parser.add_argument("--no-return-push", action="store_true", help="외출·퇴근 중앙 밀기를 끄고 일반 파지만 계획")
+    parser.add_argument("--push-lower", type=float, default=0., metavar="MM",
+                        help="외출·퇴근 밀기 접촉 높이 보정. 양수는 BASE Z로 낮춤, 기본 0 mm, 자동 조정 없음")
     parser.add_argument("--wall-push", action="store_true",
                         help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
     parser.add_argument("--push-all", action="store_true",
@@ -1313,12 +1396,22 @@ def main():
     parser.add_argument("--contact-z", type=float, default=-10., metavar="MM")
     parser.add_argument("--teaching", type=Path, default=LAB_CONFIG / "lab-teaching.json")
     parser.add_argument("--db", type=Path, default=Path.home() / ".local/state/lockerbot/lab.sqlite3")
-    parser.add_argument("--poses", type=Path, default=PERCEPTION_CONFIG / "handover_poses_v5.json")
-    parser.add_argument("--calibration", type=Path, default=PERCEPTION_CONFIG / "handover_hand_eye.json")
+    parser.add_argument("--poses", type=Path, default=TRACKER / "poses_v5.json" if (TRACKER / "poses_v5.json").is_file()
+                        else PERCEPTION_CONFIG / "handover_poses_v5.json")
+    parser.add_argument("--calibration", type=Path, default=TRACKER / "hand_eye.json" if (TRACKER / "hand_eye.json").is_file()
+                        else PERCEPTION_CONFIG / "handover_hand_eye.json")
     parser.add_argument("--face-models", type=Path, default=FACE_MODELS)
     parser.add_argument("--card-weights", type=Path, default=CARD_WEIGHTS)
     parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
     args = parser.parse_args()
+    if not math.isfinite(args.push_force) or not 2. <= args.push_force <= 30.:
+        parser.error("--push-force는 2~30 N 범위여야 합니다.")
+    if not math.isfinite(args.push_lower):
+        parser.error("--push-lower는 유한한 mm 값이어야 합니다.")
+    if not math.isfinite(args.card_handover_force) or args.card_handover_force <= 0:
+        parser.error("--card-handover-force는 유한한 양수 N 값이어야 합니다.")
+    if not math.isfinite(args.press_force) or not 0 < args.press_force < 7.:
+        parser.error("--press-force는 0 N 초과·수직 중단 한계 7 N 미만이어야 합니다.")
     args.prefix = args.prefix.rstrip("/")
     global DIALOG
     if args.voice_worker:
@@ -1365,7 +1458,7 @@ def main():
         print(json.dumps(teaching, ensure_ascii=False, indent=2))
         return
     for path in (args.poses, args.calibration, args.card_weights, args.item_weights,
-                 VOICE / "hello_rokey_8332_32.tflite"):
+                 ROOT / "scripts/voice/hello_rokey_8332_32.tflite"):
         if not path.is_file():
             parser.error(f"파일을 찾을 수 없습니다. {path}")
     teaching = load_teaching(args.teaching)

@@ -118,7 +118,7 @@ class LabEntryMotionTests(unittest.TestCase):
         cv2.fillPoly(mask, [np.round(pixels).astype(np.int32)], 255)
         vision = object.__new__(LabVision)
         vision._tracker = SimpleNamespace(transform_points=lambda points, *_: camera.apply(points) + origin)
-        width, axis = vision._mask_grasp(mask, intr, center, None, None)
+        width, axis, period = vision._mask_grasp(mask, intr, center, None, None)
         self.assertAlmostEqual(width, 22., delta=1.5)
         self.assertAlmostEqual(math.remainder(axis - 120., 180.), 0., delta=2.)
 
@@ -126,11 +126,23 @@ class LabEntryMotionTests(unittest.TestCase):
         import math
         from lab_entry_vision import LabVision, LabVisionError
 
-        width, axis = LabVision._stable_grasp([(22., 179.), (23., 1.), (22., 0.)])
+        width, axis, period = LabVision._stable_grasp([(22., 179.), (23., 1.), (22., 0.)])
         self.assertEqual(width, 23.)
         self.assertAlmostEqual(math.remainder(axis, 180.), 0.)
         with self.assertRaisesRegex(LabVisionError, "방향이 안정되지"):
             LabVision._stable_grasp([(22., 0.), (22., 90.)])
+
+    def test_main_square_case_uses_side_width_and_quarter_turn_symmetry(self):
+        import numpy as np
+        from lab_entry_vision import LabVision
+
+        square = np.array([[-27., -27.], [27., -27.], [27., 27.], [-27., 27.]], dtype=np.float32)
+        width, axis, period = LabVision._grasp_from_footprint(square, "ear_phone_case")
+        self.assertAlmostEqual(54., width)
+        self.assertEqual(90., period)
+        stable = LabVision._stable_grasp([(width, axis, period), (width, axis + 90., period)])
+        self.assertAlmostEqual(width, stable[0])
+        self.assertEqual(90., stable[2])
 
     def test_one_item_uses_the_taught_center_and_closes_before_success(self):
         import numpy as np

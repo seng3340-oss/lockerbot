@@ -57,6 +57,8 @@ class Dialog:
     def __init__(self, voice_dir, *, speak=True, typed=False, input_fn=input, runner=None):
         self.voice_dir = Path(voice_dir)
         self.python = sys.executable  # same virtual environment as the demo (scripts/requirements-lab.txt)
+        if (self.voice_dir / ".venv/bin/python").is_file():
+            self.python = self.voice_dir / ".venv/bin/python"
         self.speak, self.typed, self.input_fn = speak, typed, input_fn
         self._runner = runner or self._subprocess
         self._mic_failed = False
@@ -65,7 +67,7 @@ class Dialog:
     def _subprocess(self, args, stdin=None, timeout=60):
         return subprocess.run([str(self.python), "-u", str(WORKER), *args], input=stdin, text=True,
                               stdout=subprocess.PIPE, stderr=None, timeout=timeout, check=False,
-                              env=os.environ.copy()).stdout
+                              env={**os.environ, "LOCKERBOT_VOICE_DIR": str(self.voice_dir)}).stdout
 
     @staticmethod
     def _marker(output, name):
@@ -144,3 +146,25 @@ class Dialog:
                     return False
             self.say("'네' 또는 '아니요'로 대답해 주시겠어요?")
         return None
+
+    def ask_return_items(self, records, employee):
+        """본인 소지품의 반환 여부를 선택하고 최종 선택을 확인한다."""
+        names = {"candy_can": "사탕 통", "car_key": "차 키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
+        selected = []
+        candidates = [row for row in records if row["kind"] == "BELONGING" and row["status"] in ("STORED", "UNKNOWN")]
+        if not candidates:
+            self.say("보관 목록에 반환할 소지품이 없습니다.")
+            return []
+        for row in candidates:
+            label = names.get(row["name"], names.get(row["item_id"], row["name"]))
+            state = "현재 위치를 다시 확인해야 하는" if row["status"] == "UNKNOWN" else "보관 중인"
+            answer = self.ask_yes_no(f"{state} {label}을 이번에 반환할까요? 아니요라고 하시면 계속 보관합니다.", employee)
+            if answer is None:
+                return None
+            if answer:
+                selected.append(row["item_id"])
+        chosen = [names.get(row["name"], row["name"]) for row in candidates if row["item_id"] in selected]
+        summary = ", ".join(chosen) if chosen else "없음"
+        if self.ask_yes_no(f"이번 반환 소지품은 {summary}입니다. 이 선택으로 진행할까요?", employee) is not True:
+            return None
+        return selected

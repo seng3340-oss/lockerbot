@@ -43,6 +43,16 @@ def make(worker, typed_answers=()):
 
 
 class DialogTests(unittest.TestCase):
+    @staticmethod
+    def return_records():
+        return [dict(item_id=label, name=label, kind="BELONGING", status="STORED")
+                for label in ("candy_can", "car_key", "ear_phone_case", "lip_balm")]
+
+    def test_normal_return_still_asks_each_item_and_final_confirmation(self):
+        worker = FakeWorker(heard=["네"] * 5, intents=["YES"] * 5)
+        self.assertEqual(4, len(make(worker).ask_return_items(self.return_records(), "유지환")))
+        self.assertEqual(5, len(worker.payloads))
+
     def test_everything_the_robot_says_is_spoken_and_printed(self):
         worker = FakeWorker()
         make(worker).say("안녕하세요")

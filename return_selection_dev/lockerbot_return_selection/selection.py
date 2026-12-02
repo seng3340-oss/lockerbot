@@ -208,7 +208,8 @@ def select_return_targets(request, session, items, *, now):
                                  "출입증은 포함·제외 배열이 아닌 별도 반환 정책으로 처리합니다.")
 
     include, exclude = set(request.include_item_ids), set(request.exclude_item_ids)
-    needs_card = request.task_type == "CHECK_OUT" or request.return_access_card
+    # 출입증 정책은 업무 종류로 강제한다. 음성/LLM의 플래그로 외출 정책을 바꾸지 않는다.
+    needs_card = request.task_type == "CHECK_OUT"
     targets, skipped, issues = [], [], []
     if needs_card and not any(i.kind == "ACCESS_CARD" for i in by_id.values()):
         issues.append(Issue(Code.NOT_FOUND, "반환할 출입증 등록 정보를 찾지 못했습니다."))

@@ -322,10 +322,43 @@ class FloorClickTests(unittest.TestCase):
 class ObserveDrawerTests(unittest.TestCase):
     intr = SimpleNamespace(fx=600., fy=600., cx=424., cy=240.)
 
+    def test_drawer_roi_excludes_outside_detection_before_depth_processing(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        inside, outside = np.zeros_like(depth, dtype=np.uint8), np.zeros_like(depth, dtype=np.uint8)
+        inside[220:260, 400:440] = 255
+        outside[10:40, 10:40] = 255
+        footprint = np.array([[90., 65.], [110., 65.], [110., 85.], [90., 85.]], np.float32)
+        vision, _ = self.make(depth, inside, footprint)
+        vision._item_model = SimpleNamespace(names={0: "candy_can", 1: "ear_phone_case"})
+        image = np.full((480, 848, 3), 200, dtype=np.uint8)
+        vision._read = Mock(return_value=(image, depth))
+        vision._mask_point = Mock(return_value=np.array([100., 75., 40.]))
+        vision._tracker.transform_points = lambda p, *_: np.asarray(p)
+        robot = Mock()
+        robot.flange.return_value = [0.] * 6
+        floor = dict(pixels=[[200., 100.], [600., 100.], [600., 400.], [200., 400.]],
+                     image_size=[848, 480], corners_base_mm=[[0, 0, 10], [200, 0, 10], [200, 150, 10], [0, 150, 10]])
+        found = [dict(label="candy_can", mask=outside, conf=.9), dict(label="ear_phone_case", mask=inside, conf=.9)]
+        with patch.object(vision_module, "_predict", return_value=found) as predict:
+            items = vision.scan_items(robot, np.eye(4), samples=1, source_floor=floor)
+        self.assertEqual(["ear_phone_case"], [item.label for item in items])
+        vision._mask_point.assert_called_once()
+        passed = predict.call_args.args[1]
+        np.testing.assert_array_equal(passed[20, 20], [0, 0, 0])
+        np.testing.assert_array_equal(passed[240, 424], [200, 200, 200])
+
+    def test_drawer_roi_rejects_wrong_resolution_instead_of_searching_whole_image(self):
+        floor = dict(pixels=[[1, 1], [10, 1], [10, 10], [1, 10]], image_size=[848, 480])
+        with self.assertRaisesRegex(vision_module.LabVisionError, "영상 크기"):
+            vision_module.LabVision._drawer_roi((720, 1280, 3), floor)
+
     def make(self, depth, mask, footprint):
         import threading
         vision = object.__new__(vision_module.LabVision)
         vision._lock, vision._closed = threading.RLock(), False
+        capture_dir = TemporaryDirectory()
+        self.addCleanup(capture_dir.cleanup)
+        vision._depth_capture_root = Path(capture_dir.name)
         vision._source = SimpleNamespace(intr=self.intr)
         vision._item_model, vision._imgsz, vision._device = object(), 640, None
         vision._preview_enabled = False
@@ -355,6 +388,55 @@ class ObserveDrawerTests(unittest.TestCase):
         with predict:
             observation = vision.observe_drawer(Mock(), np.eye(4), {"corners_base_mm": [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0]]})
         self.assertEqual(1, observation.unprojected)
+
+    def test_return_scene_reuses_sample_depth_and_item_polygons_without_read_or_predict(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        vision, predict = self.make(depth, np.zeros_like(depth), None)
+        detected = ItemDetection("lip_balm", (20., 20., 40.), 10., 0., ((-5., -10.), (5., -10.), (5., 10.), (-5., 10.)))
+        def scan(robot, calibration, *, timeout, capture_frames, source_floor):
+            for z in (300, 900, 300):
+                capture_frames.append(dict(image=np.zeros((480, 848, 3), np.uint8),
+                                           depth=np.full_like(depth, z), flange=[0.] * 6, intr=self.intr))
+            return [detected]
+        vision.scan_items = Mock(side_effect=scan)
+        vision._still_frame = Mock(side_effect=AssertionError("관측 묶음 밖에서 재촬영하면 안 됩니다."))
+        floor = {"corners_base_mm": [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0]]}
+        with predict as model:
+            observation, detections = vision.observe_return_scene(Mock(), np.eye(4), floor)
+        vision.scan_items.assert_called_once_with(unittest.mock.ANY, unittest.mock.ANY,
+                                                 timeout=30.0, capture_frames=unittest.mock.ANY, source_floor=floor)
+        vision._still_frame.assert_not_called()
+        model.assert_not_called()
+        self.assertEqual([detected], detections)
+        np.testing.assert_allclose(np.asarray(detected.footprint) + [20., 20.], observation.item_polygons[0])
+        np.testing.assert_allclose(30., observation.points[:, 2])
+
+    def test_return_scene_rejects_robot_movement_between_samples(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        vision, _ = self.make(depth, np.zeros_like(depth), None)
+        def scan(robot, calibration, *, timeout, capture_frames, source_floor):
+            for x in (0., 50.):
+                capture_frames.append(dict(flange=[x, 0., 0., 0., 0., 0.], depth=depth,
+                                           image=np.zeros((480, 848, 3), np.uint8), intr=self.intr))
+            return []
+        vision.scan_items = Mock(side_effect=scan)
+        with self.assertRaisesRegex(vision_module.LabVisionError, "로봇 자세가 달라"):
+            vision.observe_return_scene(Mock(), np.eye(4), {})
+
+    def test_return_scene_keeps_partial_capture_on_scan_failure(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        vision, _ = self.make(depth, np.zeros_like(depth), None)
+        def scan(robot, calibration, *, timeout, capture_frames, source_floor):
+            capture_frames.append(dict(image=np.zeros((480, 848, 3), np.uint8), depth=depth,
+                                       flange=[0.] * 6, intr=self.intr))
+            raise vision_module.LabVisionError("깊이 계산 실패")
+        vision.scan_items = Mock(side_effect=scan)
+        with patch("lab_depth_capture.save_depth_capture") as save:
+            with self.assertRaisesRegex(vision_module.LabVisionError, "깊이 계산 실패"):
+                vision.observe_return_scene(Mock(), np.eye(4), {})
+        save.assert_called_once()
+        self.assertEqual(1, len(save.call_args.args[0]))
+        self.assertIn("깊이 계산 실패", save.call_args.kwargs["error"])
 
 
 class ModelAnchorTests(unittest.TestCase):

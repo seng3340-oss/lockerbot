@@ -3,7 +3,8 @@
 LabVision owns a single D435i (color + depth aligned to color) and reuses
   * training/face_recognition_test/face_test.py   (InsightFace/SFace + FaceDB + Matcher)
   * YOLO segmentation weights for team cards (hojin_card, jihwan_card, ...) and
-    items (candy_can, car_key, ear_phone_case, lip_balm); labels are used as trained
+    items (candy_can, car_key, ear_phone_case, lip_balm); EXP03 card owner labels
+    are mapped to existing <owner>_card IDs, while item labels stay unchanged
   * the v5 card tracker geometry (scripts/card_tracker: read_card, to_card_pose,
     nearest_grasp_point) so card_target() returns the very same CardPose type.
 
@@ -42,6 +43,9 @@ STATIONARY_DEG = 0.25
 CARD_ASPECT = 85.6 / 54.0  # ID-1 card long/short side
 YOLO_FILL_MIN = 0.70
 YOLO_ASPECT_TOL = 0.50
+SQUARE_LABELS = ("ear_phone_case",)  # main의 정사각형 물품 분류.
+SQUARE_RATIO = 1.15
+SQUARE_FILL = 0.9
 CARD_LONG_MM = 85.6  # ID-1 card long side
 RELAXED_DEPTH_COVERAGE_PCT = 35.
 RELAXED_PLANE_RMS_MM = 8.
@@ -110,6 +114,7 @@ class ItemDetection:
     width_mm: float
     short_axis_deg: float | None
     footprint: tuple = ()  # outline vertices (dx, dy) relative to xyz, BASE mm; () when unknown
+    axis_period_deg: float = 180.  # main과 동일: 정사각형 물품은 90도 대칭이다.
 
 
 def _load_module(name, path):
@@ -129,6 +134,11 @@ def _load_module(name, path):
 def _model_names(model):
     names = getattr(model, "names", None) or {}
     return dict(names) if isinstance(names, dict) else dict(enumerate(names))
+
+
+def _card_label(label):
+    # EXP03의 소유자 이름을 기존 인증·파지·DB의 카드 ID와 연결한다.
+    return f"{label}_card" if label in {"hojin", "jihwan", "seungmuk", "soeun"} else label
 
 
 def _predict(model, image, *, conf, imgsz, device):
@@ -196,7 +206,7 @@ class _YoloCardFinder:
             if detection is None:
                 continue
             # Classroom test mode: any detected card counts as the requested class.
-            detection["class"] = self.label if owner._any_card_as else item["label"]
+            detection["class"] = self.label if owner._any_card_as else _card_label(item["label"])
             detection["model_class"] = item["label"]
             # A tilted card is a perspective quad: the default +/-25% aspect gate would reject it.
             # The 3D corners (card_3d) are what the grasp uses, so only reject clearly non-card blobs.
@@ -539,7 +549,7 @@ class LabVision:
                     last_label, streak = None, 0
                     reason = "no card" if not found else f"{len(found)} cards"
                     continue
-                label = self._any_card_as or found[0]["label"]
+                label = self._any_card_as or _card_label(found[0]["label"])
                 streak = streak + 1 if label == last_label else 1
                 last_label = label
                 if streak >= confirm_frames:
@@ -570,6 +580,51 @@ class LabVision:
                     streak = 0
             raise LabVisionTimeout(f"no card seen within {timeout:.1f}s (YOLO conf>={ANY_CARD_CONF})")
 
+    def observe_holder_card(self, robot, calibration, holders, user_id, *, timeout=10., confirm_frames=3, conf=.7):
+        """이름별 교시 영역에서 본인 카드만 확인한다. 빈 꽂이나 카드 네 장을 가정하지 않는다."""
+        if user_id not in holders or len(holders) != 4:
+            raise LabVisionError("이름별 네 카드 꽂이 교시 위치가 필요합니다.")
+        ids = tuple(holders)
+        anchors = np.asarray([holders[uid]["posx"][:2] for uid in ids], dtype=float)
+        if anchors.shape != (4, 2) or not np.isfinite(anchors).all():
+            raise LabVisionError("카드 꽂이의 측정 위치가 유효하지 않습니다.")
+        separation = np.linalg.norm(anchors[:, None] - anchors[None, :], axis=2)
+        np.fill_diagonal(separation, np.inf)
+        radii = separation.min(axis=1) / 2.
+        if np.any(radii <= 0):
+            raise LabVisionError("서로 다른 사용자 카드 꽂이 위치가 겹칩니다.")
+        deadline, streak, reason = time.monotonic() + timeout, 0, "본인 카드 미확인"
+        with self._lock:
+            self._require_open()
+            while time.monotonic() < deadline:
+                image, depth, flange = self._still_frame(robot)
+                found = _predict(self._card_model, image, conf=conf, imgsz=self._imgsz, device=self._device)
+                # 교육용 accept-any-card 옵션은 퇴근 카드 식별에 적용하지 않는다.
+                own = [d for d in found if _card_label(d["label"]) == user_id + "_card"]
+                match = None
+                if len(own) == 1:
+                    point = self._mask_point(own[0]["mask"], depth, self._source.intr, 100., 1000.)
+                    if point is not None:
+                        base = np.asarray(self._tracker.transform_points(point, flange, calibration), dtype=float)
+                        if base.shape == (3,) and np.isfinite(base).all():
+                            distances = np.linalg.norm(anchors - base[:2], axis=1)
+                            index = int(np.argmin(distances))
+                            if ids[index] == user_id and distances[index] < radii[index]:
+                                match = dict(user_id=user_id, label=user_id + "_card", xyz=base.tolist())
+                            else:
+                                reason = "본인 카드가 지정된 이름별 꽂이 위치와 일치하지 않음"
+                    else:
+                        reason = "본인 카드의 유효한 깊이 없음"
+                else:
+                    reason = "본인 카드 없음" if not own else "동일 사용자 카드가 여러 장 검출됨"
+                self._preview(image, ["CARD HOLDER: fixed named positions", f"{user_id}: {reason if match is None else 'verified'}"],
+                              boxes=[(d["box"], _card_label(d["label"])) for d in found],
+                              outlines=[(d["mask"], "") for d in found])
+                streak = streak + 1 if match is not None else 0
+                if streak >= confirm_frames:
+                    return match
+        raise LabVisionTimeout(f"지정된 본인 카드 꽂이에서 카드를 확인하지 못했습니다: {reason}")
+
     # ------------------------------------------------------------ card target
     def card_target(self, robot, calibration, label, timeout=30.0, *, confirm_frames=2,
                     conf=CARD_GRASP_CONF, min_edge_z_mm=None):
@@ -580,7 +635,7 @@ class LabVision:
         measured from the current TCP. `confirm_frames` consecutive poses must agree
         (track_card_v3.card_matches); the latest one is returned.
         """
-        names = set(_model_names(self._card_model).values())
+        names = {_card_label(name) for name in _model_names(self._card_model).values()}
         if not self._any_card_as and label not in names:
             raise ValueError(f"unknown card class {label!r}; trained: {sorted(names)}")
         tracker = self._tracker
@@ -758,7 +813,8 @@ class LabVision:
             y += 22
         cv2.imshow(window, out)
 
-    def observe_drawer(self, robot, calibration, floor, *, frames=3, conf=0.5, margin_mm=25., stride=2):
+    def observe_drawer(self, robot, calibration, floor, *, frames=3, conf=0.5, margin_mm=25., stride=2,
+                       _snapshot=None, _items=None):
         """Stationary look into an opened drawer -> drawer_space.DrawerObservation (BASE mm).
 
         Depth is the per-pixel median of ``frames`` still frames. Points near the clicked floor are
@@ -769,13 +825,16 @@ class LabVision:
         transform = self._tracker.transform_points
         with self._lock:
             self._require_open()
-            intr = self._source.intr
-            stack, image, flange = [], None, None
-            for _ in range(frames):
-                image, depth, flange = self._still_frame(robot)
-                stack.append(depth.astype(np.float32))
-            depth = np.median(np.stack(stack), axis=0)
-            depth[np.min(np.stack(stack), axis=0) <= 0] = 0.  # a pixel must be valid in every frame
+            if _snapshot is None:
+                intr = self._source.intr
+                stack, image, flange = [], None, None
+                for _ in range(frames):
+                    image, depth, flange = self._still_frame(robot)
+                    stack.append(depth.astype(np.float32))
+                depth = np.median(np.stack(stack), axis=0)
+                depth[np.min(np.stack(stack), axis=0) <= 0] = 0.  # a pixel must be valid in every frame
+            else:
+                image, depth, flange, intr = (_snapshot[key] for key in ("image", "depth", "flange", "intr"))
             rows, cols = np.mgrid[0:depth.shape[0]:stride, 0:depth.shape[1]:stride]
             z = depth[rows, cols].astype(np.float64).ravel()
             good = (z >= 100.) & (z <= 1000.)
@@ -787,6 +846,15 @@ class LabVision:
                     & (base[:, 1] >= low[1]) & (base[:, 1] <= high[1]))
             base = base[keep]
             polygons, labels, unprojected, shown = [], [], 0, []
+            if _items is not None:
+                # 깊이 점군과 물품을 같은 정지 관측 묶음에서 얻는다. 별도 재촬영/추론을 하지 않는다.
+                for item in _items:
+                    if len(item.footprint) < 3:
+                        unprojected += 1
+                        continue
+                    polygons.append(np.asarray(item.footprint, dtype=float) + item.xyz[:2])
+                    labels.append(item.label)
+                return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
             for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz, device=self._device):
                 mask = item["mask"]
                 shown.append((mask, f"{item['label']} {item['conf']:.2f}"))
@@ -815,10 +883,63 @@ class LabVision:
             self._preview(image, ["DRAWER OBSERVE", f"{len(base)} floor pts, {len(polygons)} items"], outlines=shown)
             return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 
+    def observe_return_scene(self, robot, calibration, floor):
+        """퇴근 전용: 기존 8프레임 물품 인식에 사용한 자료로 점유 지도도 만든다."""
+        captures, items, failure = [], [], None
+        try:
+            items = self.scan_items(robot, calibration, timeout=30.0, capture_frames=captures, source_floor=floor)
+            if not captures:
+                raise LabVisionError("반환 관측의 원본 깊이·플랜지 자세를 보존하지 못했습니다.")
+            reference = captures[-1]["flange"]
+            if any(math.dist(s["flange"][:3], reference[:3]) > STATIONARY_MM
+                   or self._tracker.angular_error(s["flange"], reference) > STATIONARY_DEG for s in captures):
+                raise LabVisionError("반환 관측 묶음 사이 로봇 자세가 달라 이전 좌표로 집지 않습니다.")
+            snapshot = dict(captures[-1])
+            depths = np.stack([sample["depth"].astype(np.float32) for sample in captures[-3:]])
+            snapshot["depth"] = np.median(depths, axis=0)
+            snapshot["depth"][np.min(depths, axis=0) <= 0] = 0.
+            observation = self.observe_drawer(robot, calibration, floor, _snapshot=snapshot, _items=items)
+            return observation, items
+        except BaseException as error:
+            failure = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            from lab_depth_capture import save_depth_capture
+
+            tcp = None
+            if captures:
+                try:
+                    current = np.asarray(robot.tcp()[0], dtype=float)
+                    if current.shape == (6,) and np.isfinite(current).all():
+                        tcp = current.tolist()
+                except Exception:
+                    pass  # TCP 조회 실패로 이미 확보한 카메라 자료를 버리지 않는다.
+            try:
+                save_depth_capture(captures, items, floor, calibration, self._tracker.transform_points,
+                                   error=failure, tcp=tcp, root=getattr(self, "_depth_capture_root", None))
+            except Exception as error:
+                print(f"[깊이 자료 저장 실패] {type(error).__name__}: {error}", flush=True)
+
     # ------------------------------------------------------------------ items
+    @staticmethod
+    def _drawer_roi(shape, floor):
+        """교시한 서랍 화면 사각형을 그대로 사용한다. 영상 크기가 다르면 임의 보정하지 않는다."""
+        height, width = shape[:2]
+        pixels = np.asarray(floor.get("pixels", []), dtype=float)
+        if (list(floor.get("image_size", [])) != [width, height] or pixels.shape != (4, 2)
+                or not np.isfinite(pixels).all() or np.any(pixels < 0)
+                or np.any(pixels[:, 0] >= width) or np.any(pixels[:, 1] >= height)):
+            raise LabVisionError("서랍 ROI의 교시 화면 좌표·영상 크기를 확인해야 합니다.")
+        polygon = np.round(pixels).astype(np.int32)
+        if not cv2.isContourConvex(polygon) or cv2.contourArea(polygon) <= 0:
+            raise LabVisionError("서랍 ROI가 유효한 볼록 사각형이 아닙니다.")
+        roi = np.zeros((height, width), dtype=np.uint8)
+        cv2.fillPoly(roi, [polygon], 255)
+        return roi
+
     def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,
                    conf=0.6, labels=None, min_depth_mm=150.0, max_depth_mm=1000.0,
-                   merge_mm=30.0):
+                   merge_mm=30.0, capture_frames=None, source_floor=None):
         """Stable item detections in BASE mm, including a planar short axis when identifiable.
 
         `samples` frames are taken while the arm stands still (flange unchanged across each
@@ -840,6 +961,7 @@ class LabVision:
             intr = self._source.intr
             deadline = time.monotonic() + timeout
             clusters, depthless, taken = [], {}, 0
+            depth_reasons = {}
             while taken < samples:
                 if time.monotonic() >= deadline:
                     raise LabVisionTimeout(
@@ -855,24 +977,56 @@ class LabVision:
                 taken += 1
                 seen = set()
                 shown = []
-                for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz,
+                frame_detections = []
+                if capture_frames is not None:
+                    capture_frames.append(dict(image=image.copy(), depth=depth.copy(), flange=tuple(after), intr=intr,
+                                               detections=frame_detections, read_completed_unix_s=time.time()))
+                roi = None if source_floor is None else self._drawer_roi(image.shape, source_floor)
+                model_image = image if roi is None else cv2.bitwise_and(image, image, mask=roi)
+                excluded = 0
+                for item in _predict(self._item_model, model_image, conf=conf, imgsz=self._imgsz,
                                      device=self._device):
                     if item["label"] not in wanted:
                         continue
+                    if roi is not None:
+                        moments = cv2.moments(item["mask"], binaryImage=True)
+                        if moments["m00"] <= 0:
+                            excluded += 1
+                            continue
+                        u, v = int(moments["m10"] / moments["m00"]), int(moments["m01"] / moments["m00"])
+                        if not (0 <= v < roi.shape[0] and 0 <= u < roi.shape[1]) or roi[v, u] == 0:
+                            excluded += 1
+                            continue
+                        item = dict(item, mask=cv2.bitwise_and(item["mask"], roi))
+                    diagnostic = dict(label=item["label"], confidence=float(item["conf"]),
+                                      mask=item["mask"].copy(), status="detected")
+                    frame_detections.append(diagnostic)
                     shown.append((item["mask"], f"{item['label']} {item['conf']:.2f}"))
                     camera_point = self._mask_point(item["mask"], depth, intr, min_depth_mm,
                                                     max_depth_mm)
                     if camera_point is None:
                         shown[-1] = (item["mask"], f"{item['label']} {item['conf']:.2f} (no depth)")
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
+                        depth_reasons[item["label"]] = "마스크 내부 유효 깊이 부족"
+                        diagnostic.update(status="depth_invalid", reason=depth_reasons[item["label"]])
                         continue
                     base = np.asarray(tracker.transform_points(camera_point, after, calibration),
                                       dtype=float)
+                    diagnostic.update(camera_xyz_mm=camera_point.tolist(), base_xyz_mm=base.tolist())
+                    if source_floor is not None:
+                        floor_polygon = np.asarray(source_floor["corners_base_mm"], dtype=np.float32)[:, :2].copy()
+                        if cv2.pointPolygonTest(floor_polygon, tuple(base[:2]), False) < 0:
+                            excluded += 1
+                            diagnostic["status"] = "outside_base_roi"
+                            continue
                     footprint = self._mask_footprint(item["mask"], intr, base, after, calibration)
-                    grasp = None if footprint is None else self._grasp_from_footprint(footprint)
+                    grasp = None if footprint is None else self._grasp_from_footprint(footprint, item["label"])
                     if grasp is None:
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
+                        depth_reasons[item["label"]] = "윤곽 투영 실패" if footprint is None else "파지 폭 계산 실패"
+                        diagnostic.update(status="footprint_invalid", reason=depth_reasons[item["label"]])
                         continue
+                    diagnostic.update(status="usable", width_mm=float(grasp[0]), short_axis_deg=grasp[1])
                     shown[-1] = (item["mask"], f"{item['label']} {item['conf']:.2f} w={grasp[0]:.0f}mm")
                     match = self._nearest_cluster(clusters, item["label"], base, merge_mm, seen)
                     if match is None:
@@ -884,7 +1038,11 @@ class LabVision:
                     match["outlines"].append(hull - base[:2])
                     match["hits"] += 1
                     seen.add(id(match))
-                self._preview(image, ["ITEM SCAN", f"sample {taken}/{samples}, items {len(shown)}"], outlines=shown)
+                if roi is not None:
+                    print(f"[서랍 ROI 인식] {taken}/{samples} · 영역 밖 제외 {excluded}개 · "
+                          f"영역 안 검출 {len(shown)}개 · " + ", ".join(text for _, text in shown), flush=True)
+                outlines = shown if roi is None else [(roi, "DRAWER ROI"), *shown]
+                self._preview(image, ["ITEM SCAN", f"sample {taken}/{samples}, items {len(shown)}"], outlines=outlines)
 
             stable = [c for c in clusters if c["hits"] >= need]
             unstable = [c for c in clusters if c["hits"] < need]
@@ -894,13 +1052,15 @@ class LabVision:
                 print(f"[스캔] {cluster['label']}는 {cluster['hits']}/{samples}프레임만 보여 이번에는 제외합니다.", flush=True)
             for label, count in depthless.items():
                 if count >= need and not any(c["label"] == label for c in stable):
+                    if source_floor is not None:
+                        raise LabVisionError(f"서랍 ROI 안 {label}의 깊이·형상 계산 실패 {count}회: {depth_reasons[label]}")
                     raise LabVisionError(f"{label} detected but depth is unusable ({count} frames)")
             result = []
             for cluster in stable:
                 xyz = np.median(np.asarray(cluster["points"]), axis=0)
-                width, axis = self._stable_grasp(cluster["grasps"])
+                width, axis, period = self._stable_grasp(cluster["grasps"])
                 outline = self._median_outline(cluster["outlines"])
-                result.append(ItemDetection(cluster["label"], tuple(float(v) for v in xyz), width, axis, outline))
+                result.append(ItemDetection(cluster["label"], tuple(float(v) for v in xyz), width, axis, outline, period))
             result.sort(key=lambda entry: (entry.label, entry.xyz))
             return result
 
@@ -930,25 +1090,34 @@ class LabVision:
         return xy.astype(np.float32)
 
     @staticmethod
-    def _grasp_from_footprint(footprint):
+    def _grasp_from_footprint(footprint, label=None):
+        """(grip width mm, closing axis deg or None, axis period deg) of a footprint outline.
+
+        Elongated: the short side, period 180. Rounded square (the earphone case): the SIDE length and the angle of its
+        sides, period 90 -- the pads close across a pair of sides, never across the diagonal. Round (a can seen from
+        above): the diameter and no axis.
+        """
         corners = cv2.boxPoints(cv2.minAreaRect(footprint))
         edges = np.roll(corners, -1, axis=0) - corners
         lengths = np.linalg.norm(edges, axis=1)
         width, length = float(lengths.min()), float(lengths.max())
         if width <= 0.:
             return None
-        if length / width < 1.15:
-            # Orientation is ambiguous. A bounded diameter leaves room for
-            # the taught closing direction for both rounded and square masks.
+        if length / width < SQUARE_RATIO:
+            fill = cv2.contourArea(cv2.convexHull(footprint)) / max(width * length, 1e-6)
+            if label in SQUARE_LABELS or fill >= SQUARE_FILL:
+                x, y = edges[0]
+                return (width + length) / 2., math.degrees(math.atan2(y, x)) % 90., 90.
+            # Orientation is ambiguous. A bounded diameter leaves room for the taught closing direction.
             _, radius = cv2.minEnclosingCircle(footprint)
-            return 2. * radius, None
+            return 2. * radius, None, 180.
         x, y = edges[int(np.argmin(lengths))]
-        return width, math.degrees(math.atan2(y, x)) % 180.
+        return width, math.degrees(math.atan2(y, x)) % 180., 180.
 
-    def _mask_grasp(self, mask, intr, base_center, flange, calibration):
+    def _mask_grasp(self, mask, intr, base_center, flange, calibration, label=None):
         """Intersect silhouette rays with the measured horizontal surface in BASE."""
         footprint = self._mask_footprint(mask, intr, base_center, flange, calibration)
-        return None if footprint is None else self._grasp_from_footprint(footprint)
+        return None if footprint is None else self._grasp_from_footprint(footprint, label)
 
     @staticmethod
     def _median_outline(outlines):
@@ -961,20 +1130,23 @@ class LabVision:
 
     @staticmethod
     def _stable_grasp(samples):
-        widths, angles = zip(*samples)
+        """(width, axis, period) over the frames; samples are (width, axis, period) or the older (width, axis)."""
+        samples = [(*sample, 180.) if len(sample) == 2 else tuple(sample) for sample in samples]
+        widths, angles, periods = zip(*samples)
         median = float(np.median(widths))
         if max(widths) - min(widths) > max(5., 0.2 * median):
             raise LabVisionError("물품의 파지 폭이 안정되지 않았습니다.")
         if all(angle is None for angle in angles):
-            return max(widths), None
-        if any(angle is None for angle in angles):
+            return max(widths), None, 180.
+        if any(angle is None for angle in angles) or len(set(periods)) != 1:
             raise LabVisionError("물품의 짧은 폭 방향이 안정되지 않았습니다.")
-        # Opposite directions are the same closing axis.
-        doubled = np.radians(angles) * 2
-        axis = math.degrees(math.atan2(np.sin(doubled).sum(), np.cos(doubled).sum())) / 2
-        if any(abs(math.remainder(angle - axis, 180.)) > 15. for angle in angles):
+        period = periods[0]
+        # Opposite directions (and, for a square, quarter turns) are the same closing axis.
+        scaled = np.radians(angles) * (360. / period)
+        axis = math.degrees(math.atan2(np.sin(scaled).sum(), np.cos(scaled).sum())) * period / 360.
+        if any(abs(math.remainder(angle - axis, period)) > 15. for angle in angles):
             raise LabVisionError("물품의 짧은 폭 방향이 안정되지 않았습니다.")
-        return max(widths), axis % 180.
+        return max(widths), axis % period, period
 
     @staticmethod
     def _nearest_cluster(clusters, label, point, merge_mm, taken_this_frame):

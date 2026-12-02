@@ -6,18 +6,21 @@
 #   3) 끝나면(Ctrl+C 포함) 이 스크립트가 켠 드라이버를 정리한다
 #
 # 사용법: bash scripts/lockerbot.sh [명령] [옵션] [-- lab_entry 추가 인자]
-#   명령  run(기본) | observe(로봇 없이 얼굴·음성·카드 확인) | teach-floor(서랍 바닥 네 점 교시)
+#   명령  run(기본) | observe(로봇 없이 확인) | teach-floor(서랍 바닥 교시)
 #         setup(처음 준비만 하고 끝냄) | check(준비 상태만 표시)
 #   옵션  --robot-host IP     로봇 IP (기본 192.168.1.100, LOCKERBOT_ROBOT_HOST)
 #         --drawer-plan       서랍 빈 자리 계획 사용 / --no-drawer-plan 중앙 슬롯 사용
 #                             (생략하면 서랍 바닥 교시가 1·2층 모두 있을 때만 자동으로 계획 사용)
 #         --keep-driver       끝나도 드라이버를 끄지 않음      --no-driver  드라이버를 켜지 않음(이미 별도로 실행 중)
 #         --driver-wait SEC   드라이버 준비 대기(기본 150)     --dry-run    실행할 명령만 출력
-#         그 밖의 옵션은 lab_entry 로 그대로 전달: --typed-input --no-voice --no-preview --level 1
-#         --test-unknown-face --accept-any-card --card-view-tilt 10 ...
+#         그 밖의 옵션은 lab_entry 로 그대로 전달: --typed-input --no-voice --no-preview ...
 set -eo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 이 PC의 기존 실행 환경을 유지한다. 다른 복제본은 저장소 기본 경로를 쓴다.
+if [[ -f "$project_root/runtime/local.env" ]]; then
+    source "$project_root/runtime/local.env"
+fi
 scripts="$project_root/scripts"
 container="${LOCKERBOT_DRIVER_CONTAINER:-lockerbot_lab_driver}"
 space_file="${LOCKERBOT_SPACE_FILE:-$project_root/config/lab/lab-drawer-space.json}"
@@ -26,7 +29,7 @@ drawer_plan="auto" keep_driver=0 want_driver=1 driver_wait=150 dry_run=0
 command="run"
 extra=()
 
-usage() { sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { printf '오류: %s\n' "$*" >&2; exit 2; }
 
 if [[ $# -gt 0 && "$1" != -* ]]; then

@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import json
+import math
 import sqlite3
 
 
@@ -196,6 +198,9 @@ class Storage:
         # Only internal fixed table names reach SQL; all caller data is bound.
         other = "item_events" if table == "attendance_events" else "attendance_events"
         event_id = payload["event_id"]
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='card_handover_events'").fetchone():
+            if conn.execute("SELECT 1 FROM card_handover_events WHERE event_id=?", (event_id,)).fetchone():
+                raise EventConflictError(f"event_id already used in card_handover_events: {event_id}")
         if conn.execute(f"SELECT 1 FROM {other} WHERE event_id=?", (event_id,)).fetchone():
             raise EventConflictError(f"event_id already used in {other}: {event_id}")
         old = conn.execute(f"SELECT * FROM {table} WHERE event_id=?", (event_id,)).fetchone()
@@ -337,6 +342,131 @@ class Storage:
             self._require_user(conn, user_id)
             return [dict(row) for row in conn.execute(query + " ORDER BY item_id", (user_id,))]
 
+    def initialize_handover(self):
+        """기존 v1 테이블을 교체하지 않고 카드 자세·직접 전달·미완료 기록만 추가한다."""
+        with self._connection(write=True) as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS card_handover_poses (
+                user_id TEXT NOT NULL REFERENCES users(user_id), card_item_id TEXT NOT NULL,
+                captured_at TEXT NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(user_id, captured_at))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS card_handover_events (
+                event_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, item_id TEXT NOT NULL,
+                action TEXT NOT NULL, outcome TEXT NOT NULL, target_location TEXT NOT NULL,
+                occurred_at TEXT NOT NULL, expected_updated_at TEXT NOT NULL, reason TEXT NOT NULL,
+                previous_status TEXT NOT NULL, resulting_status TEXT NOT NULL,
+                previous_location TEXT, resulting_location TEXT NOT NULL,
+                FOREIGN KEY(item_id,user_id) REFERENCES items(item_id,owner_id))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS lab_departure_pending (
+                task_id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(user_id),
+                detail TEXT NOT NULL)""")
+
+    def save_card_handover_pose(self, user_id, card_item_id, data, *, captured_at):
+        """사용자별 실제 파지 자세의 이력을 보존한다. 다른 사용자 자세를 덮어쓰지 않는다."""
+        _text(user_id, "user_id")
+        _text(card_item_id, "card_item_id")
+        if card_item_id != user_id + "_card":
+            raise OwnershipError("인증 사용자와 카드 자세 소유자가 다릅니다.")
+        required = dict(reference_frame="BASE", tcp_name="grip", tool_name="",
+                        position_unit="mm", angle_unit="deg", orientation_convention="ZYZ")
+        if any(data.get(key) != value for key, value in required.items()):
+            raise ValueError("카드 자세의 TCP·Tool·좌표계·단위가 현재 조건과 다릅니다.")
+        for key in ("actual_tcp", "actual_joints", "planned_grasp", "approach", "retreat"):
+            values = data.get(key)
+            if not isinstance(values, (list, tuple)) or len(values) != 6 or not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values):
+                raise ValueError(f"유효하지 않은 카드 자세: {key}")
+        for key, length in (("flange_to_tcp_xyz", 3), ("flange_to_tcp_quat", 4)):
+            values = data.get(key)
+            if not isinstance(values, (list, tuple)) or len(values) != length or not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values):
+                raise ValueError(f"TCP 설정 비교값이 없습니다: {key}")
+        stamp = _time(captured_at)
+        encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        with self._connection(write=True) as conn:
+            self._require_user(conn, user_id)
+            old = conn.execute("SELECT data,card_item_id FROM card_handover_poses WHERE user_id=? AND captured_at=?",
+                               (user_id, stamp)).fetchone()
+            if old is not None:
+                if old["data"] != encoded or old["card_item_id"] != card_item_id:
+                    raise EventConflictError("같은 시점의 카드 인수 자세를 덮어쓸 수 없습니다.")
+                return
+            latest = conn.execute("SELECT MAX(captured_at) FROM card_handover_poses WHERE user_id=?", (user_id,)).fetchone()[0]
+            if latest is not None and stamp <= latest:
+                raise StaleStateError("더 오래된 카드 인수 자세로 현재 기록을 바꿀 수 없습니다.")
+            conn.execute("INSERT INTO card_handover_poses VALUES (?,?,?,?)", (user_id, card_item_id, stamp, encoded))
+
+    def card_handover_pose(self, user_id, card_item_id):
+        with self._connection() as conn:
+            self._require_user(conn, user_id)
+            row = conn.execute("""SELECT * FROM card_handover_poses WHERE user_id=? AND card_item_id=?
+                                  ORDER BY captured_at DESC LIMIT 1""", (user_id, card_item_id)).fetchone()
+            if row is None:
+                raise UnknownReferenceError("해당 사용자의 출근 카드 인수 자세가 없습니다. 임의 자세로 반환하지 않습니다.")
+            return dict(json.loads(row["data"]), captured_at=row["captured_at"])
+
+    def set_departure_pending(self, task_id, user_id, detail):
+        with self._connection(write=True) as conn:
+            self._require_user(conn, user_id)
+            if conn.execute("SELECT 1 FROM lab_departure_pending WHERE task_id!=? OR user_id!=?", (task_id, user_id)).fetchone():
+                raise StorageError("다른 반환 작업 또는 미완료 상태가 있어 새 동작을 시작할 수 없습니다.")
+            conn.execute("INSERT INTO lab_departure_pending VALUES (?,?,?) ON CONFLICT(task_id) DO UPDATE SET detail=excluded.detail",
+                         (_text(task_id, "task_id"), user_id, _text(detail, "detail")))
+
+    def clear_departure_pending(self, task_id):
+        with self._connection(write=True) as conn:
+            conn.execute("DELETE FROM lab_departure_pending WHERE task_id=?", (task_id,))
+
+    def require_unique_stored_class(self, user_id, item_id, location, label):
+        """CV 클래스만으로 본인/타인의 동종 물품을 구별할 수 없는 보관 영역은 차단한다."""
+        with self._connection() as conn:
+            level = location[-1]
+            aliases = ("drawer:" + level, "drawer:main:level:" + level)
+            rows = conn.execute("""SELECT item_id,owner_id FROM items WHERE
+                ((location IN (?,?) AND status='STORED') OR
+                 (last_confirmed_location IN (?,?) AND status='UNKNOWN')) AND (name=? OR item_id=?)""",
+                (*aliases, *aliases, label, label)).fetchall()
+            if len(rows) != 1 or rows[0]["owner_id"] != user_id or rows[0]["item_id"] != item_id:
+                raise OwnershipError("동일 보관 영역의 동종 물품 소유자를 확정할 수 없습니다. 사용자 확인이 필요합니다.")
+
+    def require_no_pending_departure(self):
+        """기존 DB도 읽을 수 있다. 미완료 뒤 재실행 준비 동작이 카드를 놓지 않도록 차단한다."""
+        with self._connection() as conn:
+            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='lab_departure_pending'").fetchone()
+            if exists and conn.execute("SELECT 1 FROM lab_departure_pending LIMIT 1").fetchone():
+                raise StorageError("이전 반환 작업의 서랍·파지 상태가 미확정입니다. 실물과 DB 확인 후 미완료 기록을 정리해야 합니다.")
+
+    def record_card_handover(self, user_id, item_id, *, event_id, occurred_at, expected_updated_at):
+        """당김 확인 후 개방 응답을 수령으로 간주하는 사용자 합의에 따른 원자적 기록."""
+        stamp = _time(occurred_at)
+        payload = dict(event_id=_text(event_id, "event_id"), user_id=_text(user_id, "user_id"),
+                       item_id=_text(item_id, "item_id"), action="HANDOVER", outcome="SUCCESS",
+                       target_location="user:" + user_id, occurred_at=stamp,
+                       expected_updated_at=_text(expected_updated_at, "expected_updated_at"),
+                       reason="사용자 합의: 인수 외력 확인 뒤 그리퍼 개방 응답을 수령으로 간주")
+        with self._connection(write=True) as conn:
+            old = conn.execute("SELECT * FROM card_handover_events WHERE event_id=?", (event_id,)).fetchone()
+            if old is not None:
+                if any(old[key] != value for key, value in payload.items()):
+                    raise EventConflictError("직접 전달 이벤트 ID의 내용이 다릅니다.")
+                return dict(old)
+            for table in ("item_events", "attendance_events"):
+                if conn.execute(f"SELECT 1 FROM {table} WHERE event_id=?", (event_id,)).fetchone():
+                    raise EventConflictError("이미 사용된 이벤트 ID입니다.")
+            row = conn.execute("SELECT * FROM items WHERE item_id=?", (item_id,)).fetchone()
+            if row is None:
+                raise UnknownReferenceError("반환할 출입증 등록 정보가 없습니다.")
+            if row["owner_id"] != user_id or row["kind"] != "ACCESS_CARD":
+                raise OwnershipError("직접 전달 대상이 본인 출입증이 아닙니다.")
+            if row["updated_at"] != expected_updated_at or stamp <= row["updated_at"]:
+                raise StaleStateError("출입증 상태가 변경됐거나 전달 시각이 올바르지 않습니다.")
+            event = dict(payload, previous_status=row["status"], resulting_status="WITH_USER",
+                         previous_location=row["location"], resulting_location=payload["target_location"])
+            self._insert(conn, "card_handover_events", event)
+            conn.execute("""UPDATE items SET status='WITH_USER',location=?,updated_at=?,
+                            last_confirmed_status='WITH_USER',last_confirmed_location=?,last_confirmed_at=? WHERE item_id=?""",
+                         (payload["target_location"], stamp, payload["target_location"], stamp, item_id))
+        return event
+
     def attendance_history(self, user_id):
         _text(user_id, "user_id")
         with self._connection() as conn:
@@ -349,5 +479,8 @@ class Storage:
         with self._connection() as conn:
             if conn.execute("SELECT 1 FROM items WHERE item_id=?", (item_id,)).fetchone() is None:
                 raise UnknownReferenceError(f"unknown item: {item_id}")
-            return [dict(row) for row in conn.execute(
+            events = [dict(row) for row in conn.execute(
                 "SELECT * FROM item_events WHERE item_id=? ORDER BY occurred_at,rowid", (item_id,))]
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='card_handover_events'").fetchone():
+                events += [dict(row) for row in conn.execute("SELECT * FROM card_handover_events WHERE item_id=?", (item_id,))]
+            return sorted(events, key=lambda row: row["occurred_at"])

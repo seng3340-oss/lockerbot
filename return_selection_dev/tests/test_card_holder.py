@@ -73,16 +73,16 @@ class CardHolderWorkflowTests(unittest.TestCase):
         self.assertFalse(report.status.success)
         self.assertEqual(0, world.transport.mutation_count())
 
-    def test_outing_keeps_card_unless_explicitly_requested(self):
+    def test_outing_keeps_card_even_if_the_interpreter_requests_it(self):
         world = self.world('go_out')
         report = self.execute(world)
         self.assertEqual(('key-1',), report.completed_item_ids)
         self.assertFalse(any(a.get('location')=='badge-slot:001' for a in report.actions))
-        # Independent starting state tests the explicit card request.
+        # 음성 해석 플래그도 외출의 출입증 보관 정책을 바꾸지 않는다.
         another = self.world('go_out')
         requested = self.execute(another, return_access_card=True)
         self.assertTrue(requested.status.success, requested.issues)
-        self.assertEqual({'key-1','card-1'}, set(requested.completed_item_ids))
+        self.assertEqual({'key-1'}, set(requested.completed_item_ids))
 
     def test_card_record_ack_loss_recovers_without_move_or_duplicate_record(self):
         world = self.world(change=lambda c: c.update(faults={'db_after_save_item_ids':['card-1']}))

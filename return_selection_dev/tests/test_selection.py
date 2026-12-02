@@ -27,9 +27,9 @@ class SelectionTests(StorageCase):
         self.assertEqual(["badge-1"], [s.item_id for s in plan.skipped])
         self.assertTrue(plan.status.success)
 
-    def test_go_out_can_return_card(self):
+    def test_go_out_never_returns_card_even_if_the_interpreter_sets_the_flag(self):
         self.add("badge-1", kind="ACCESS_CARD", location="badge-slot:1")
-        self.assertEqual(("badge-1",), self.plan(return_access_card=True).target_item_ids)
+        self.assertEqual((), self.plan(return_access_card=True).target_item_ids)
 
     def test_checkout_requires_card_even_when_flag_is_false(self):
         self.add()
@@ -55,8 +55,8 @@ class SelectionTests(StorageCase):
         self.assertEqual((), plan.blocked_item_ids)  # No invented card ID.
         self.assertEqual(1, len(plan.issues))
 
-    def test_card_request_without_registration_is_not_silently_skipped(self):
-        self.assertEqual(Code.NOT_FOUND, self.plan(return_access_card=True).status.code)
+    def test_go_out_ignores_card_flag_without_requiring_a_registered_card(self):
+        self.assertTrue(self.plan(return_access_card=True).status.success)
 
     def test_checkout_partial_plan_retains_belongings_when_card_missing(self):
         self.add()

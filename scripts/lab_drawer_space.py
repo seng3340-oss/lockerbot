@@ -61,8 +61,6 @@ PUSH_BEAM_WIDTH = 4  # candidates kept per search level
 PUSHER_WALL_MARGIN_MM = 3.
 PUSH_AREA_SLACK = 1.2  # free area must exceed the new item's outline area by this factor before a push is considered
 PUSH_DIRECTIONS = ((1., 0.), (-1., 0.), (0., 1.), (0., -1.))
-AXIS_ONLY_LABELS = ("lip_balm",)  # lying cylinders: pushed along their length they slide, across it they roll
-AXIS_PUSH_TOLERANCE_DEG = 20.  # allowed angle between the push and the item's long axis
 OFF_AXIS_PENALTY_MM = 10.  # prefer outlines parallel to the drawer walls (tighter packing)
 PACK_Y_WEIGHT = 0.35  # fill along the back wall first, then the next row
 MAX_ACCEPT_CHECKS = 40
@@ -262,6 +260,7 @@ class DrawerObject:
     polygon: np.ndarray  # (N, 2) outline in BASE mm (depth-refined when possible)
     height_mm: float = 20.
     mask_polygon: np.ndarray | None = None  # the camera silhouette this outline was refined from
+    center: np.ndarray | None = None  # centre of the measured footprint (area centroid); the push line passes through it
 
 
 @dataclass
@@ -273,6 +272,7 @@ class Occupancy:
     trusted: bool
     detail: str
     objects: list = field(default_factory=list)  # DrawerObject: the items that could be pushed
+    push_directions: tuple = None  # allowed push directions (default: PUSH_DIRECTIONS); the caller limits it to the drawer's sides
 
     def add_item(self, polygon, label="", height_mm=20.):
         self.grid.fill(polygon, self.occupied.view(np.uint8))
@@ -287,10 +287,14 @@ class Occupancy:
     def moved(self, index, shift):
         """A copy in which object `index` has been translated by `shift` (dx, dy) mm."""
         copy = Occupancy(self.grid, self.quad, self.occupied.copy(), self.coverage, self.trusted, self.detail,
-                         [DrawerObject(o.label, o.polygon.copy(), o.height_mm, o.mask_polygon) for o in self.objects])
+                         [DrawerObject(o.label, o.polygon.copy(), o.height_mm, o.mask_polygon,
+                                       None if o.center is None else o.center.copy()) for o in self.objects],
+                         self.push_directions)
         obj = copy.objects[index]
         copy._erase(obj.polygon)
         obj.polygon = obj.polygon + np.asarray(shift, dtype=float)
+        if obj.center is not None:
+            obj.center = obj.center + np.asarray(shift, dtype=float)
         self.grid.fill(obj.polygon, copy.occupied.view(np.uint8))
         return copy
 
@@ -326,7 +330,8 @@ def depth_outline(grid, tall, polygon):
     ratio = polygon_area(hull) / max(polygon_area(np.asarray(polygon, dtype=float)), 1e-6)
     if not DEPTH_OUTLINE_AREA_RATIO[0] <= ratio <= DEPTH_OUTLINE_AREA_RATIO[1]:
         return None
-    return hull
+    center = np.array([cols.mean(), rows.mean()]) * grid.step + [grid.x0, grid.y0]
+    return hull, center
 
 
 def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
@@ -358,7 +363,8 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
     labels = list(observation.item_labels) + [""] * (len(observation.item_polygons) - len(observation.item_labels))
     for polygon, label in zip(observation.item_polygons, labels):
         silhouette = np.asarray(polygon, dtype=float)
-        refined = depth_outline(grid, tall, silhouette) if len(silhouette) >= 3 else None
+        found = depth_outline(grid, tall, silhouette) if len(silhouette) >= 3 else None
+        refined, center = (None, silhouette.mean(axis=0)) if found is None else found
         outline = silhouette if refined is None else refined
         # block the item's outline (the depth outline when there is one: the silhouette would block free floor too)
         grid.fill(outline, occupied.view(np.uint8))
@@ -366,11 +372,11 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
         tall_inside = inside[inside > OCCUPIED_HEIGHT_MM]
         height = float(np.percentile(tall_inside, 90)) if len(tall_inside) else 20.
         if label:
-            objects.append(DrawerObject(label, outline, height, None if refined is None else silhouette))
+            objects.append(DrawerObject(label, outline, height, None if refined is None else silhouette, center))
     trusted = coverage >= min_coverage and observation.unprojected == 0
     detail = f"깊이 신뢰 면적 {coverage * 100:.0f}% (최소 {min_coverage * 100:.0f}%), 높이 점유 셀 {int((tall > 0).sum())}개, " \
              f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개"
-    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects)
+    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects, PUSH_DIRECTIONS)
 
 
 # ----------------------------------------------------------------------------- planning
@@ -550,6 +556,26 @@ def pusher_depth_mm(occupancy, index):
     return PUSH_TIP_DEPTH_MM + math.tan(math.radians(PUSH_TILT_DEG)) * max(0., tallest - contact)
 
 
+def rear_face_point(polygon, center, direction):
+    """Point where the line through `center` along `direction` first meets the outline (its rear face)."""
+    polygon = np.asarray(polygon, dtype=float)
+    direction = np.asarray(direction, dtype=float)
+    hits = []
+    for a, b in zip(polygon, np.roll(polygon, -1, axis=0)):
+        edge = b - a
+        denom = direction[0] * edge[1] - direction[1] * edge[0]
+        if abs(denom) < 1e-9:
+            continue
+        w = a - center
+        t = (w[0] * edge[1] - w[1] * edge[0]) / denom
+        u = (w[0] * direction[1] - w[1] * direction[0]) / denom
+        if -1e-9 <= u <= 1. + 1e-9:
+            hits.append(t)
+    if not hits:  # the centre lies off the outline: fall back to the rearmost point
+        return center + direction * float(((polygon - center) @ direction).min())
+    return center + direction * min(hits)
+
+
 def plan_push(occupancy, index, direction, explain=None):
     """Largest straight push of object `index` along `direction` that stays clear of walls and neighbours.
 
@@ -581,9 +607,8 @@ def plan_push(occupancy, index, direction, explain=None):
         reach = float(distance)
     if reach < PUSH_MIN_MM:
         return refuse(f"벽·이웃에 막혀 {reach:.0f} mm밖에 못 움직입니다(최소 {PUSH_MIN_MM:.0f})")
-    centroid = polygon.mean(axis=0)
-    along = (polygon - centroid) @ direction
-    contact = centroid + direction * along.min()  # rear face point on the line through the centroid
+    centroid = polygon.mean(axis=0) if obj.center is None else np.asarray(obj.center, dtype=float)
+    contact = rear_face_point(polygon, centroid, direction)  # where the line through the centre meets the rear face
     start = contact - direction * PUSH_APPROACH_GAP_MM
     end = start + direction * reach
     side = np.array([-direction[1], direction[0]])
@@ -620,21 +645,14 @@ def outward_directions(occupancy, obj):
     Along each BASE axis the object may only go the way it already lies from the drawer centre; pushing toward
     the middle would only trade one gap for another and the leaning tool needs the room behind the object.
     """
-    offset = np.asarray(obj.polygon, dtype=float).mean(axis=0) - drawer_center_mm(occupancy)
+    middle = np.asarray(obj.polygon, dtype=float).mean(axis=0) if obj.center is None else np.asarray(obj.center, dtype=float)
+    offset = middle - drawer_center_mm(occupancy)
     result = []
-    for direction in PUSH_DIRECTIONS:
+    for direction in (occupancy.push_directions or PUSH_DIRECTIONS):
         axis = 0 if direction[0] else 1
         if abs(offset[axis]) < CENTER_DEADBAND_MM or offset[axis] * direction[axis] > 0:
             result.append(direction)
     return result
-
-
-def long_axis(polygon):
-    """Unit vector along the longest extent of an outline (principal axis)."""
-    points = np.asarray(polygon, dtype=float)
-    centered = points - points.mean(axis=0)
-    values, vectors = np.linalg.eigh(np.cov(centered.T))
-    return vectors[:, int(np.argmax(values))]
 
 
 def wall_gap_mm(occupancy, polygon, direction, limit_mm=120.):
@@ -654,14 +672,7 @@ def _candidate_pushes(occupancy, pushable_labels, accept_push, explain):
     for index, obj in enumerate(occupancy.objects):
         if obj.label not in pushable_labels:
             continue
-        directions = outward_directions(occupancy, obj)
-        if obj.label in AXIS_ONLY_LABELS:
-            axis = long_axis(obj.polygon)
-            along = [d for d in directions if abs(float(np.dot(axis, d))) >= math.cos(math.radians(AXIS_PUSH_TOLERANCE_DEG))]
-            if not along:
-                explain.append(f"{obj.label}: 굴러가는 물품이라 긴 방향으로만 밀 수 있는데 그 방향으로 벽 쪽 후보가 없습니다")
-            directions = along
-        for direction in directions:
+        for direction in outward_directions(occupancy, obj):
             push = plan_push(occupancy, index, direction, explain)
             if push is None:
                 continue

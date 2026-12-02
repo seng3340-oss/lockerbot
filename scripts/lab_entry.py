@@ -97,7 +97,8 @@ PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
 PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
 MAX_PUSHES_PER_LEVEL = 3
-PUSHABLE_LABELS = ("car_key", "ear_phone_case", "lip_balm")  # 립밤은 눕혀 놓은 원통이라 긴 방향으로만 민다(옆으로 밀면 굴러감). 캔은 제외(--push-all 로 해제)
+PUSHABLE_LABELS = ("car_key", "ear_phone_case", "lip_balm")  # 캔은 굴러가거나 쓰러질 수 있어 제외(--push-all 로 해제)
+PUSH_SIDE_DIRECTIONS = ((0., 1.), (0., -1.))  # 서랍은 BASE X 방향으로 열리므로(drawer(): ±155 mm) 밀기는 옆(±Y)으로만. X 로 밀면 그리퍼가 서랍에 닿는다
 PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
 DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
 
@@ -1191,6 +1192,7 @@ class LabMotion:
                 time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
                 observation = vision.observe_drawer(self.robot, calibration, floor)
                 occupancy = space.build_occupancy(floor, observation)
+                occupancy.push_directions = PUSH_SIDE_DIRECTIONS
                 print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
                 self.save_occupancy_image(level, floor, occupancy)
                 self.save_observation(level, observation)

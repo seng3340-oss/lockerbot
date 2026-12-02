@@ -209,34 +209,72 @@ class DepthOutlineTests(unittest.TestCase):
 
 
 class LipBalmPushTests(unittest.TestCase):
-    """A lying lip balm may be pushed along its length (it slides) but never across it (it would roll)."""
-
-    def directions(self, polygon, label="lip_balm"):
-        occ = occupancy(labels=(label,), polygons=[polygon])
-        return {push.direction for push in space._candidate_pushes(occ, {label}, None, [])}
-
-    def test_lip_balm_is_pushable_by_default(self):
+    def test_lip_balm_is_pushable_by_default_in_any_allowed_direction(self):
         self.assertIn("lip_balm", lab.PUSHABLE_LABELS)
         self.assertNotIn("candy_can", lab.PUSHABLE_LABELS)
-
-    def test_a_lip_balm_lying_along_x_is_only_pushed_along_x(self):
-        found = self.directions(box(20, 100, 40, 58))  # 80 x 18 mm, left of the middle
-        self.assertTrue(found)
-        self.assertTrue(all(d[1] == 0. for d in found), found)
-
-    def test_a_lip_balm_lying_along_y_is_only_pushed_along_y(self):
-        found = self.directions(box(30, 48, 38, 62))  # 18 x 24 mm: room behind it for the pusher
-        self.assertTrue(found)
-        self.assertTrue(all(d[0] == 0. for d in found), found)
-
-    def test_other_flat_items_still_go_any_outward_way(self):
-        found = self.directions(box(20, 100, 40, 58), label="car_key")
-        self.assertTrue(any(d[1] != 0. for d in found))
 
     def test_wall_gap_is_what_is_left_before_the_floor_edge(self):
         occ = occupancy(polygons=[box(20, 60, 35, 65)])
         gap = space.wall_gap_mm(occ, box(20, 60, 35, 65), (-1., 0.))
         self.assertAlmostEqual(20., gap, delta=2.)
+
+
+class SidePushOnlyTests(unittest.TestCase):
+    """The drawer opens along BASE X: pushing along X would drag the gripper against the drawer."""
+
+    def test_the_lab_only_pushes_sideways_perpendicular_to_the_drawer_opening(self):
+        self.assertTrue(all(d[0] == 0. and d[1] in (-1., 1.) for d in lab.PUSH_SIDE_DIRECTIONS))
+        self.assertEqual(2, len(lab.PUSH_SIDE_DIRECTIONS))
+
+    def test_with_side_directions_no_candidate_goes_along_x(self):
+        occ = occupancy(polygons=[box(60, 100, 20, 50)])
+        occ.push_directions = lab.PUSH_SIDE_DIRECTIONS
+        pushes = space._candidate_pushes(occ, {"car_key"}, None, [])
+        self.assertTrue(pushes)
+        self.assertTrue(all(push.direction[0] == 0. for push in pushes))
+
+    def test_the_restriction_survives_a_simulated_push(self):
+        occ = occupancy(polygons=[box(60, 100, 20, 50)])
+        occ.push_directions = lab.PUSH_SIDE_DIRECTIONS
+        self.assertEqual(lab.PUSH_SIDE_DIRECTIONS, occ.moved(0, (0., 5.)).push_directions)
+
+    def test_the_planner_gives_up_instead_of_pushing_along_x_when_only_x_would_work(self):
+        occ = occupancy(polygons=[box(60, 100, 35, 65)])  # 30 mm in Y: too tight for a sideways push
+        occ.push_directions = lab.PUSH_SIDE_DIRECTIONS
+        pushes, placement, reason = space.plan_with_push(occ, BIG, pushable_labels={"car_key"})
+        self.assertEqual([], pushes)
+
+
+class PushLineThroughCenterTests(unittest.TestCase):
+    """The pusher must hit the middle of the item's footprint or the item (a car key) spins."""
+
+    def test_the_rear_face_point_is_on_the_line_through_the_center(self):
+        poly = np.array([[0., 0.], [60., 0.], [60., 20.], [0., 20.]])
+        point = space.rear_face_point(poly, np.array([40., 10.]), np.array([1., 0.]))
+        self.assertAlmostEqual(0., point[0])
+        self.assertAlmostEqual(10., point[1])  # same Y as the centre, not the Y of some corner
+
+    def test_an_off_centre_mass_moves_the_whole_push_line(self):
+        occ = occupancy(polygons=[box(60, 100, 40, 60)])
+        obj = occ.objects[0]
+        before = space.plan_push(occ, 0, (0., 1.))
+        obj.center = obj.center + np.array([6., 0.])  # heavy end 6 mm to the +x side
+        after = space.plan_push(occ, 0, (0., 1.))
+        self.assertAlmostEqual(6., after.contact_xy[0] - before.contact_xy[0], delta=0.5)
+        self.assertAlmostEqual(6., after.start_xy[0] - before.start_xy[0], delta=0.5)
+
+    def test_the_depth_footprint_center_is_not_pulled_by_an_oversized_silhouette(self):
+        points = floor_points(extra=[slab(60, 100, 35, 65)])
+        silhouette = box(60, 112, 35, 65)  # camera silhouette sticks out 12 mm
+        occ = space.build_occupancy(record(), space.DrawerObservation(points, [silhouette], 0, 0, ["car_key"]))
+        self.assertAlmostEqual(80., occ.objects[0].center[0], delta=2.)
+        self.assertGreater(silhouette.mean(axis=0)[0], 85.)
+
+    def test_a_moved_object_moves_its_center_too(self):
+        occ = occupancy(polygons=[box(60, 100, 20, 50)])
+        before = occ.objects[0].center.copy()
+        moved = occ.moved(0, (0., 7.))
+        self.assertAlmostEqual(7., moved.objects[0].center[1] - before[1])
 
 
 class PushResultReportTests(unittest.TestCase):

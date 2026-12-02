@@ -1,6 +1,6 @@
 """Full simulation: voice -> world (ontology + SPARQL) -> A*/BFS plan -> behavior tree (mock robot).
 
-ros2 launch lockerbot_world lockerbot_sim.launch.py [user:=soeun] [interpreter:=rules+gpt|rules+laya+gpt]
+ros2 launch lockerbot_world lockerbot_sim.launch.py [user:=soeun] [interpreter:=rules+formalizer|rules+gpt|rules+laya+gpt]
      [audio_source:=mic|none] [algorithm:=astar|bfs|naive] [db:=/tmp/lockerbot_demo.sqlite3] [reset_db:=true]
      [fail:=RETURN_ITEM:soeun-key:2] [confirm_plan:=true]
 
@@ -54,7 +54,7 @@ def _setup(context):
 
 def generate_launch_description():
     args = [("db", "/tmp/lockerbot_demo.sqlite3", "시뮬레이션 DB"), ("reset_db", "false", "true = 데모 DB 새로 만들기"),
-            ("user", "soeun", "얼굴 인증 대신 쓸 사용자"), ("interpreter", "rules+gpt", "rules+gpt | rules+laya+gpt"),
+            ("user", "soeun", "얼굴 인증 대신 쓸 사용자"), ("interpreter", "rules+formalizer", "rules+formalizer | rules+gpt | rules+laya+gpt"),
             ("audio_source", "mic", "mic | none(텍스트 입력만)"), ("tts", "true", "음성 안내"),
             ("algorithm", "astar", "astar | bfs | naive"), ("fail", "", "실패 주입 예: RETURN_ITEM:soeun-key:2"),
             ("confirm_plan", "true", "계획을 말하고 예/아니요 확인"), ("step_seconds", "0.4", "가짜 동작 1단계 시간"),

@@ -18,6 +18,10 @@ string[] exclude_item_ids
 # Applies to GO_OUT only; CHECK_OUT must return the access card; RETRIEVE_ITEMS never does.
 bool return_access_card
 builtin_interfaces/Duration timeout
+# Optional goal conditions (lockerbot_world.tasks), JSON:
+#   {"route":"TASK","macro":"CHECK_OUT"|null,"at_end":[{"pred":"onTray","item":"earphone"}],"always":[...]}
+# When set, the task manager plans from these goals; task_type/include/exclude stay for compatibility.
+string goal_json
 ---
 # Result: final whole-task outcome, including partial physical results.
 lockerbot_interfaces/OperationStatus status
@@ -27,6 +31,8 @@ string user_id
 lockerbot_interfaces/ItemResult[] item_results
 # Known requested items without a confirmed successful final placement.
 string[] unresolved_item_ids
+# Why the goal could not be planned, JSON (e.g. {"code":"NOT_STORED","item":"lip"}); "" on success.
+string diagnosis_json
 ---
 # Feedback: zero or more updates before the result.
 string task_id

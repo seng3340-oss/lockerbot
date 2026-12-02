@@ -166,6 +166,8 @@ class PlannedStoreTests(unittest.TestCase):
         release = max(i for i, c in enumerate(calls) if c == call.robot.gripper("520"))
         self.assertLess(calls.index(call.line(*final.args, **final.kwargs)), release)
         self.assertEqual(2., lab.PLACE_GAP_MM)
+        self.assertEqual(13., space.FINGER_THICKNESS_MM)  # measured on the real fingers
+        self.assertEqual(21., space.FINGER_LENGTH_MM)
 
     def test_the_grip_is_only_a_little_stronger_than_contact_and_lighter_items_use_less_force(self):
         free = space.DrawerObservation(floor_points(), [])

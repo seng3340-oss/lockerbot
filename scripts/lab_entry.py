@@ -538,6 +538,7 @@ class LabMotion:
     wall_push = False
     pushable_labels = PUSHABLE_LABELS
     pending_push = None
+    place_gap_mm = PLACE_GAP_MM  # 놓을 때 물품 바닥과 서랍 바닥 사이 간격(--place-gap-mm)
     strict_depth = False  # True: 깊이가 없는 곳(반사)도 막힘으로 보고 시점을 바꿔 다시 본다(--strict-depth)
     push_force_n = PUSH_FORCE_LIMIT_N  # 밀기 외력 한계(--push-force)
     push_lower_mm = 0.  # 밀기 접촉 높이를 이만큼 더 낮춘다(--push-lower)
@@ -1225,7 +1226,7 @@ class LabMotion:
                 def place_pose(index, placement, *, above=False):
                     pick = current_picks[index]
                     x, y = placement.xy
-                    z = plane[0] * x + plane[1] * y + plane[2] + pick["hold_offset"] + PLACE_GAP_MM
+                    z = plane[0] * x + plane[1] * y + plane[2] + pick["hold_offset"] + self.place_gap_mm
                     angle = math.remainder(pick["angles"][0] + placement.rotation_deg, 360.)
                     return [x, y, z + (PLACE_ABOVE_MM if above else 0.), angle, 180., 0.]
 
@@ -1289,6 +1290,8 @@ class LabMotion:
                     self.robot.move_camera_view(current, slot_above)
                     # 살포시 놓기: 접근은 보통 속도로 놓을 높이 위 PLACE_HOVER_MM 까지, 마지막은 천천히 내려 바닥 위 PLACE_GAP_MM 에서 놓는다.
                     hover = [*slot_place[:2], slot_place[2] + PLACE_HOVER_MM, *slot_place[3:]]
+                    print(f"[놓기] {pick['label']}: 물품 바닥 = 서랍 바닥 위 {self.place_gap_mm:g} mm 목표, 손끝 Z {slot_place[2]:.1f} mm, "
+                          f"그 위 {PLACE_HOVER_MM:g} mm 까지 보통 속도 후 {PLACE_FINAL_SPEED_MM_S:g} mm/s 로 하강.", flush=True)
                     self.line(hover, speed=35.)
                     self.line(slot_place, speed=PLACE_FINAL_SPEED_MM_S)
                     time.sleep(PLACE_SETTLE_SECONDS)
@@ -1392,6 +1395,7 @@ def run(args):
         motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
         motion.soft_grip = not args.no_soft_grip
         motion.wall_push = args.wall_push
+        motion.place_gap_mm = args.place_gap_mm
         motion.strict_depth = args.strict_depth
         motion.push_lower_mm = args.push_lower
         motion.push_force_n = args.push_force
@@ -1515,6 +1519,8 @@ def main():
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
     parser.add_argument("--strict-depth", action="store_true",
                         help="서랍 안에서 깊이가 아예 없는 곳(형광등 반사 등)도 막힌 곳으로 본다(기본: 빈 곳. 측정된 높이와 탐지된 물품만 막힘)")
+    parser.add_argument("--place-gap-mm", type=float, default=PLACE_GAP_MM, metavar="MM",
+                        help="서랍에 놓을 때 물품 바닥과 서랍 바닥 사이 간격(기본 2, 0~10). 세게 떨어지면 1이나 0 으로")
     parser.add_argument("--wall-push", action="store_true",
                         help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
     parser.add_argument("--push-force", type=float, default=PUSH_FORCE_LIMIT_N, metavar="N",
@@ -1662,6 +1668,8 @@ def main():
         parser.error("--card-view-dx는 ±150 mm, --card-view-tilt는 0~30° 안에서 지정하세요.")
     if not math.isfinite(args.card_reach_mm) or not 0. <= args.card_reach_mm <= 60.:
         parser.error("--card-reach-mm는 0~60 mm 안에서 지정하세요.")
+    if not math.isfinite(args.place_gap_mm) or not 0. <= args.place_gap_mm <= 10.:
+        parser.error("--place-gap-mm는 0~10 mm 안에서 지정하세요.")
     if not math.isfinite(args.push_force) or not 2. <= args.push_force <= 30.:
         parser.error("--push-force는 2~30 N 안에서 지정하세요.")
     if not 0. <= args.card_clear_mm <= 120.:

@@ -37,8 +37,8 @@ MIN_COVERAGE = 0.6
 
 WALL_MARGIN_MM = 6.  # item outline to wall
 ITEM_CLEARANCE_MM = 8.  # item outline to a neighbouring item
-FINGER_THICKNESS_MM = 12.  # RG2 finger pad thickness along the closing axis
-FINGER_LENGTH_MM = 30.  # pad length across the closing axis
+FINGER_THICKNESS_MM = 13.  # RG2 finger thickness along the closing axis (measured on the real fingers)
+FINGER_LENGTH_MM = 21.  # pad width across the closing axis (measured)
 FINGER_WALL_MARGIN_MM = 2.
 FINGER_ITEM_CLEARANCE_MM = 3.
 ANGLE_STEP_DEG = 15.
@@ -49,8 +49,8 @@ PUSH_MIN_MM = 8.  # a shorter push does not free useful space
 PUSH_STEP_MM = 2.  # sweep resolution when checking the path
 PUSH_NEIGHBOR_CLEARANCE_MM = 6.  # the pushed item must stay this far from other items
 PUSH_TILT_DEG = 20.  # keep equal to lab_entry.PUSH_TILT_DEG (the gripper leans this far into the push)
-PUSHER_WIDTH_MM = 30.  # closed RG2 finger pads seen from the push direction
-PUSH_TIP_DEPTH_MM = 12.  # pad thickness behind the contact point
+PUSHER_WIDTH_MM = 21.  # closed RG2 finger seen from the push direction (= the measured pad width)
+PUSH_TIP_DEPTH_MM = 13.  # finger thickness behind the contact point (measured)
 PUSH_APPROACH_GAP_MM = 8.  # the tip starts this far behind the item
 PUSH_HEIGHT_FRACTION = 0.3  # contact height = this fraction of the item height ...
 PUSH_CONTACT_MIN_MM = 5.  # ... but within these limits (keep equal to lab_entry; the grasp reaches 6 mm above the floor)

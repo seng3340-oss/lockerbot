@@ -101,6 +101,7 @@ PUSHABLE_LABELS = ("car_key", "ear_phone_case", "lip_balm")  # 캔은 굴러가�
 PUSH_SIDE_DIRECTIONS = ((0., 1.), (0., -1.))  # 서랍은 BASE X 방향으로 열리므로(drawer(): ±155 mm) 밀기는 옆(±Y)으로만. X 로 밀면 그리퍼가 서랍에 닿는다
 PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
 DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
+DRAWER_REVIEW_J1_DEG = (8., -8.)  # 깊이 구멍(형광등 반사 등)이 클 때 J1 을 이만큼 돌려 다시 본다(구멍은 시점이 바뀌면 옮겨 간다)
 
 
 def configure_imports():
@@ -1192,6 +1193,16 @@ class LabMotion:
                 time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
                 observation = vision.observe_drawer(self.robot, calibration, floor)
                 occupancy = space.build_occupancy(floor, observation)
+                for delta in DRAWER_REVIEW_J1_DEG:
+                    if occupancy.hole_mm2 < space.HOLE_RETRY_MM2:
+                        break
+                    print(f"[서랍 계획] 깊이 구멍 {occupancy.hole_mm2:.0f} mm²(반사 의심) → 시점을 J1 {delta:+g}° 돌려 다시 봅니다.", flush=True)
+                    other = list(floor["observe_joints"])
+                    other[0] += delta
+                    self.joint(f"{level}층 서랍 관측 자세(시점 {delta:+g}°)", other)
+                    time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
+                    observation = space.merge_observations(observation, vision.observe_drawer(self.robot, calibration, floor))
+                    occupancy = space.build_occupancy(floor, observation)
                 occupancy.push_directions = PUSH_SIDE_DIRECTIONS
                 print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
                 self.save_occupancy_image(level, floor, occupancy)

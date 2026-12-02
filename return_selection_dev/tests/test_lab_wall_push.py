@@ -219,6 +219,89 @@ class LipBalmPushTests(unittest.TestCase):
         self.assertAlmostEqual(20., gap, delta=2.)
 
 
+class NoiseAndGlareTests(unittest.TestCase):
+    def build(self, extra=(), polygons=(), labels=(), points=None):
+        pts = floor_points(extra=list(extra)) if points is None else points
+        return space.build_occupancy(record(), space.DrawerObservation(pts, list(polygons), 0, 0, list(labels)))
+
+    def test_a_lone_flying_pixel_far_above_the_floor_is_ignored_and_does_not_block_the_pusher(self):
+        speck = np.array([[x, y, 10. + 40.] for x in np.arange(30, 36, 1.5) for y in np.arange(50, 56, 1.5)])
+        occ = self.build(extra=[slab(60, 100, 35, 65), speck], polygons=[box(60, 100, 35, 65)], labels=["car_key"])
+        col, row = np.round(occ.grid.to_px([33., 52.])).astype(int)
+        self.assertFalse(occ.occupied[row - 1:row + 2, col - 1:col + 2].any())
+        self.assertGreaterEqual(occ.specks, 1)
+
+    def test_a_real_item_sized_patch_is_kept(self):
+        occ = self.build(extra=[slab(60, 100, 35, 65)])
+        col, row = np.round(occ.grid.to_px([80., 50.])).astype(int)
+        self.assertTrue(occ.occupied[row, col])
+
+    def test_an_item_stays_blocked_even_inside_an_oversized_silhouette(self):
+        occ = self.build(extra=[slab(60, 100, 35, 65)], polygons=[box(60, 112, 35, 65)], labels=["car_key"])
+        col, row = np.round(occ.grid.to_px([80., 50.])).astype(int)
+        self.assertTrue(occ.occupied[row, col])
+
+    def test_a_glare_hole_without_any_depth_is_blocked_and_counted(self):
+        xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
+        pts = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
+        keep = (xs.ravel() - 80.) ** 2 + (ys.ravel() - 50.) ** 2 > 22. ** 2  # a 44 mm round hole
+        occ = self.build(points=pts[keep])
+        col, row = np.round(occ.grid.to_px([80., 50.])).astype(int)
+        self.assertTrue(occ.occupied[row, col])
+        self.assertGreater(occ.hole_mm2, space.HOLE_RETRY_MM2)
+
+    def test_a_pinpoint_hole_is_not_an_obstacle_and_a_clean_floor_has_no_hole_area(self):
+        self.assertLess(self.build().hole_mm2, 100.)
+        xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
+        pts = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
+        keep = (xs.ravel() - 80.) ** 2 + (ys.ravel() - 50.) ** 2 > 3. ** 2
+        occ = self.build(points=pts[keep])
+        col, row = np.round(occ.grid.to_px([80., 50.])).astype(int)
+        self.assertFalse(occ.occupied[row, col])
+
+    def test_a_second_look_from_another_angle_fills_the_hole(self):
+        xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
+        full = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
+        hole = (xs.ravel() - 80.) ** 2 + (ys.ravel() - 50.) ** 2 > 22. ** 2
+        other = (xs.ravel() - 30.) ** 2 + (ys.ravel() - 50.) ** 2 > 22. ** 2  # the glare moved
+        first = space.DrawerObservation(full[hole], [], 10, 0, [])
+        second = space.DrawerObservation(full[other], [], 10, 0, [])
+        merged = space.merge_observations(first, second)
+        self.assertGreater(space.build_occupancy(record(), first).hole_mm2, space.HOLE_RETRY_MM2)
+        self.assertLess(space.build_occupancy(record(), merged).hole_mm2, 100.)
+        self.assertEqual(20, merged.pixel_count)
+
+
+class GlareRetryFlowTests(unittest.TestCase):
+    def test_a_large_hole_makes_the_robot_look_again_from_a_turned_viewpoint_only_when_needed(self):
+        xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
+        full = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
+        hole = (xs.ravel() - 80.) ** 2 + (ys.ravel() - 50.) ** 2 > 22. ** 2
+        looks = iter([space.DrawerObservation(full[hole], [], 1, 0, []), space.DrawerObservation(full, [], 1, 0, [])])
+        vision = Mock()
+        vision.observe_drawer.side_effect = lambda robot, calibration, floor: next(looks)
+        activity = Mock()
+        motion = object.__new__(lab.LabMotion)
+        motion.teaching = {"tray_corner_a": {"tcp": [200., -100., 0.]}, "tray_corner_b": {"tcp": [500., 100., 0.]},
+                           "tray_pick_axis": {"tcp": [0., 0., 0., 0., 180., 0.]}}
+        motion.drawer, motion.taught, motion.joint = activity.drawer, activity.taught, activity.joint
+        motion.line, motion.robot = activity.line, activity.robot
+        motion.robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)
+        motion.pose_reachable = lambda pose: True
+        motion.save_observation, motion.save_occupancy_image = Mock(), Mock()
+        motion.wall_push, motion.pushable_labels = False, ()
+        floor = record()
+        floor["observe_joints"] = [10., 20., 30., 40., 50., 60.]
+        item = ItemDetection("ear_phone_case", (300., 0., 30.), 30., 30.,
+                             tuple(map(tuple, np.array([[-20, -10], [20, -10], [20, 10], [-20, 10.]]))))
+        with patch.object(lab, "operator"), patch.object(lab, "announce"), patch.object(lab.time, "sleep"):
+            motion.store_items_planned([item], (1,), {1: floor}, vision, np.eye(4), -10., Mock())
+        self.assertEqual(2, vision.observe_drawer.call_count)  # the second look happened
+        turned = [c for c in activity.joint.call_args_list if "시점" in str(c.args[0])]
+        self.assertEqual(1, len(turned))
+        self.assertAlmostEqual(floor["observe_joints"][0] + lab.DRAWER_REVIEW_J1_DEG[0], turned[0].args[1][0])
+
+
 class SidePushOnlyTests(unittest.TestCase):
     """The drawer opens along BASE X: pushing along X would drag the gripper against the drawer."""
 

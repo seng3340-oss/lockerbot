@@ -61,6 +61,8 @@ PUSH_BEAM_WIDTH = 4  # candidates kept per search level
 PUSHER_WALL_MARGIN_MM = 3.
 PUSH_AREA_SLACK = 1.2  # free area must exceed the new item's outline area by this factor before a push is considered
 PUSH_DIRECTIONS = ((1., 0.), (-1., 0.), (0., 1.), (0., -1.))
+SPECK_AREA_MM2 = 150.  # a tall patch smaller than this is depth noise, not an object
+HOLE_RETRY_MM2 = 400.  # depth holes larger than this (in total) are worth another look from a different angle
 OFF_AXIS_PENALTY_MM = 10.  # prefer outlines parallel to the drawer walls (tighter packing)
 PACK_Y_WEIGHT = 0.35  # fill along the back wall first, then the next row
 MAX_ACCEPT_CHECKS = 40
@@ -253,6 +255,16 @@ class DrawerObservation:
     item_labels: list = field(default_factory=list)  # class name for each polygon in item_polygons
 
 
+def merge_observations(first, second):
+    """Depth points of two looks from different viewpoints (a glare hole in one is usually filled by the other).
+
+    Items (outlines, labels) come from the first look; the second only adds depth.
+    """
+    points = np.vstack((np.asarray(first.points, dtype=float).reshape(-1, 3), np.asarray(second.points, dtype=float).reshape(-1, 3)))
+    return DrawerObservation(points, first.item_polygons, first.pixel_count + second.pixel_count, first.unprojected,
+                             first.item_labels)
+
+
 @dataclass
 class DrawerObject:
     """A segmented item seen in (or placed into) the drawer."""
@@ -273,6 +285,8 @@ class Occupancy:
     detail: str
     objects: list = field(default_factory=list)  # DrawerObject: the items that could be pushed
     push_directions: tuple = None  # allowed push directions (default: PUSH_DIRECTIONS); the caller limits it to the drawer's sides
+    hole_mm2: float = 0.  # floor area (inside the wall margin) with no valid depth at all, e.g. a lamp reflection
+    specks: int = 0  # tiny tall patches ignored as depth noise
 
     def add_item(self, polygon, label="", height_mm=20.):
         self.grid.fill(polygon, self.occupied.view(np.uint8))
@@ -289,7 +303,7 @@ class Occupancy:
         copy = Occupancy(self.grid, self.quad, self.occupied.copy(), self.coverage, self.trusted, self.detail,
                          [DrawerObject(o.label, o.polygon.copy(), o.height_mm, o.mask_polygon,
                                        None if o.center is None else o.center.copy()) for o in self.objects],
-                         self.push_directions)
+                         self.push_directions, self.hole_mm2, self.specks)
         obj = copy.objects[index]
         copy._erase(obj.polygon)
         obj.polygon = obj.polygon + np.asarray(shift, dtype=float)
@@ -358,7 +372,22 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
     coverage = float((covered & core).sum()) / usable if usable else 0.
     # Isolated noisy cells are not objects; a real item is a patch of tall cells.
     tall = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    occupied = (tall > 0) | ((core > 0) & (covered == 0))  # no trusted depth = unknown = blocked
+    # tiny tall patches are depth noise (flying pixels): no item is smaller than SPECK_AREA_MM2, and left in they would
+    # block the pusher's path for nothing -- even when they lie inside an oversized camera silhouette
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(tall, connectivity=8)
+    specks = 0
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            tall[patch == index] = 0
+            specks += 1
+    hole_mm2 = float(((core > 0) & (covered == 0)).sum()) * RASTER_MM * RASTER_MM
+    unknown = ((core > 0) & (covered == 0)).astype(np.uint8)  # no trusted depth = unknown = blocked ...
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(unknown, connectivity=8)
+    for index in range(1, count):  # ... except pinpoint holes: a few missing pixels say nothing about the floor
+        if stats[index, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            unknown[patch == index] = 0
+            specks += 1
+    occupied = (tall > 0) | (unknown > 0)
     objects = []
     labels = list(observation.item_labels) + [""] * (len(observation.item_polygons) - len(observation.item_labels))
     for polygon, label in zip(observation.item_polygons, labels):
@@ -375,8 +404,9 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
             objects.append(DrawerObject(label, outline, height, None if refined is None else silhouette, center))
     trusted = coverage >= min_coverage and observation.unprojected == 0
     detail = f"깊이 신뢰 면적 {coverage * 100:.0f}% (최소 {min_coverage * 100:.0f}%), 높이 점유 셀 {int((tall > 0).sum())}개, " \
-             f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개"
-    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects, PUSH_DIRECTIONS)
+             f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개" \
+             + (f", 깊이 구멍 {hole_mm2:.0f} mm²" if hole_mm2 >= 100. else "") + (f", 잡티 {specks}개 무시" if specks else "")
+    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects, PUSH_DIRECTIONS, hole_mm2, specks)
 
 
 # ----------------------------------------------------------------------------- planning

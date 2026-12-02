@@ -1,0 +1,28 @@
+# dialogue_node parameters. ros2 launch lockerbot_voice voice.launch.py params:=<this file>
+dialogue_node:
+  ros__parameters:
+    device_id: "pc-01"              # StartSession.device_id; TabletState for other devices is not spoken
+    wake_word: "Hello ROKEY"
+    model_dir: ""                   # "" = <lockerbot>/models/voice (or $LOCKERBOT_VOICE_MODELS)
+    wake_threshold: 0.3             # openWakeWord score for "헬로 로키" (v1 value)
+
+    audio_source: "mic"             # mic | file | none (text only via ~/text_input)
+    audio_file: ""                  # audio_source=file: 16 kHz mono 16-bit WAV
+    mic_device: ""                  # sounddevice index or name; "" = system default
+
+    interpreter: "laya"             # laya (offline, models/voice/hf) | openai (gpt-4o, needs .env) | keyword
+    openai_env_file: ""             # .env with OPENAI_API_KEY (interpreter=openai or TTS engine openai)
+
+    listen_timeout_sec: 12.0        # waiting for the first utterance after the wake word
+    answer_timeout_sec: 15.0        # waiting for an answer to a DialogueContext question
+    max_tries: 3                    # re-asks before giving up
+    task_timeout_sec: 300.0         # ExecuteTask.Goal.timeout
+    service_timeout_sec: 3.0
+
+    tts_enabled: true
+    tts_engines: "edge-tts,openai,spd-say"   # tried in order
+    speak_questions: false          # also speak DialogueContext.prompt (off: task manager speaks via TabletState)
+
+    # Voice catalog key -> DB item ID for include/exclude (see README "팀 결정 필요").
+    # Unlisted keys are sent unchanged (lip, earphone, candy_can, car_key).
+    item_id_map: [""]               # e.g. ["lip=item-lip-001", "car_key=key-1"]

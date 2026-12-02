@@ -1,5 +1,6 @@
 """Exercise lab motion decisions with no live ROS client."""
 
+import math
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -118,19 +119,112 @@ class LabEntryMotionTests(unittest.TestCase):
         cv2.fillPoly(mask, [np.round(pixels).astype(np.int32)], 255)
         vision = object.__new__(LabVision)
         vision._tracker = SimpleNamespace(transform_points=lambda points, *_: camera.apply(points) + origin)
-        width, axis = vision._mask_grasp(mask, intr, center, None, None)
+        width, axis, period = vision._mask_grasp(mask, intr, center, None, None)
+        self.assertEqual(180., period)
         self.assertAlmostEqual(width, 22., delta=1.5)
         self.assertAlmostEqual(math.remainder(axis - 120., 180.), 0., delta=2.)
+
+    def test_a_camera_view_of_a_rotated_earphone_case_gives_its_side_width_and_axis(self):
+        import cv2
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        from lab_entry_vision import LabVision
+
+        camera = Rotation.from_euler("x", 155., degrees=True)
+        origin = np.array([0., 0., 500.])
+        center = np.array([30., -210., 20.])
+        outline = self.rounded_square(46., 35., center=(0., 0.))
+        camera_points = camera.inv().apply(center + np.column_stack((outline, np.zeros(len(outline)))) - origin)
+        intr = SimpleNamespace(fx=650., fy=650., cx=424., cy=240.)
+        pixels = camera_points[:, :2] / camera_points[:, 2, None] * 650 + [424., 240.]
+        mask = np.zeros((480, 848), dtype=np.uint8)
+        cv2.fillPoly(mask, [np.round(pixels).astype(np.int32)], 255)
+        vision = object.__new__(LabVision)
+        vision._tracker = SimpleNamespace(transform_points=lambda points, *_: camera.apply(points) + origin)
+        width, axis, period = vision._mask_grasp(mask, intr, center, None, None, "ear_phone_case")
+        self.assertEqual(90., period)
+        self.assertAlmostEqual(46., width, delta=3.)  # the side, not the ~65 mm diagonal
+        self.assertAlmostEqual(0., math.remainder(axis - 35., 90.), delta=4.)
 
     def test_stable_grasp_accepts_opposite_axis_signs_and_rejects_quarter_turn(self):
         import math
         from lab_entry_vision import LabVision, LabVisionError
 
-        width, axis = LabVision._stable_grasp([(22., 179.), (23., 1.), (22., 0.)])
+        width, axis, period = LabVision._stable_grasp([(22., 179.), (23., 1.), (22., 0.)])
         self.assertEqual(width, 23.)
+        self.assertEqual(180., period)
         self.assertAlmostEqual(math.remainder(axis, 180.), 0.)
         with self.assertRaisesRegex(LabVisionError, "방향이 안정되지"):
             LabVision._stable_grasp([(22., 0.), (22., 90.)])
+
+    # ---------------------------------------------------------------- rounded square (QCY earphone case)
+    @staticmethod
+    def rounded_square(side, degrees, radius=6., center=(0., 0.)):
+        """Outline of a rounded square rotated by `degrees` (BASE mm), as float32 points like a footprint."""
+        import cv2
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        half = side / 2. - radius
+        points = []
+        for cx, cy, start in ((half, half, 0), (-half, half, 90), (-half, -half, 180), (half, -half, 270)):
+            for angle in range(start, start + 91, 10):
+                points.append((cx + radius * math.cos(math.radians(angle)), cy + radius * math.sin(math.radians(angle))))
+        rotation = Rotation.from_euler("z", degrees, degrees=True).as_matrix()[:2, :2]
+        return (np.array(points) @ rotation.T + center).astype(np.float32)
+
+    def test_a_rounded_square_is_gripped_across_its_sides_not_its_diagonal(self):
+        from lab_entry_vision import LabVision
+        for degrees in (0., 20., 45., 70.):
+            outline = self.rounded_square(46., degrees)
+            width, axis, period = LabVision._grasp_from_footprint(outline, "ear_phone_case")
+            self.assertEqual(90., period)
+            self.assertAlmostEqual(46., width, delta=2.5, msg=f"{degrees} deg")  # the side, not the 65 mm diagonal
+            self.assertAlmostEqual(0., math.remainder(axis - degrees, 90.), delta=3., msg=f"{degrees} deg")
+
+    def test_the_old_behaviour_returned_the_diagonal_and_no_axis_for_a_square_item(self):
+        import numpy as np
+        import cv2
+        outline = self.rounded_square(46., 45.)
+        _, radius = cv2.minEnclosingCircle(outline)
+        self.assertGreater(2. * radius, 60.)  # what was used as the grip width before: about the diagonal
+
+    def test_a_square_like_outline_is_recognised_without_its_label_but_a_circle_is_not(self):
+        import numpy as np
+        from lab_entry_vision import LabVision
+        self.assertEqual(90., LabVision._grasp_from_footprint(self.rounded_square(40., 10., radius=5.))[2])
+        circle = np.array([(20. * math.cos(a / 18. * math.pi), 20. * math.sin(a / 18. * math.pi)) for a in range(36)], dtype=np.float32)
+        width, axis, period = LabVision._grasp_from_footprint(circle, "candy_can")
+        self.assertIsNone(axis)
+        self.assertAlmostEqual(40., width, delta=1.5)
+
+    def test_an_elongated_item_still_closes_across_its_short_side(self):
+        import numpy as np
+        from lab_entry_vision import LabVision
+        box = np.array([[-45., -11.], [45., -11.], [45., 11.], [-45., 11.]], dtype=np.float32)
+        width, axis, period = LabVision._grasp_from_footprint(box, "car_key")
+        self.assertEqual(180., period)
+        self.assertAlmostEqual(22., width, delta=1.)
+        self.assertAlmostEqual(90., axis, delta=1.)
+
+    def test_a_square_whose_fitted_rectangle_flips_by_a_quarter_turn_is_still_stable(self):
+        from lab_entry_vision import LabVision
+        width, axis, period = LabVision._stable_grasp([(46., 10., 90.), (46., 100., 90.), (47., 5., 90.), (46., 98., 90.)])
+        self.assertEqual(90., period)
+        self.assertAlmostEqual(0., math.remainder(axis - 10., 90.), delta=7.)
+        import lab_entry_vision
+        with self.assertRaisesRegex(lab_entry_vision.LabVisionError, "방향이 안정되지"):
+            LabVision._stable_grasp([(46., 0., 90.), (46., 45., 90.)])  # a half-way spread is not stable
+
+    def test_the_wrist_turns_to_the_nearest_pair_of_sides_for_a_square(self):
+        taught = [0., 180., 0.]  # closing direction at BASE angle (0 - 180 turned): reference is the taught closing axis
+        import lab_entry as lab_module
+        reference = lab_module.item_grasp_angles(0., taught)
+        for axis in (50., 100., 140.):
+            square = lab_module.item_grasp_angles(axis, taught, 90.)
+            long_item = lab_module.item_grasp_angles(axis, taught, 180.)
+            turn_square = abs(math.remainder(square[0] - reference[0], 360.))
+            self.assertLessEqual(turn_square, 45. + 1e-6, axis)  # never more than a diagonal's worth
+            self.assertLessEqual(turn_square, abs(math.remainder(long_item[0] - reference[0], 360.)) + 1e-6)
 
     def test_one_item_uses_the_taught_center_and_closes_before_success(self):
         import numpy as np

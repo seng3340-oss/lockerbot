@@ -44,6 +44,9 @@ CARD_ASPECT = 85.6 / 54.0  # ID-1 card long/short side
 YOLO_FILL_MIN = 0.70
 YOLO_ASPECT_TOL = 0.50
 CARD_LONG_MM = 85.6  # ID-1 card long side
+SQUARE_LABELS = ("ear_phone_case",)  # QCY earphone case: a rounded square (PR #12 SQUARE_FOOTPRINT_LABELS)
+SQUARE_RATIO = 1.15  # long/short side below this: no usable short axis
+SQUARE_FILL = 0.9  # a rounded square fills >= 0.9 of its bounding rectangle, a circle only 0.785
 RELAXED_DEPTH_COVERAGE_PCT = 35.
 RELAXED_PLANE_RMS_MM = 8.
 RELAXED_MIN_CARD_DEPTH_MM = 160.
@@ -111,6 +114,7 @@ class ItemDetection:
     width_mm: float
     short_axis_deg: float | None
     footprint: tuple = ()  # outline vertices (dx, dy) relative to xyz, BASE mm; () when unknown
+    axis_period_deg: float = 180.  # short_axis_deg repeats every this many degrees (90 for a square: either pair of sides)
 
 
 def _load_module(name, path):
@@ -920,7 +924,7 @@ class LabVision:
                     base = np.asarray(tracker.transform_points(camera_point, after, calibration),
                                       dtype=float)
                     footprint = self._mask_footprint(item["mask"], intr, base, after, calibration)
-                    grasp = None if footprint is None else self._grasp_from_footprint(footprint)
+                    grasp = None if footprint is None else self._grasp_from_footprint(footprint, item["label"])
                     if grasp is None:
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
                         continue
@@ -949,9 +953,9 @@ class LabVision:
             result = []
             for cluster in stable:
                 xyz = np.median(np.asarray(cluster["points"]), axis=0)
-                width, axis = self._stable_grasp(cluster["grasps"])
+                width, axis, period = self._stable_grasp(cluster["grasps"])
                 outline = self._median_outline(cluster["outlines"])
-                result.append(ItemDetection(cluster["label"], tuple(float(v) for v in xyz), width, axis, outline))
+                result.append(ItemDetection(cluster["label"], tuple(float(v) for v in xyz), width, axis, outline, period))
             result.sort(key=lambda entry: (entry.label, entry.xyz))
             return result
 
@@ -981,25 +985,34 @@ class LabVision:
         return xy.astype(np.float32)
 
     @staticmethod
-    def _grasp_from_footprint(footprint):
+    def _grasp_from_footprint(footprint, label=None):
+        """(grip width mm, closing axis deg or None, axis period deg) of a footprint outline.
+
+        Elongated: the short side, period 180. Rounded square (the earphone case): the SIDE length and the angle of its
+        sides, period 90 -- the pads close across a pair of sides, never across the diagonal. Round (a can seen from
+        above): the diameter and no axis.
+        """
         corners = cv2.boxPoints(cv2.minAreaRect(footprint))
         edges = np.roll(corners, -1, axis=0) - corners
         lengths = np.linalg.norm(edges, axis=1)
         width, length = float(lengths.min()), float(lengths.max())
         if width <= 0.:
             return None
-        if length / width < 1.15:
-            # Orientation is ambiguous. A bounded diameter leaves room for
-            # the taught closing direction for both rounded and square masks.
+        if length / width < SQUARE_RATIO:
+            fill = cv2.contourArea(cv2.convexHull(footprint)) / max(width * length, 1e-6)
+            if label in SQUARE_LABELS or fill >= SQUARE_FILL:
+                x, y = edges[0]
+                return (width + length) / 2., math.degrees(math.atan2(y, x)) % 90., 90.
+            # Orientation is ambiguous. A bounded diameter leaves room for the taught closing direction.
             _, radius = cv2.minEnclosingCircle(footprint)
-            return 2. * radius, None
+            return 2. * radius, None, 180.
         x, y = edges[int(np.argmin(lengths))]
-        return width, math.degrees(math.atan2(y, x)) % 180.
+        return width, math.degrees(math.atan2(y, x)) % 180., 180.
 
-    def _mask_grasp(self, mask, intr, base_center, flange, calibration):
+    def _mask_grasp(self, mask, intr, base_center, flange, calibration, label=None):
         """Intersect silhouette rays with the measured horizontal surface in BASE."""
         footprint = self._mask_footprint(mask, intr, base_center, flange, calibration)
-        return None if footprint is None else self._grasp_from_footprint(footprint)
+        return None if footprint is None else self._grasp_from_footprint(footprint, label)
 
     @staticmethod
     def _median_outline(outlines):
@@ -1012,20 +1025,23 @@ class LabVision:
 
     @staticmethod
     def _stable_grasp(samples):
-        widths, angles = zip(*samples)
+        """(width, axis, period) over the frames; samples are (width, axis, period) or the older (width, axis)."""
+        samples = [(*sample, 180.) if len(sample) == 2 else tuple(sample) for sample in samples]
+        widths, angles, periods = zip(*samples)
         median = float(np.median(widths))
         if max(widths) - min(widths) > max(5., 0.2 * median):
             raise LabVisionError("물품의 파지 폭이 안정되지 않았습니다.")
         if all(angle is None for angle in angles):
-            return max(widths), None
-        if any(angle is None for angle in angles):
+            return max(widths), None, 180.
+        if any(angle is None for angle in angles) or len(set(periods)) != 1:
             raise LabVisionError("물품의 짧은 폭 방향이 안정되지 않았습니다.")
-        # Opposite directions are the same closing axis.
-        doubled = np.radians(angles) * 2
-        axis = math.degrees(math.atan2(np.sin(doubled).sum(), np.cos(doubled).sum())) / 2
-        if any(abs(math.remainder(angle - axis, 180.)) > 15. for angle in angles):
+        period = periods[0]
+        # Opposite directions (and, for a square, quarter turns) are the same closing axis.
+        scaled = np.radians(angles) * (360. / period)
+        axis = math.degrees(math.atan2(np.sin(scaled).sum(), np.cos(scaled).sum())) * period / 360.
+        if any(abs(math.remainder(angle - axis, period)) > 15. for angle in angles):
             raise LabVisionError("물품의 짧은 폭 방향이 안정되지 않았습니다.")
-        return max(widths), axis % 180.
+        return max(widths), axis % period, period
 
     @staticmethod
     def _nearest_cluster(clusters, label, point, merge_mm, taken_this_frame):

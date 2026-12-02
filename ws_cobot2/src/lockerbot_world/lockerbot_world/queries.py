@@ -27,13 +27,38 @@ SELECT ?item ?kind ?name ?location ?level WHERE {
 } ORDER BY ?item"""),
 
     # 이 직원의 보관 물품 중 용도가 ?purpose 인 것은? ("입술이 건조해" -> 립밤)
+    # lb:servesPurpose 는 저장하지 않고 OWL-RL 추론(hasKind o hasPurpose)으로 생기는 사실이다.
     "items_for_purpose": ("user purpose", """
 SELECT ?item ?kind ?location WHERE {
   ?u lb:userId ?user . ?p lb:key ?purpose .
-  ?k lb:hasPurpose ?p ; lb:key ?kind .
-  ?i lb:ownedBy ?u ; lb:hasKind ?k ; lb:status "STORED" ; lb:itemId ?item .
+  ?i lb:ownedBy ?u ; lb:servesPurpose ?p ; lb:hasKind ?k ; lb:status "STORED" ; lb:itemId ?item . ?k lb:key ?kind .
   OPTIONAL { ?i lb:storedAt ?l . ?l lb:locationId ?location }
 } ORDER BY ?item"""),
+
+    # Explorer(ONTOPLAN Scene Explorer, LLM 없음): 문장이 가리키는 이 직원의 물품.
+    # 별칭(lb:alias)·용도 예문(lb:exampleNeed)·용도 단서(lb:cue, 추론된 servesPurpose 경유)로 찾고,
+    # 정확한 물품 ID·이름·위치·상태만 돌려준다. 띄어쓰기는 무시한다.
+    "ground_mentions": ("user text", """
+SELECT DISTINCT ?item ?kind ?name ?status ?location ?match WHERE {
+  ?u lb:userId ?user . ?i lb:ownedBy ?u ; lb:itemId ?item ; lb:status ?status ; lb:hasKind ?k ; rdfs:label ?name .
+  ?k lb:key ?kind .
+  { ?k lb:alias ?w . BIND("alias" AS ?match) }
+  UNION { ?k lb:exampleNeed ?w . BIND("need" AS ?match) }
+  UNION { ?i lb:servesPurpose ?p . ?p lb:cue ?w . BIND("purpose" AS ?match) }
+  FILTER(CONTAINS(REPLACE(?text, " ", ""), REPLACE(?w, " ", "")))
+  OPTIONAL { ?i lb:storedAt ?l . ?l lb:locationId ?location }
+} ORDER BY ?item ?match"""),
+
+    # 문장에 나온 물품 종류 (사용자와 무관). Explorer 가 "맡긴 적 없는 물품" 힌트를 만들 때 쓴다.
+    "mentioned_kinds": ("text", """
+SELECT DISTINCT ?kind ?name WHERE {
+  ?k a lb:ItemKind ; lb:key ?kind ; rdfs:label ?name ; lb:alias ?w .
+  FILTER(CONTAINS(REPLACE(?text, " ", ""), REPLACE(?w, " ", "")))
+} ORDER BY ?kind"""),
+
+    # Formalizer 에 줄 목표 술어 어휘 (온톨로지 = 계획 어휘)
+    "goal_predicates": ("", """
+SELECT ?pred ?description WHERE { ?p a lb:GoalPredicate ; lb:key ?pred ; rdfs:comment ?description . } ORDER BY ?pred"""),
 
     # 종류 키(lip, car_key …) -> 이 직원의 보관 중인 개별 물품 ID
     "items_of_kind": ("user kind", """
@@ -43,17 +68,30 @@ SELECT ?item ?location WHERE {
   OPTIONAL { ?i lb:storedAt ?l . ?l lb:locationId ?location }
 } ORDER BY ?item"""),
 
+    # 지금 트레이에 있는 물품 (WAIT_PICKUP 효과)
+    "items_on_tray": ("", """
+SELECT ?item WHERE { ?i lb:itemId ?item ; lb:status "ON_TRAY" . } ORDER BY ?item"""),
+
     # 이 물품을 가리고 있는 물품은?
     "blockers": ("item", """
 SELECT ?blocker WHERE { ?t lb:itemId ?item . ?b lb:occludes ?t ; lb:itemId ?blocker . } ORDER BY ?blocker"""),
 
-    # 업무 규칙: 어떤 상태에서 가능하고, 결과 상태와 출입증·물품 정책은?
+    # 업무 규칙: 어떤 상태에서 가능하고, 결과 상태는? 제시한 물품을 보관하는가?
     "task_rule": ("task", """
-SELECT ?allowed ?result ?badge ?returns ?stores WHERE {
-  ?t a lb:TaskType ; lb:key ?task ; lb:badgePolicy ?badge ; lb:returnsItems ?returns ; lb:storesItems ?stores .
+SELECT ?allowed ?result ?stores WHERE {
+  ?t a lb:TaskType ; lb:key ?task ; lb:storesItems ?stores .
   OPTIONAL { ?t lb:allowedFrom ?a . ?a lb:key ?allowed }
   OPTIONAL { ?t lb:resultsIn ?r . ?r lb:key ?result }
 }"""),
+
+    # 업무 매크로 -> 목표 조건. strength: require(사용자 말로 못 바꿈) | default(사용자가 말하면 사용자 목표 우선)
+    "task_goals": ("task", """
+SELECT ?strength ?goal ?note ?missing WHERE {
+  ?t a lb:TaskType ; lb:key ?task .
+  { ?t lb:requiresGoal ?r . ?r lb:goal ?goal . OPTIONAL { ?r lb:note ?note } OPTIONAL { ?r lb:missingNote ?missing }
+    BIND("require" AS ?strength) }
+  UNION { ?t lb:defaultGoal ?goal . BIND("default" AS ?strength) }
+} ORDER BY ?strength ?goal"""),
 
     # "나 왔어"(ARRIVAL) -> 근무 상태에 따라 출근/복귀
     "arrival_task": ("user", """

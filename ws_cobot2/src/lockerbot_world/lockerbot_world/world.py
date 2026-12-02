@@ -1,8 +1,17 @@
 """World model: ontology (TBox) + live facts (ABox) in one rdflib graph, queried with SPARQL.
 
+Three layers as in ONTOPLAN: ontology (lockerbot.ttl classes/rules), static (locations, kinds),
+dynamic (people, items, attendance, drawer/occlusion, item moves). OWL 2 RL inference adds derived
+facts (lb:servesPurpose = hasKind o hasPurpose, lb:StoredItem/lb:TrayItem, lb:owns) so questions such
+as "which of my items is for dry lips" are one SPARQL hop.
+
+ask / tell:
+  ask  = named SPARQL queries (`rows`, `query`) and the Explorer (`ground`)
+  tell = `set_drawer_open`, `set_occlusion`, `tell_item`, `apply_step` (effects of an executed robot step)
+
 The SQLite storage (lockerbot_storage) stays the single source of truth for people, items and
 attendance; this graph is a read view rebuilt from it. Facts that are not in the DB (drawer open,
-which item occludes which) come from perception/robot and are kept separately so a DB reload
+which item occludes which, items moved aside to the temp area) are kept separately so a DB reload
 does not erase them.
 """
 from decimal import Decimal
@@ -10,13 +19,38 @@ from pathlib import Path
 import sqlite3
 from urllib.parse import quote
 
-from rdflib import Graph, Literal, Namespace, RDF, RDFS
+from rdflib import Graph, Literal, Namespace, OWL, RDF, RDFS
+from rdflib.collection import Collection
 from rdflib.namespace import XSD
 
 from .queries import PREFIX, QUERIES, params_of
 
 LB = Namespace("https://github.com/seng3340-oss/lockerbot/ontology#")
 ATTENDANCE_AFTER = {"CHECK_IN": "AT_WORK", "RETURN": "AT_WORK", "GO_OUT": "OUTSIDE", "CHECK_OUT": "OFF_DUTY"}
+TEMP_LOCATION = "temp:1"
+# Effect of an executed planner step on the item it moved: (new status). Location = step.target.
+STEP_EFFECTS = {"RETURN_ITEM": "ON_TRAY", "RETURN_BADGE": "ON_TRAY", "STORE_ITEM": "STORED", "STORE_BADGE": "STORED",
+                "TEMP_MOVE_ITEM": "STORED", "RESTORE_ITEM": "STORED"}
+
+
+def default_reasoner():
+    """LOCKERBOT_REASONER=owlrl|rules|none; default: full OWL-RL (owlrl package) when installed."""
+    import os
+    choice = os.environ.get("LOCKERBOT_REASONER", "").strip()
+    if choice:
+        return choice
+    try:
+        import owlrl  # noqa: F401
+        return "owlrl"
+    except ImportError:
+        return "rules"
+
+
+def with_topic(name):
+    """'립밤' -> '립밤은', '차키' -> '차키는' (Korean topic particle)."""
+    last = name[-1:] if name else ""
+    has_final = "가" <= last <= "힣" and (ord(last) - 0xAC00) % 28 != 0
+    return f"{name}{'은' if has_final else '는'}"
 
 
 def default_ontology():
@@ -36,16 +70,58 @@ def node(kind, value):
     return LB[f"{kind}/{quote(str(value), safe='')}"]
 
 
+class TBoxRules:
+    """The OWL 2 RL rules this ontology actually uses, applied to a fixpoint (fast path for frequent
+    `tell`s): 2-link property chains, inverse properties, hasValue class definitions, subclass types.
+    `reasoner="owlrl"` runs the full OWL-RL closure instead (same derived facts, slower)."""
+
+    def __init__(self, tbox):
+        self.chains = [(p, list(Collection(tbox, lst))) for p, lst in tbox.subject_objects(OWL.propertyChainAxiom)]
+        self.inverses = list(tbox.subject_objects(OWL.inverseOf))
+        self.has_value = []
+        for cls, restriction in tbox.subject_objects(OWL.equivalentClass):
+            prop, value = tbox.value(restriction, OWL.onProperty), tbox.value(restriction, OWL.hasValue)
+            if prop is not None and value is not None:
+                self.has_value.append((cls, prop, value))
+        self.supers = {}
+        for sub in set(tbox.subjects(RDFS.subClassOf)):
+            self.supers[sub] = set(tbox.transitive_objects(sub, RDFS.subClassOf)) - {sub}
+
+    def expand(self, g):
+        while True:
+            new = set()
+            for p, links in self.chains:
+                if len(links) == 2:
+                    for x, y in g.subject_objects(links[0]):
+                        new |= {(x, p, z) for z in g.objects(y, links[1])}
+            for p, q in self.inverses:
+                new |= {(y, p, x) for x, y in g.subject_objects(q)}
+                new |= {(y, q, x) for x, y in g.subject_objects(p)}
+            for cls, prop, value in self.has_value:
+                new |= {(x, RDF.type, cls) for x in g.subjects(prop, value)}
+            for x, cls in list(g.subject_objects(RDF.type)):
+                new |= {(x, RDF.type, sup) for sup in self.supers.get(cls, ())}
+            new = {t for t in new if t not in g}
+            if not new:
+                return g
+            for t in new:
+                g.add(t)
+
+
 class WorldModel:
-    def __init__(self, ontology=None):
+    def __init__(self, ontology=None, reasoner=None):
         self.base = Graph()
         self.base.parse(str(ontology or default_ontology()), format="turtle")
         self.base.bind("lb", LB)
+        self.reasoner = reasoner or default_reasoner()
+        self.rules = TBoxRules(self.base)
         self.kind_by_word = self._lexicon()
         self.location_by_id = {str(o): s for s, o in self.base.subject_objects(LB.locationId)}
         self.db_facts = Graph()
-        self.runtime = {"open": set(), "occludes": set()}
+        # moved: item -> (location, status) told by the robot; home: item -> drawer it was taken from
+        self.runtime = {"open": set(), "occludes": set(), "moved": {}, "home": {}}
         self.graph = self.base
+        self._rebuild()
 
     # ------------------------------------------------------------------ loading
     def _lexicon(self):
@@ -78,6 +154,9 @@ class WorldModel:
             history = storage.attendance_history(user_id)
             state = ATTENDANCE_AFTER[history[-1]["event_type"]] if history else "OFF_DUTY"
             records.append((user_id, name, state, storage.list_items(user_id)))
+        # The DB records STORE/RETURN results; only temp-area moves exist nowhere but here.
+        self.runtime["moved"] = {i: v for i, v in self.runtime["moved"].items() if v[0] == TEMP_LOCATION}
+        self.runtime["home"] = {i: d for i, d in self.runtime["home"].items() if i in self.runtime["moved"]}
         self.load_records(records)
 
     def load_records(self, records):
@@ -126,6 +205,36 @@ class WorldModel:
         self.runtime["occludes"].clear()
         self._rebuild()
 
+    def tell_item(self, item, location, status):
+        """An item was observed / moved: overrides the DB view until the DB says the same (or reload)."""
+        self.runtime["moved"][item] = (location, status)
+        self._rebuild()
+
+    def apply_step(self, step):
+        """tell: effect of a robot step that just succeeded, so the next utterance and the next plan
+        start from the real state (e.g. an item still in the temp area after a failure)."""
+        if step.action == "OPEN_DRAWER":
+            self.runtime["open"].add(step.target)
+        elif step.action == "CLOSE_DRAWER":
+            self.runtime["open"].discard(step.source)
+        elif step.action == "WAIT_PICKUP":
+            for item in self.rows("items_on_tray"):
+                self.runtime["moved"][item["item"]] = ("", "WITH_USER")
+        elif step.action in STEP_EFFECTS and step.item:
+            if step.action == "TEMP_MOVE_ITEM":
+                self.runtime["home"][step.item] = step.source
+            elif step.action == "RESTORE_ITEM":
+                self.runtime["home"].pop(step.item, None)
+            self.runtime["moved"][step.item] = (step.target, STEP_EFFECTS[step.action])
+        else:
+            return False
+        self._rebuild()
+        return True
+
+    def home_of(self, item):
+        """Drawer an item in the temp area belongs back in (None when not moved aside)."""
+        return self.runtime["home"].get(item)
+
     def _rebuild(self):
         g = Graph()
         for triple in self.base:
@@ -137,7 +246,25 @@ class WorldModel:
                 g.add((loc, LB.isOpen, Literal(location_id in self.runtime["open"], datatype=XSD.boolean)))
         for blocker, target in self.runtime["occludes"]:
             g.add((node("item", blocker), LB.occludes, node("item", target)))
+        for item, (location, status) in self.runtime["moved"].items():
+            i = node("item", item)
+            if (i, LB.itemId, None) not in g:
+                continue
+            g.remove((i, LB.storedAt, None))
+            g.remove((i, LB.status, None))
+            g.add((i, LB.status, Literal(status)))
+            if location:
+                g.add((i, LB.storedAt, self._location(g, location)))
+        self._infer(g)
         self.graph = g
+
+    def _infer(self, g):
+        if self.reasoner == "owlrl":
+            import owlrl
+            owlrl.DeductiveClosure(owlrl.OWLRL_Semantics, rdfs_closure=False, axiomatic_triples=False,
+                                   datatype_axioms=False).expand(g)
+        elif self.reasoner == "rules":
+            self.rules.expand(g)
 
     # ------------------------------------------------------------------ queries
     def query(self, name, graph=None, **params):
@@ -161,6 +288,25 @@ class WorldModel:
     def attendance(self, user):
         rows = self.query("attendance", user=user)
         return rows[0][0] if rows else None
+
+    def ground(self, user, text):
+        """Explorer: this user's items the sentence refers to (exact IDs, names, places, status),
+        plus a hint when it names something that is not in storage. No LLM involved."""
+        found = {}
+        for row in self.rows("ground_mentions", user=user, text=text):
+            entry = found.setdefault(row["item"], {**row, "match": []})
+            entry["match"].append(row["match"])
+        items = [r for r in found.values() if r["status"] == "STORED"]
+        stored_kinds = {r["kind"] for r in items}
+        own_kinds = {r["kind"] for r in found.values()}
+        hints = []
+        for kind in self.rows("mentioned_kinds", text=text):
+            if kind["kind"] in stored_kinds:
+                continue
+            name = with_topic(kind["name"])
+            hints.append(f"{name} 지금 보관 중이 아니에요." if kind["kind"] in own_kinds
+                         else f"{name} 맡기신 적이 없어요.")
+        return {"items": items, "empty": not items, "hint": " ".join(hints) or None}
 
     def snapshot(self, user=None):
         data = {"locations": self.rows("locations"), "actions": self.rows("action_catalog")}

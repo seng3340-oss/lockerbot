@@ -13,6 +13,10 @@ restore; if only the lip balm goes back, the earphone has to be moved aside and 
 items spread over two drawers, each drawer should be opened once. BFS finds the plan with the
 fewest robot steps; A* (with an admissible heuristic) finds the plan with the least total time.
 `naive_plan` is the fixed per-item script, kept to show what the search saves.
+
+`always` goals (Problem.keep: "this item stays stored the whole time") are enforced here by never
+generating a move of a kept item, so the search cannot satisfy the goal by violating them. When no
+plan exists, NoPlan carries a structured `diagnosis` that the Planning Manager hands back to the LLM.
 """
 from collections import deque
 from dataclasses import dataclass, field
@@ -59,6 +63,11 @@ class Problem:
     temp_capacity: int = 2
     costs: dict = field(default_factory=lambda: dict(DEFAULT_COSTS))
     open_drawer: str = ""
+    keep: frozenset = frozenset()     # always-stored items: never moved, not even aside
+    homes: dict = field(default_factory=dict)  # item in the temp area at start -> its drawer
+
+    def home(self, item):
+        return self.homes.get(item) or self.items[item]
 
     def start(self):
         return (tuple(sorted(self.items.items())), self.open_drawer)
@@ -76,7 +85,28 @@ class Plan:
 
 
 class NoPlan(RuntimeError):
-    pass
+    def __init__(self, message, diagnosis=None):
+        super().__init__(message)
+        self.diagnosis = diagnosis or {"code": "UNREACHABLE"}
+
+
+def diagnose(p: Problem):
+    """Why a goal cannot be reached, as data: the LLM repairs sub-goals from this, the user hears the message."""
+    for blocker, target in sorted(p.occludes):
+        if target in p.to_tray and blocker in p.keep and p.items.get(blocker) == p.items.get(target):
+            return {"code": "BLOCKED_BY_KEPT", "item": target, "by": blocker}
+    storing = [i for i in p.to_store if i not in p.badges and p.items[i] in (TRAY, PRESENTED)]
+    if storing and not any(cap - sum(1 for v in p.items.values() if v == d) >= len(storing)
+                           for d, cap in p.drawers.items()):
+        return {"code": "NO_SPACE", "items": sorted(storing)}
+    return {"code": "UNREACHABLE"}
+
+
+def _no_plan(p, reason):
+    diagnosis = diagnose(p)
+    message = {"BLOCKED_BY_KEPT": "그대로 두기로 한 물품이 꺼낼 물품을 가리고 있어요",
+               "NO_SPACE": "서랍에 넣을 자리가 부족해요"}.get(diagnosis["code"], reason)
+    return NoPlan(message, diagnosis)
 
 
 # ---------------------------------------------------------------------- transition model
@@ -88,7 +118,7 @@ def _blocked(item, where, occludes):
 def successors(p: Problem, state):
     where, open_d = dict(state[0]), state[1]
     count = lambda loc: sum(1 for v in where.values() if v == loc)
-    home = p.items      # original locations: RESTORE puts an item back where it was
+    home = p.home       # original drawer: RESTORE puts an item back where it was
 
     def move(item, loc):
         new = dict(where)
@@ -102,16 +132,16 @@ def successors(p: Problem, state):
         for d in p.drawers:
             yield step("OPEN_DRAWER", target=d), (state[0], d)
     else:
-        if not any(loc == TEMP and home[i] == open_d for i, loc in where.items()):
+        if not any(loc == TEMP and home(i) == open_d for i, loc in where.items()):
             yield step("CLOSE_DRAWER", source=open_d), (state[0], "")
         for item, loc in where.items():
             if loc == open_d and not _blocked(item, where, p.occludes):
                 if item in p.to_tray and count(TRAY) < p.tray_capacity:
                     yield step("RETURN_ITEM", item, open_d, TRAY), (move(item, TRAY), open_d)
                 blocks = any(b == item and where.get(t) == open_d for b, t in p.occludes)
-                if blocks and item not in p.to_tray and count(TEMP) < p.temp_capacity:
+                if blocks and item not in p.to_tray and item not in p.keep and count(TEMP) < p.temp_capacity:
                     yield step("TEMP_MOVE_ITEM", item, open_d, TEMP), (move(item, TEMP), open_d)
-            elif loc == TEMP and home[item] == open_d:
+            elif loc == TEMP and home(item) == open_d:
                 yield step("RESTORE_ITEM", item, TEMP, open_d), (move(item, open_d), open_d)
             elif (loc in (TRAY, PRESENTED) and item in p.to_store and item not in p.badges
                   and count(open_d) < p.drawers[open_d]):
@@ -125,7 +155,7 @@ def successors(p: Problem, state):
         yield step("WAIT_PICKUP"), (tuple(sorted(new.items())), open_d)
     for item in p.badges:            # card holder actions do not need a drawer
         loc = where.get(item)
-        if loc == CARD_HOLDER and item in p.to_tray and count(TRAY) < p.tray_capacity:
+        if loc == CARD_HOLDER and item in p.to_tray and item not in p.keep and count(TRAY) < p.tray_capacity:
             yield step("RETURN_BADGE", item, CARD_HOLDER, TRAY), (move(item, TRAY), open_d)
         elif loc in (TRAY, PRESENTED) and item in p.to_store:
             yield step("STORE_BADGE", item, loc, CARD_HOLDER), (move(item, CARD_HOLDER), open_d)
@@ -157,7 +187,7 @@ def heuristic(p: Problem, state):
     for item, loc in where.items():
         if loc == TEMP:
             h += p.costs["RESTORE_ITEM"]
-            drawers.add(p.items[item])
+            drawers.add(p.home(item))
     for d in drawers:
         h += (0.0 if d == open_d else p.costs["OPEN_DRAWER"]) + p.costs["CLOSE_DRAWER"]
     if open_d and open_d not in drawers:
@@ -179,9 +209,9 @@ def bfs(p: Problem, limit=200_000):
             if nxt not in parent:
                 parent[nxt] = (state, step)
                 if len(parent) > limit:
-                    raise NoPlan("search space too large")
+                    raise NoPlan("search space too large", {"code": "TOO_LARGE"})
                 queue.append(nxt)
-    raise NoPlan("목표 상태에 도달할 수 없어요 (용량·가림 조건 확인)")
+    raise _no_plan(p, "목표 상태에 도달할 수 없어요 (용량·가림 조건 확인)")
 
 
 def astar(p: Problem, limit=200_000):
@@ -203,9 +233,9 @@ def astar(p: Problem, limit=200_000):
                 best[nxt] = cost
                 parent[nxt] = (state, step)
                 if len(best) > limit:
-                    raise NoPlan("search space too large")
+                    raise NoPlan("search space too large", {"code": "TOO_LARGE"})
                 heapq.heappush(frontier, (cost + heuristic(p, nxt), next(tie), cost, nxt))
-    raise NoPlan("목표 상태에 도달할 수 없어요 (용량·가림 조건 확인)")
+    raise _no_plan(p, "목표 상태에 도달할 수 없어요 (용량·가림 조건 확인)")
 
 
 def _plan(parent, state, algorithm):

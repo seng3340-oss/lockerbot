@@ -541,16 +541,19 @@ def item_grasp_depth(top_z, table_z, correction):
     return max(0., min(base_depth + ITEM_EXTRA_GRASP_DEPTH_MM, height - ITEM_TABLE_CLEARANCE_MM))
 
 
-def item_grasp_angles(short_axis_deg, taught_angles):
-    """Point tool Z down and align its closing X axis with the BASE short axis."""
+def item_grasp_angles(short_axis_deg, taught_angles, period_deg=180.):
+    """Point tool Z down and align its closing X axis with the BASE short axis.
+
+    `period_deg` is 90 for a square item: the pads may close across either pair of sides, so the one nearer the taught
+    closing direction is used (the wrist turns least) and the diagonal is never chosen."""
     if short_axis_deg is None:
         return taught_angles
     from scipy.spatial.transform import Rotation
 
     x, y, _ = Rotation.from_euler("ZYZ", taught_angles, degrees=True).apply([1., 0., 0.])
     reference = math.degrees(math.atan2(y, x))
-    # Both signs of the closing axis grip identically. Use the nearer sign.
-    closing = reference + math.remainder(short_axis_deg - reference, 180.)
+    # Both signs of the closing axis grip identically (and, for a square, both pairs of sides). Use the nearest.
+    closing = reference + math.remainder(short_axis_deg - reference, period_deg)
     return [math.remainder(closing - 180., 360.), 180., 0.]
 
 
@@ -895,7 +898,7 @@ class LabMotion:
             if not math.isfinite(item.width_mm) or not 0. < item.width_mm <= RG2_MAX_OPENING_MM - ITEM_OPENING_MARGIN_MM:
                 raise RuntimeError(f"{label}: 파지 폭과 양쪽 여유를 포함하면 RG2의 110 mm 벌림 범위를 사용할 수 없습니다.")
             opening = math.ceil((item.width_mm + ITEM_OPENING_MARGIN_MM) * 10.)
-            grasp_angles = item_grasp_angles(item.short_axis_deg, angles)
+            grasp_angles = item_grasp_angles(item.short_axis_deg, angles, item.axis_period_deg)
             depth = item_grasp_depth(xyz[2], bottom, correction)
             pick = tcp_for_contact(xyz, grasp_angles, -depth)
             print(f"[물품 파지 깊이] {label} · 윗면에서 {depth:.1f} mm · 목표 Z {pick[2]:.1f} mm", flush=True)
@@ -1010,7 +1013,7 @@ class LabMotion:
             if len(item.footprint) < 3:
                 raise RuntimeError(f"{label}: 바닥 투영 윤곽을 얻지 못해 서랍 자리를 검증할 수 없습니다. 물품을 화면 안쪽으로 옮겨 다시 스캔하세요.")
             opening = math.ceil((item.width_mm + ITEM_OPENING_MARGIN_MM) * 10.)
-            grasp_angles = item_grasp_angles(item.short_axis_deg, angles)
+            grasp_angles = item_grasp_angles(item.short_axis_deg, angles, item.axis_period_deg)
             depth = item_grasp_depth(xyz[2], bottom, correction)
             pick = tcp_for_contact(xyz, grasp_angles, -depth)
             print(f"[물품 파지 깊이] {label} · 윗면에서 {depth:.1f} mm · 목표 Z {pick[2]:.1f} mm", flush=True)

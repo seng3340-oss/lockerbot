@@ -172,19 +172,30 @@ def identify_user(face, args):
     raise FaceNotRecognized(f"등록된 얼굴이 아닙니다. 관측: {face!r}")
 
 
-def wait_for_registered_face(robot, vision, dialog, poses, args):
+def wait_for_registered_face(robot, vision, dialog, poses, args, inspect=None):
     """Wake word -> raise the head -> face check. When the face is not found or not registered the robot says so,
     lowers its head back to the waiting pose and waits for the wake word again instead of stopping."""
     from lab_entry_vision import LabVisionTimeout
 
     while True:
         print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
-        listen_for_wake_word(120.)
+        panel = getattr(args, "web_panel", None)
+        if panel:
+            panel.update(phase="idle", drawer=panel.state["drawer"] if panel.state["drawer"] == "fault" else "idle" if panel.admin else "unavailable",
+                         user=None, task=None, step=None, active_level=None)
+            panel.listen("wake", None, inspect)
+        else:
+            listen_for_wake_word(120.)
         # the sentence is spoken while the head rises; the face check starts after both are done
         dialog.say_during("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.",
                           lambda: robot.move_camera_view(poses["waiting"], poses["greeting"]))
         try:
-            return identify_user(vision.get_face(), args)
+            if panel:
+                panel.update(phase="face")
+            user = identify_user(vision.get_face(), args)
+            if panel:
+                panel.update(phase="intent", user=user)
+            return user
         except (LabVisionTimeout, FaceNotRecognized) as error:
             print(f"[얼굴 확인 실패] {error}", flush=True)
             dialog.say_during("얼굴을 확인하지 못했어요. 고개를 숙이고 기다릴게요. 다시 불러 주세요.",
@@ -194,7 +205,22 @@ def wait_for_registered_face(robot, vision, dialog, poses, args):
 def new_dialog(args):
     import lab_dialog
 
-    return lab_dialog.Dialog(VOICE, speak=not args.no_voice, typed=args.typed_input)
+    panel = getattr(args, "web_panel", None)
+    if not panel:
+        return lab_dialog.Dialog(VOICE, speak=not args.no_voice, typed=args.typed_input)
+
+    class TabletDialog(lab_dialog.Dialog):
+        def say(self, text, *, prewarm=True):
+            panel.say(text, speech=not args.no_voice)
+            super().say(text, prewarm=False)
+            if not args.no_voice:
+                # Tablet TTS runs in the browser. Keep its own audio out of the input phase.
+                panel.wait_for_speech()
+
+        def hear(self, timeout=20.):
+            return panel.listen("reply", timeout)
+
+    return TabletDialog(VOICE, speak=False)
 
 
 UNSUPPORTED_TASK_TEXT = {
@@ -666,6 +692,10 @@ class LabMotion:
         """Open or close one drawer. Between two drawers (close one, open the other) the arm goes straight from one
         handle to the other: `chain_next` skips the Safe Point at the end, and the following call skips the one at the
         start. Coming from anywhere else the Safe Point is still the way in and out."""
+        panel = getattr(self, "web_panel", None)
+        show_step = panel is not None and panel.state["phase"] == "working"
+        if show_step:
+            panel.update(step="drawer_open" if opening else "drawer_close", active_level=level)
         closed_grasp, open_grasp, lift = DRAWERS[level]
         chained, self._chained = self._chained, False
         if not chained:
@@ -683,6 +713,8 @@ class LabMotion:
             self._chained = True  # the next drawer() starts from here
         else:
             self.joint("서랍 Safe Point", SAFE)
+        if show_step:
+            panel.update(step="store", active_level=level)
 
     def choose_card_route(self, tracker, view, plan, correction):
         """과회전·테이블 접촉 없는 카드 접근 자세를 고른다. 이동 명령은 보내지 않는다.
@@ -1476,14 +1508,144 @@ def record_store(storage, user_id, item_id, kind, location):
                                expected_updated_at=rows[item_id]["updated_at"])
 
 
-def run(args):
-    from lab_entry_vision import LabVision
+def inspect_drawer(panel, motion, args, restore_waiting, level, action):
+    from track_card_v4 import stop_if_needed
+
+    try:
+        if action == "open":
+            view = drawer_view_pose(load_teaching(args.teaching), level)
+            motion.drawer(level, True)
+            motion.joint(f"{level}층 서랍 관측 자세", view["joints"])
+            panel.update(drawer="viewing")
+        else:
+            motion.drawer(level, False)
+            restore_waiting()
+            panel.update(drawer="idle", level=None)
+    except Exception as error:
+        print(f"[서랍 점검] {error}", file=sys.stderr, flush=True)
+        panel.update(drawer="fault")
+        try:
+            stop_if_needed(motion.robot)
+        finally:
+            raise
+
+
+def run_session(args, robot, vision, dialog, poses, motion, teaching, calibration, holder, floors, panel, tell):
     from lockerbot_return_selection.entry import EntryRequest, validate_entry
     from lockerbot_return_selection.selection import AuthenticatedSession
+    import lab_card_holder
+    import lab_dialog
+
+    if panel:
+        from track_card_v5 import prepare_handover
+
+        def restore_waiting():
+            prepare_handover(robot, poses)
+            robot.require_path_start(poses["waiting"])
+
+        def inspect(level, action):
+            inspect_drawer(panel, motion, args, restore_waiting, level, action)
+
+        user = wait_for_registered_face(robot, vision, dialog, poses, args, inspect)
+    else:
+        user = wait_for_registered_face(robot, vision, dialog, poses, args)
+    display = lab_dialog.display_name(user)
+    badge_class = f"{user}_card"
+    vision.accept_any_card_as(badge_class if args.accept_any_card else None)
+    dialog.say(f"안녕하세요, {display}님. 만나서 반가워요. 오늘은 어떤 일로 오셨나요?")
+    intent = dialog.ask_task(display)
+    if intent is None:
+        dialog.say("용건을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
+        raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
+    if intent in UNSUPPORTED_TASK_TEXT:
+        dialog.say(f"{UNSUPPORTED_TASK_TEXT[intent]} 업무는 아직 이 시연에 연결되지 않았어요. "
+                   "출근하실 때 다시 불러 주세요.")
+        print(f"[연결 대기] {intent}: 외출·퇴근 담당 로직이 이 지점에 연결됩니다(lab_entry.run).", flush=True)
+        if panel:
+            panel.update(phase="unsupported", step=None)
+        return
+    task = "CHECK_IN" if intent == "CHECK_IN" else "RETURN"
+    if panel:
+        panel.update(task=task)
+    now = datetime.now(timezone.utc)
+    session = AuthenticatedSession(str(uuid4()), user, now + timedelta(minutes=10), True)
+    storage = open_storage(args.db, user, display)
+    if task == "CHECK_IN":
+        if holder is None:
+            require_vertical_teaching(teaching, CARD_POINTS)
+        else:
+            try:
+                holder.slot(user)
+            except lab_card_holder.CardHolderError as error:
+                dialog.say(f"{display}님의 카드 꽂이 자세가 아직 등록되지 않았어요.")
+                raise RuntimeError(str(error)) from error
+            motion.card_user = user
+        if panel:
+            panel.update(phase="card")
+        dialog.say(f"출근을 도와드릴게요. {display}님의 출입증을 카메라에 보여 주세요.")
+        label = vision.get_badge()
+        print(f"[카드 인식] {label}" + (" (교육장 테스트: 아무 카드나 수락)" if args.accept_any_card else ""), flush=True)
+        if lab_dialog.card_owner(label) != user:
+            dialog.say(f"이 출입증은 {lab_dialog.display_name(lab_dialog.card_owner(label))}님 것 같아요. "
+                       f"{display}님의 출입증으로 다시 시도해 주세요.")
+            raise RuntimeError(f"{display} 출입증과 일치하지 않습니다. 관측: {label}")
+        if panel:
+            panel.update(phase="consent")
+        approved = dialog.ask_yes_no(
+            f"{display}님 출입증이 확인됐어요. 출입증과 맡기실 물품을 제가 보관해도 괜찮을까요?", display) is True
+        if not approved:
+            dialog.say("알겠어요. 보관 없이 마칠게요.")
+        request = EntryRequest(session.session_id, str(uuid4()), task,
+                               badge_item_id=badge_class, badge_owner_id=user, capture_approved=approved)
+        validate_entry(request, session, now, {}, "tray:1")
+        if panel:
+            panel.update(phase="card_pose")
+        motion.robot.move_camera_view(poses["greeting"], poses["card_view"])
+        tell("카드를 로봇 방향으로 기울여 고정하고 손을 빼 주세요.")
+        # v5와 같이 YES 없이 짧은 카운트다운 뒤 새 깊이 영상으로 바로 집는다.
+        vision.show_card_preview(CARD_PRESENT_SECONDS, "Tilt the card toward the robot")
+        table_z = min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b"))
+        motion.card_label = label
+        target = vision.card_target(robot, calibration, label,
+                                    min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
+        current, _ = robot.tcp()
+        if panel:
+            panel.update(phase="working", step="badge")
+        motion.store_badge(robot, current, target, args.contact_z)
+        record_store(storage, user, badge_class, "ACCESS_CARD",
+                     f"badge-slot:{user}" if holder is not None else "cabinet-top:temporary")
+    else:
+        validate_entry(EntryRequest(session.session_id, str(uuid4()), task),
+                       session, now, {}, "tray:1")
+    surface = "테이블 중앙" if args.model_layout else "트레이"
+    if panel:
+        panel.update(phase="working", step="scan")
+    tell(f"맡길 물품이 있다면 {surface}에 놓아 주세요.")
+    operator(f"{surface}에 물품을 배치했고 작업 공간에서 손을 뺐습니다.")
+    motion.taught("tray_scan")
+    detections = scan_with_retries(vision, robot, calibration)
+    print(f"[{surface} 스캔 · BASE mm] {detections}", flush=True)
+    save = lambda label, kind, location: record_store(storage, user, label, kind, location)
+    if panel and detections:
+        panel.update(step="store")
+    if args.drawer_plan:
+        import lab_drawer_space as space
+
+        level_order = (args.level, *(lv for lv in space.LEVELS if lv != args.level))
+        motion.store_items_planned(detections, level_order, floors, vision, calibration, args.contact_z, save)
+    else:
+        motion.store_items(detections, args.level, args.contact_z, save)
+    storage.record_attendance(user, task, event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc))
+    if panel:
+        panel.update(phase="done", step=None)
+    tell(f"{display}님, 모두 마쳤어요. 오늘도 좋은 하루 보내세요!")
+
+
+def run(args):
+    from lab_entry_vision import LabVision
     from track_card import angular_error, load_calibration
     from track_card_v4 import stop_if_needed
     from track_card_v5 import HandoverRobot, load_views, prepare_handover
-    import lab_dialog
 
     teaching = load_teaching(args.teaching)
     poses = load_views(args.poses)
@@ -1501,7 +1663,11 @@ def run(args):
     vision = LabVision(face_settings(args), args.card_weights, args.item_weights,
                        any_card_as="pending" if args.accept_any_card else None,
                        preview=not args.no_preview)
-    dialog = DIALOG or new_dialog(args)
+    panel = getattr(args, "web_panel", None)
+    if panel:
+        vision.start_tablet(panel)
+    dialog = new_dialog(args) if panel else (DIALOG or new_dialog(args))
+    tell = dialog.say if panel else announce
     robot = None
     try:
         robot = HandoverRobot(args.prefix)
@@ -1531,85 +1697,21 @@ def run(args):
                 if name != "card_view" or not (args.card_view_dx or args.card_view_tilt):
                     robot.view_joints[tuple(poses[name])] = joints
         motion = LabMotion(robot, teaching, args.drawer_io)
+        motion.web_panel = panel
         motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
         motion.soft_grip = not args.no_soft_grip
         motion.wall_push = not args.no_wall_push
         motion.card_holder, motion.visit_card_holder_view = holder, args.card_holder_view
         motion.card_follow = not args.no_card_follow
         motion.card_vision, motion.card_calibration = vision, calibration
-        user = wait_for_registered_face(robot, vision, dialog, poses, args)
-        display = lab_dialog.display_name(user)
-        badge_class = f"{user}_card"
-        vision.accept_any_card_as(badge_class if args.accept_any_card else None)
-        dialog.say(f"안녕하세요, {display}님. 만나서 반가워요. 오늘은 어떤 일로 오셨나요?")
-        intent = dialog.ask_task(display)
-        if intent is None:
-            dialog.say("용건을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
-            raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
-        if intent in UNSUPPORTED_TASK_TEXT:
-            dialog.say(f"{UNSUPPORTED_TASK_TEXT[intent]} 업무는 아직 이 시연에 연결되지 않았어요. "
-                       "출근하실 때 다시 불러 주세요.")
-            print(f"[연결 대기] {intent}: 외출·퇴근 담당 로직이 이 지점에 연결됩니다(lab_entry.run).", flush=True)
-            return
-        task = "CHECK_IN" if intent == "CHECK_IN" else "RETURN"
-        now = datetime.now(timezone.utc)
-        session = AuthenticatedSession(str(uuid4()), user, now + timedelta(minutes=10), True)
-        storage = open_storage(args.db, user, display)
-        if task == "CHECK_IN":
-            if holder is None:
-                require_vertical_teaching(teaching, CARD_POINTS)
-            else:
-                try:
-                    holder.slot(user)
-                except lab_card_holder.CardHolderError as error:
-                    dialog.say(f"{display}님의 카드 꽂이 자세가 아직 등록되지 않았어요.")
-                    raise RuntimeError(str(error)) from error
-                motion.card_user = user
-            dialog.say(f"출근을 도와드릴게요. {display}님의 출입증을 카메라에 보여 주세요.")
-            label = vision.get_badge()
-            print(f"[카드 인식] {label}" + (" (교육장 테스트: 아무 카드나 수락)" if args.accept_any_card else ""), flush=True)
-            if lab_dialog.card_owner(label) != user:
-                dialog.say(f"이 출입증은 {lab_dialog.display_name(lab_dialog.card_owner(label))}님 것 같아요. "
-                           f"{display}님의 출입증으로 다시 시도해 주세요.")
-                raise RuntimeError(f"{display} 출입증과 일치하지 않습니다. 관측: {label}")
-            approved = dialog.ask_yes_no(
-                f"{display}님 출입증이 확인됐어요. 출입증과 맡기실 물품을 제가 보관해도 괜찮을까요?", display) is True
-            if not approved:
-                dialog.say("알겠어요. 보관 없이 마칠게요.")
-            request = EntryRequest(session.session_id, str(uuid4()), task,
-                                   badge_item_id=badge_class, badge_owner_id=user, capture_approved=approved)
-            validate_entry(request, session, now, {}, "tray:1")
-            motion.robot.move_camera_view(poses["greeting"], poses["card_view"])
-            announce("카드를 로봇 방향으로 기울여 고정하고 손을 빼 주세요.")
-            # v5와 같이 YES 없이 짧은 카운트다운 뒤 새 깊이 영상으로 바로 집는다.
-            vision.show_card_preview(CARD_PRESENT_SECONDS, "Tilt the card toward the robot")
-            table_z = min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b"))
-            motion.card_label = label
-            target = vision.card_target(robot, calibration, label,
-                                        min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
-            current, _ = robot.tcp()
-            motion.store_badge(robot, current, target, args.contact_z)
-            record_store(storage, user, badge_class, "ACCESS_CARD",
-                         f"badge-slot:{user}" if holder is not None else "cabinet-top:temporary")
-        else:
-            validate_entry(EntryRequest(session.session_id, str(uuid4()), task),
-                           session, now, {}, "tray:1")
-        surface = "테이블 중앙" if args.model_layout else "트레이"
-        announce(f"맡길 물품이 있다면 {surface}에 놓아 주세요.")
-        operator(f"{surface}에 물품을 배치했고 작업 공간에서 손을 뺐습니다.")
-        motion.taught("tray_scan")
-        detections = scan_with_retries(vision, robot, calibration)
-        print(f"[{surface} 스캔 · BASE mm] {detections}", flush=True)
-        save = lambda label, kind, location: record_store(storage, user, label, kind, location)
-        if args.drawer_plan:
-            import lab_drawer_space as space
-
-            level_order = (args.level, *(lv for lv in space.LEVELS if lv != args.level))
-            motion.store_items_planned(detections, level_order, floors, vision, calibration, args.contact_z, save)
-        else:
-            motion.store_items(detections, args.level, args.contact_z, save)
-        storage.record_attendance(user, task, event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc))
-        announce(f"{display}님, 모두 마쳤어요. 오늘도 좋은 하루 보내세요!")
+        while True:
+            run_session(args, robot, vision, dialog, poses, motion, teaching, calibration, holder, floors, panel, tell)
+            if not panel:
+                break
+            time.sleep(3)
+            panel.update(phase="starting", user=None, task=None, message="", speech="", step=None, active_level=None)
+            prepare_handover(robot, poses)
+            robot.require_path_start(poses["waiting"])
     except BaseException:
         if robot is not None:
             try:
@@ -1642,6 +1744,12 @@ def main():
     parser.add_argument("--test-unknown-face", action="store_true",
                         help="교육장 시험 전용: 등록되지 않은 얼굴을 --test-user 로 처리(기본은 등록된 얼굴만 허용)")
     parser.add_argument("--test-user", default="jihwan", help="--test-unknown-face 일 때 사용할 사용자 ID")
+    parser.add_argument("--ui", action="store_true", help="실행 노트북에서 태블릿 웹 UI 제공")
+    parser.add_argument("--ui-host", default="127.0.0.1")
+    parser.add_argument("--ui-port", type=int, default=8765)
+    parser.add_argument("--ui-cert", type=Path)
+    parser.add_argument("--ui-key", type=Path)
+    parser.add_argument("--ui-admin", action="store_true", help="실행 노트북에서 서랍 확인 버튼 허용")
     parser.add_argument("--no-voice", action="store_true", help="음성 안내(TTS) 끄기. 화면 출력만")
     parser.add_argument("--typed-input", action="store_true", help="마이크 대신 키보드로 대답 입력")
     parser.add_argument("--card-reach-mm", type=float, default=CARD_REACH_MM, metavar="MM",
@@ -1815,7 +1923,22 @@ def main():
             require_vertical_teaching(teaching, CARD_POINTS)
         if not args.drawer_plan:
             require_vertical_teaching(teaching, DRAWER_POINTS, level=args.level)
-    run(args)
+    if args.ui:
+        from lab_web import Panel, serve
+
+        sys.path.insert(0, str(VOICE))
+        args.web_panel = Panel(args.db, admin=args.ui_admin)
+        with serve(args.web_panel, args.ui_host, args.ui_port, args.ui_cert, args.ui_key):
+            try:
+                run(args)
+            except (OSError, RuntimeError, ValueError) as error:
+                args.web_panel.update(phase="error", listening=None)
+                args.web_panel.say("작업이 중단됐어요. 실행 노트북에서 상태를 확인해 주세요.")
+                print(f"[UI] {error}", file=sys.stderr)
+            while True:
+                time.sleep(1)
+    else:
+        run(args)
 
 
 if __name__ == "__main__":

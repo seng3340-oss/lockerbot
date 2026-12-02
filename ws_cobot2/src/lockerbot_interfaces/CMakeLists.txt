@@ -22,6 +22,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/GetItems.srv"
   "srv/RecordAttendance.srv"
   "srv/RecordItemResult.srv"
+  "srv/QueryWorld.srv"
   "action/ExecuteTask.action"
   "action/IdentifyUser.action"
   "action/DetectItems.action"

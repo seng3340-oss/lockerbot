@@ -312,18 +312,27 @@ class OnRobotRGNode(Node):
                         and 0 <= int(command) <= self.max_width)):
                     raise ValueError('Expected c/o/i/d or width in 0.1mm')
                 if self._status_faulted:
-                    raise RuntimeError('Previous feedback failed; check physical state')
+                    raise RuntimeError('Previous feedback failed (see earlier "OnRobot feedback unavailable" log); '
+                                       'check physical state and restart the driver')
                 actual = self.gripper.getStatus()
-                if actual['busy'] or actual.get('status_bits', 0) & ~3:
-                    raise RuntimeError('Gripper busy or safety state active')
+                bits = actual.get('status_bits', 0)
+                state = (f"status_bits=0x{bits:02x} width={actual.get('width', float('nan')):.1f}mm "
+                         f"busy={actual.get('busy')} grip={actual.get('grip')}")
+                if actual['busy']:
+                    raise RuntimeError(f'Gripper busy (previous motion not finished); {state}')
+                if bits & ~3:
+                    active = [name for name in ('s1_p', 's1_t', 's2_p', 's2_t', 'safety') if actual.get(name)]
+                    raise RuntimeError(f'Gripper safety state active {active}; {state}')
                 self.genCommand(command)
                 self.gripper.sendCommand(float(self.command.rgfr)/10,
                     self.widthToJointValue(float(self.command.rgwd)/10000), self.command.rctr)
                 res.success = True  # Write acknowledged; NOT proof of grip or release.
-                res.message = 'Accepted; confirm /onrobot/status for completion'
+                res.message = (f'Accepted {command!r} -> force={self.command.rgfr/10:.1f}N '
+                               f'width={self.command.rgwd/10:.1f}mm; before: {state}')
             except Exception as exc:
                 res.success = False
-                res.message = str(exc)
+                res.message = f'{type(exc).__name__}: {exc}'
+                self.get_logger().error(f'sendCommand {req.command!r} rejected: {res.message}')
         return res
 
     """

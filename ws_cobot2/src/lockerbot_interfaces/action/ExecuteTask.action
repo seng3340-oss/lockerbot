@@ -3,6 +3,9 @@ string CHECK_IN=CHECK_IN
 string RETURN=RETURN
 string GO_OUT=GO_OUT
 string CHECK_OUT=CHECK_OUT
+# Hand stored items back without changing attendance (voice "립밤 줘", or NEED offer accepted).
+# include_item_ids lists the requested items; the access card is never returned this way.
+string RETRIEVE_ITEMS=RETRIEVE_ITEMS
 
 string session_id
 # Client-generated stable task identity; reject a second active duplicate.
@@ -12,7 +15,7 @@ string utterance
 # Empty include list means all eligible items, excluding exclude_item_ids.
 string[] include_item_ids
 string[] exclude_item_ids
-# Applies to GO_OUT only; CHECK_OUT must return the access card.
+# Applies to GO_OUT only; CHECK_OUT must return the access card; RETRIEVE_ITEMS never does.
 bool return_access_card
 builtin_interfaces/Duration timeout
 ---

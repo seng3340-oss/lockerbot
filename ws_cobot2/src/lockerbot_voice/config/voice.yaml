@@ -28,6 +28,7 @@ dialogue_node:
     tts_enabled: true
     tts_engines: "edge-tts,openai,spd-say"   # tried in order
     speak_questions: false          # also speak DialogueContext.prompt (off: task manager speaks via TabletState)
+    world_user: ""                  # 얼굴 인증된 사용자 ID. 있으면 world 로 "나 왔어"를 판단하고 GPT 물품 목록을 줄임
 
     # Voice catalog key -> DB item ID for include/exclude (see README "팀 결정 필요").
     # Unlisted keys are sent unchanged (lip, earphone, candy_can, car_key).

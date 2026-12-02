@@ -33,6 +33,11 @@ def seed(path, force=False):
     ]
     for item_id, owner, name, kind, location in items:
         storage.register_item(item_id, owner, name, kind, status="STORED", location=location, observed_at=now)
+    # hojin is off duty and still holds his things: CHECK_IN stores them.
+    for item_id, name, kind in (("hojin-card", "출입증", "ACCESS_CARD"), ("hojin-key", "차키", "BELONGING"),
+                                ("hojin-earphone", "이어폰", "BELONGING")):
+        storage.register_item(item_id, "hojin", name, kind, status="WITH_USER", location="user:hojin",
+                              observed_at=now)
     for user in ("soeun", "jihwan"):
         storage.record_attendance(user, "CHECK_IN", event_id=f"seed-checkin-{user}", occurred_at=now)
     return path

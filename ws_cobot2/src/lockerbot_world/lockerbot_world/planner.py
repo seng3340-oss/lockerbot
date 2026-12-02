@@ -19,9 +19,10 @@ from dataclasses import dataclass, field
 import heapq
 import itertools
 
-TRAY, TEMP, CARD_HOLDER, PRESENTED = "tray:1", "temp:1", "cabinet-top:temporary", "presented"
+TRAY, TEMP, CARD_HOLDER, PRESENTED, HANDED = "tray:1", "temp:1", "cabinet-top:temporary", "presented", "handed"
 DEFAULT_COSTS = {"OPEN_DRAWER": 10.0, "CLOSE_DRAWER": 8.0, "RETURN_ITEM": 20.0, "STORE_ITEM": 20.0,
-                 "TEMP_MOVE_ITEM": 15.0, "RESTORE_ITEM": 15.0, "RETURN_BADGE": 18.0, "STORE_BADGE": 25.0}
+                 "TEMP_MOVE_ITEM": 15.0, "RESTORE_ITEM": 15.0, "RETURN_BADGE": 18.0, "STORE_BADGE": 25.0,
+                 "WAIT_PICKUP": 12.0}
 OPERATION = {"RETURN_BADGE": "RETURN_ITEM", "STORE_BADGE": "STORE_ITEM"}
 
 
@@ -35,12 +36,15 @@ class Step:
     cost: float = 0.0
 
     def describe(self, names=None):
-        name = (names or {}).get(self.item, self.item)
-        return {"OPEN_DRAWER": f"{self.target} 열기", "CLOSE_DRAWER": f"{self.source} 닫기",
+        names = names or {}
+        name = names.get(self.item, self.item)
+        place = lambda loc: names.get(loc, loc)
+        return {"OPEN_DRAWER": f"{place(self.target)} 열기", "CLOSE_DRAWER": f"{place(self.source)} 닫기",
                 "RETURN_ITEM": f"{name} 트레이로 반환", "RETURN_BADGE": f"{name} 트레이로 반환",
-                "STORE_ITEM": f"{name}을(를) {self.target}에 보관", "STORE_BADGE": f"{name} 수납함에 보관",
+                "STORE_ITEM": f"{name}을(를) {place(self.target)}에 보관", "STORE_BADGE": f"{name} 수납함에 보관",
                 "TEMP_MOVE_ITEM": f"{name} 임시 공간으로 옮기기",
-                "RESTORE_ITEM": f"{name} 원래 서랍에 되돌리기"}[self.action]
+                "RESTORE_ITEM": f"{name} 원래 서랍에 되돌리기",
+                "WAIT_PICKUP": "트레이의 물품을 가져가실 때까지 대기"}[self.action]
 
 
 @dataclass
@@ -112,6 +116,13 @@ def successors(p: Problem, state):
             elif (loc in (TRAY, PRESENTED) and item in p.to_store and item not in p.badges
                   and count(open_d) < p.drawers[open_d]):
                 yield step("STORE_ITEM", item, loc, open_d), (move(item, open_d), open_d)
+    on_tray = [i for i, loc in where.items() if loc == TRAY and i in p.to_tray]
+    if on_tray and any(where[i] not in (TRAY, HANDED) for i in p.to_tray):
+        # Tray is the bottleneck: let the user take what is there (only useful while work remains).
+        new = dict(where)
+        for i in on_tray:
+            new[i] = HANDED
+        yield step("WAIT_PICKUP"), (tuple(sorted(new.items())), open_d)
     for item in p.badges:            # card holder actions do not need a drawer
         loc = where.get(item)
         if loc == CARD_HOLDER and item in p.to_tray and count(TRAY) < p.tray_capacity:
@@ -123,7 +134,7 @@ def successors(p: Problem, state):
 def is_goal(p: Problem, state):
     where, open_d = dict(state[0]), state[1]
     return (not open_d
-            and all(where[i] == TRAY for i in p.to_tray)
+            and all(where[i] in (TRAY, HANDED) for i in p.to_tray)
             and all(where[i] not in (TRAY, PRESENTED, TEMP) for i in p.to_store)
             and all(loc != TEMP for loc in where.values()))
 
@@ -134,7 +145,7 @@ def heuristic(p: Problem, state):
     where, open_d = dict(state[0]), state[1]
     h, drawers = 0.0, set()
     for item in p.to_tray:
-        if where[item] != TRAY:
+        if where[item] not in (TRAY, HANDED):
             h += p.costs["RETURN_BADGE" if item in p.badges else "RETURN_ITEM"]
             if item not in p.badges and where[item] in p.drawers:
                 drawers.add(where[item])

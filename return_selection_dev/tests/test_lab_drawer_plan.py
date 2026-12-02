@@ -45,6 +45,94 @@ class GraspTargetTests(unittest.TestCase):
         self.assertEqual(.50, vision._tracker.read_card.call_args.args[1].conf)
 
 
+class CardHeightRuleTests(unittest.TestCase):
+    def make(self, edges):
+        vision = object.__new__(vision_module.LabVision)
+        vision._any_card_as = None
+        vision._card_model = SimpleNamespace(names={0: "jihwan_card"})
+        vision._lock, vision._closed = threading.RLock(), False
+        vision._source, vision._vision = object(), object()
+        poses = [SimpleNamespace(label="jihwan_card", edge=[400., 0., z], inward=[1., 0., 0.]) for z in edges]
+        frames = iter(poses)
+        last = poses[-1]  # a camera keeps delivering: after the scripted frames it repeats the last one
+        vision._tracker = SimpleNamespace(min_card_depth_mm=210., read_card=Mock(
+            side_effect=lambda *a, **k: (None, next(frames, last), "CARD POSE")))
+        return vision
+
+    def test_the_default_card_height_limit_is_20_mm_above_the_table_for_a_13_mm_finger(self):
+        self.assertEqual(20., lab.CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
+        self.assertGreater(lab.CARD_MIN_HEIGHT_ABOVE_TABLE_MM, space.FINGER_THICKNESS_MM)
+
+    def test_a_card_edge_between_the_old_and_new_limit_is_now_accepted(self):
+        vision = self.make([22., 22.])
+        with patch.dict(sys.modules, {"track_card_v3": SimpleNamespace(depth_status=None)}):
+            target = vision.card_target(Mock(), np.eye(4), "jihwan_card", min_edge_z_mm=lab.CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
+        self.assertEqual(22., target.edge[2])
+
+    def test_a_lower_card_is_refused_and_the_log_says_how_high_it_was(self):
+        vision = self.make([12.])
+        with patch.dict(sys.modules, {"track_card_v3": SimpleNamespace(depth_status=None)}), \
+                patch("builtins.print") as printed, self.assertRaises(vision_module.LabVisionTimeout):
+            vision.card_target(Mock(), np.eye(4), "jihwan_card", timeout=.05, min_edge_z_mm=20.)
+        text = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        self.assertIn("CARD TOO LOW", text)
+        self.assertIn("12 mm", text)
+        self.assertLess(text.count("CARD TOO LOW"), 5)  # reported once per cause, not once per frame
+
+
+class DrawerChainTests(unittest.TestCase):
+    """The real drawer(): no Safe Point between closing one drawer and opening the other."""
+
+    def make(self):
+        self.moves = []
+        motion = object.__new__(lab.LabMotion)
+        motion.joint = lambda label, target: self.moves.append(label)
+        motion.line = lambda target, **k: self.moves.append("line")
+        motion.pulse = lambda pin: self.moves.append(f"pulse{pin}")
+        motion.robot = Mock()
+        motion.robot.tcp.return_value = ([100., 0., 100., 0., 180., 0.], 0)
+        return motion
+
+    def run_drawer(self, motion, *args, **kwargs):
+        with patch.object(lab, "operator"):
+            motion.drawer(*args, **kwargs)
+
+    def count(self):
+        return self.moves.count("서랍 Safe Point")
+
+    def test_a_single_drawer_still_goes_in_and_out_through_the_safe_point(self):
+        motion = self.make()
+        self.run_drawer(motion, 2, True)
+        self.assertEqual("서랍 Safe Point", self.moves[0])
+        self.assertEqual("서랍 Safe Point", self.moves[-1])
+        self.assertEqual(2, self.count())
+
+    def test_closing_one_drawer_and_opening_the_other_skips_the_safe_point_between_them(self):
+        motion = self.make()
+        self.run_drawer(motion, 2, False, chain_next=True)
+        first = list(self.moves)
+        self.assertNotEqual("서랍 Safe Point", first[-1])  # left from the handle, not via Safe
+        self.run_drawer(motion, 1, True)
+        second = self.moves[len(first):]
+        self.assertNotEqual("서랍 Safe Point", second[0])  # goes straight to the other handle
+        self.assertEqual("서랍 Safe Point", second[-1])  # and leaves the last drawer the normal way
+        self.assertEqual(2, self.count())  # one Safe at the start of the first, one at the end of the last
+
+    def test_the_skip_applies_only_to_the_very_next_drawer(self):
+        motion = self.make()
+        self.run_drawer(motion, 2, False, chain_next=True)
+        self.run_drawer(motion, 1, True)
+        before = self.count()
+        self.run_drawer(motion, 1, False)
+        self.assertEqual(before + 2, self.count())  # a later, unrelated drawer uses the Safe Point again
+
+    def test_it_works_the_same_in_the_other_direction_level_1_then_level_2(self):
+        motion = self.make()
+        self.run_drawer(motion, 1, False, chain_next=True)
+        self.run_drawer(motion, 2, True)
+        self.assertEqual(2, self.count())
+
+
 class DrawerViewReviewTests(unittest.TestCase):
     def setUp(self):
         self.robot = Mock()
@@ -117,6 +205,8 @@ class PlannedStoreTests(unittest.TestCase):
         motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
         motion.line, motion.robot = self.activity.line, self.activity.robot
         motion.pose_reachable = lambda pose: True
+        motion.place_gap_mm = 2.  # these tests cover the plain slow descent; the force-stop descent has its own tests
+        motion.save_observation = Mock()
         motion.save_occupancy_image = Mock()  # never overwrite the operator's real occupancy pictures
         motion.robot.tcp.return_value = ([0.] * 6, 0)
         self.motion = motion
@@ -164,7 +254,9 @@ class PlannedStoreTests(unittest.TestCase):
         calls = self.activity.mock_calls
         release = max(i for i, c in enumerate(calls) if c == call.robot.gripper("520"))
         self.assertLess(calls.index(call.line(*final.args, **final.kwargs)), release)
-        self.assertEqual(2., lab.PLACE_GAP_MM)
+        self.assertEqual(-3., lab.PLACE_GAP_MM)  # 5 mm lower than the former +2 mm
+        self.assertEqual(13., space.FINGER_THICKNESS_MM)  # measured on the real fingers
+        self.assertEqual(21., space.FINGER_LENGTH_MM)
 
     def test_the_grip_is_only_a_little_stronger_than_contact_and_lighter_items_use_less_force(self):
         free = space.DrawerObservation(floor_points(), [])
@@ -185,11 +277,13 @@ class PlannedStoreTests(unittest.TestCase):
         free = space.DrawerObservation(floor_points(), [])
         self.run_store([item("car_key")], {2: full, 1: free})
         calls = self.activity.mock_calls
+        close_2 = call.drawer(2, False, chain_next=True)  # level 1 opens right after: no Safe Point in between
         self.assertIn(call.drawer(2, True), calls)
-        self.assertIn(call.drawer(2, False), calls)
+        self.assertIn(close_2, calls)
         self.assertIn(call.drawer(1, True), calls)
+        self.assertIn(call.drawer(1, False), calls)  # the last drawer closes the normal way (via the Safe Point)
         self.activity.record.assert_called_once_with("car_key", "BELONGING", "drawer:main:level:1")
-        self.assertLess(calls.index(call.drawer(2, False)), calls.index(call.drawer(1, True)))
+        self.assertLess(calls.index(close_2), calls.index(call.drawer(1, True)))
 
     def test_nothing_is_lifted_when_no_level_has_room(self):
         wall = np.array([[x, y, 10. + 40.] for x in np.arange(-5, 205, 1.5) for y in np.arange(-5, 155, 1.5)])
@@ -197,7 +291,8 @@ class PlannedStoreTests(unittest.TestCase):
         self.run_store([item("car_key")], {2: full, 1: full})
         self.activity.robot.gripper.assert_not_called()
         self.activity.record.assert_not_called()
-        self.assertEqual(2, [c for c in self.activity.mock_calls if c == call.drawer(2, False) or c == call.drawer(1, False)].__len__())
+        closes = [c for c in self.activity.mock_calls if c in (call.drawer(2, False, chain_next=True), call.drawer(1, False))]
+        self.assertEqual([call.drawer(2, False, chain_next=True), call.drawer(1, False)], closes)
 
     def test_an_untrusted_observation_is_never_a_reason_to_place(self):
         blind = space.DrawerObservation(floor_points()[:100], [])

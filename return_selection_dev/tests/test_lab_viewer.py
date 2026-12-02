@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -90,6 +91,61 @@ class ViewerContentTests(unittest.TestCase):
         self.assertIsNone(vision._published)
 
 
+class FaceDecisionTests(unittest.TestCase):
+    """get_face: each frame stands alone; a decision needs the same name in 3 frames within a short window."""
+
+    def make(self, frames):
+        vision = bare_vision(preview=False)
+        vision._lock = threading.RLock()
+        vision._closed = False
+        vision._face_test = SimpleNamespace(UNKNOWN="Unknown")
+        vision._read = lambda: (np.zeros((48, 64, 3), np.uint8), None)
+        vision._preview = Mock()
+        scripted = iter(frames)
+        last = frames[-1]
+        vision._analyze_faces = lambda image: next(scripted, last)
+        return vision
+
+    @staticmethod
+    def face(name, score=0.9, width=120):
+        return {"name": name, "score": score, "bbox": [0, 0, width, width]}
+
+    def test_a_face_that_only_appears_after_empty_frames_is_still_recognised(self):
+        vision = self.make([[]] * 8 + [[self.face("jihwan")]] * 3)
+        self.assertEqual("jihwan", vision.get_face(timeout=2))
+
+    def test_one_blurred_or_flickering_frame_does_not_restart_the_count(self):
+        frames = [[self.face("jihwan")], [self.face("jihwan")], [], [self.face("jihwan")]]
+        self.assertEqual("jihwan", self.make(frames).get_face(timeout=2))
+        frames = [[self.face("jihwan")], [self.face("Unknown")], [self.face("jihwan")], [self.face("jihwan")]]
+        self.assertEqual("jihwan", self.make(frames).get_face(timeout=2))
+
+    def test_two_different_registered_people_alternating_are_never_accepted(self):
+        frames = [[self.face("jihwan")], [self.face("soeun")]] * 100
+        vision = self.make(frames)
+        with self.assertRaises(vm.LabVisionTimeout):
+            vision.get_face(timeout=.2)
+
+    def test_a_steady_unregistered_face_is_reported_as_unknown(self):
+        self.assertEqual("Unknown", self.make([[self.face("Unknown")]] * 3).get_face(timeout=2))
+
+    def test_the_timeout_says_why_the_frames_were_rejected(self):
+        vision = self.make([[self.face("jihwan", score=0.4)], [self.face("jihwan", width=30)], []])
+        with self.assertRaises(vm.LabVisionTimeout) as caught:
+            vision.get_face(timeout=.2)
+        text = str(caught.exception)
+        self.assertIn("frames", text)
+        self.assertIn("no face", text)
+        self.assertIn("face too small or low score", text)
+        self.assertIn("best detector score 0.90", text)
+
+    def test_several_genuine_faces_in_view_are_not_decided(self):
+        vision = self.make([[self.face("jihwan"), self.face("soeun")]])
+        with self.assertRaises(vm.LabVisionTimeout) as caught:
+            vision.get_face(timeout=.2)
+        self.assertIn("2 faces", str(caught.exception))
+
+
 class BadgeWithoutColorFinderTests(unittest.TestCase):
     """Badge recognition uses only the trained card model; the red/green color finder is gone."""
 
@@ -101,8 +157,21 @@ class BadgeWithoutColorFinderTests(unittest.TestCase):
         vision._any_card_as = any_card_as
         vision._read = lambda: (np.zeros((48, 64, 3), np.uint8), None)
         frames = iter(hits)
-        card = lambda label: {"label": label, "conf": .9, "box": [0, 0, 1, 1], "mask": np.zeros((4, 4), np.uint8)}
-        return vision, patch.object(vm, "_predict", side_effect=lambda *a, **k: [card(x) for x in next(frames)])
+        # separate cards sit at separate places (overlapping boxes would count as one physical card)
+        card = lambda index, label: {"label": label, "conf": .9, "box": [10 * index, 0, 10 * index + 5, 5],
+                                     "mask": np.zeros((4, 4), np.uint8)}
+        return vision, patch.object(vm, "_predict", side_effect=lambda *a, **k: [
+            card(index, x) for index, x in enumerate(next(frames))])
+
+    def test_the_card_tilt_preview_runs_with_the_yolo_finder_and_shows_the_live_frame(self):
+        vision, predict = self.make(*[["jihwan_card"]] * 100000)
+        vision._preview_enabled = True
+        vision._vision.detection_from_mask = lambda *a, **k: None
+        vision._preview = Mock()
+        vision._detection_lines = lambda detections: []
+        with predict:
+            vision.show_card_preview(.05, "Tilt the card toward the robot")
+        vision._preview.assert_called()
 
     def test_the_viewer_class_has_no_color_finder_left(self):
         self.assertFalse(hasattr(vm.LabVision, "_pose_finder_for"))

@@ -11,14 +11,18 @@ Everything voice-related runs in the project virtual environment (.venv) through
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
+import threading
+import time
 
-MEMBERS = {"jihwan": "유지환", "seungmuk": "강승묵", "hojin": "호진", "soeun": "소은"}
+MEMBERS = {"jihwan": "유지환", "seungmuk": "강승묵", "hojin": "소호진", "soeun": "이소은"}
 WORKER = Path(__file__).resolve().with_name("lab_voice_worker.py")
 CONSENT_QUESTION = "로봇이 출입증과 맡길 물품을 가져가도 되는지"
 TASK_INTENTS = {"CHECK_IN", "RESUME", "ARRIVAL", "GO_OUT", "CHECK_OUT", "RETURN", "NEED"}
@@ -58,14 +62,76 @@ class Dialog:
         self.voice_dir = Path(voice_dir)
         self.python = sys.executable  # same virtual environment as the demo (scripts/requirements-lab.txt)
         self.speak, self.typed, self.input_fn = speak, typed, input_fn
+        self._prewarm_ok = runner is None  # a test double has no real microphone process to warm up
         self._runner = runner or self._subprocess
         self._mic_failed = False
+        self._listener = None
+        atexit.register(self.close)
 
     # ------------------------------------------------------------------ plumbing
     def _subprocess(self, args, stdin=None, timeout=60):
         return subprocess.run([str(self.python), "-u", str(WORKER), *args], input=stdin, text=True,
                               stdout=subprocess.PIPE, stderr=None, timeout=timeout, check=False,
-                              env=os.environ.copy()).stdout
+                              env=self._env()).stdout
+
+    def _env(self):
+        return os.environ.copy()
+
+    def _prewarm(self):
+        """Start the microphone process now (models take ~7 s to load) so it is ready when the robot stops talking."""
+        if not self._prewarm_ok or self.typed or self._mic_failed or self.speak is None:
+            return
+        if self._listener is not None and self._listener.poll() is None:
+            return
+        try:
+            self._listener = subprocess.Popen(
+                [str(self.python), "-u", str(WORKER), "listen", "--armed"], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=None, text=True, env=self._env())
+        except OSError:
+            self._listener = None
+
+    def _listen_prewarmed(self, timeout):
+        """Result of the pre-started microphone process, or None when it is not usable (caller falls back)."""
+        listener, self._listener = self._listener, None
+        if listener is None or listener.poll() is not None:
+            return None
+        try:
+            listener.stdin.write(f"go {timeout}\n")
+            listener.stdin.flush()
+            deadline = time.monotonic() + timeout + 25
+            fd = listener.stdout.fileno()
+            buffer = ""
+            while time.monotonic() < deadline:
+                if not select.select([fd], [], [], 0.5)[0]:
+                    if listener.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(fd, 4096).decode("utf-8", "replace")
+                if not chunk:
+                    break
+                buffer += chunk
+                value = self._marker(buffer, "LOCKERBOT_VOICE")
+                if value is not None:
+                    return value
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._stop(listener)
+        return None
+
+    @staticmethod
+    def _stop(process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+    def close(self):
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            self._stop(listener)
 
     @staticmethod
     def _marker(output, name):
@@ -75,20 +141,34 @@ class Dialog:
         return None
 
     # ------------------------------------------------------------------ talking
-    def say(self, text):
+    def say(self, text, *, prewarm=True):
         print(f"\n🤖 로키: {text}", flush=True)
         if not self.speak:
             return
+        if prewarm:
+            self._prewarm()  # models load while the robot is talking
         try:
             self._runner(["speak", text], timeout=60)
         except (OSError, subprocess.SubprocessError):
             pass  # the text is already on the screen
 
+    def say_during(self, text, action, *, prewarm=False):
+        """Speak `text` while `action()` runs (e.g. the head moves); returns action's result once BOTH are finished,
+        so whatever follows (face recognition, listening) starts after the sentence and the move are done."""
+        speaker = threading.Thread(target=self.say, args=(text,), kwargs={"prewarm": prewarm}, daemon=True)
+        speaker.start()
+        try:
+            return action()
+        finally:
+            speaker.join()
+
     def hear(self, timeout=20.):
         """One spoken sentence (or a typed one). Returns '' when nothing was understood."""
         if not self.typed and not self._mic_failed:
             try:
-                value = self._marker(self._runner(["listen", str(timeout)], timeout=timeout + 15), "LOCKERBOT_VOICE")
+                value = self._listen_prewarmed(timeout)
+                if value is None:
+                    value = self._marker(self._runner(["listen", str(timeout)], timeout=timeout + 15), "LOCKERBOT_VOICE")
                 if value is not None:
                     kind, text = json.loads(value)
                     text = text.strip() if kind == "result" else ""

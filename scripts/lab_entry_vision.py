@@ -16,6 +16,7 @@ read-only `robot.flange()` / `robot.tcp()` of the object passed in (a v5 Handove
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import importlib.util
 import math
@@ -153,6 +154,22 @@ def _predict(model, image, *, conf, imgsz, device):
     return found
 
 
+def _one_per_card(found, iou=0.5):
+    """One physical card can be reported under two classes; keep the strongest of each overlapping group."""
+    kept = []
+    for item in sorted(found, key=lambda f: -f["conf"]):
+        ax1, ay1, ax2, ay2 = item["box"]
+        for other in kept:
+            bx1, by1, bx2, by2 = other["box"]
+            inter = max(0., min(ax2, bx2) - max(ax1, bx1)) * max(0., min(ay2, by2) - max(ay1, by1))
+            union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+            if union > 0 and inter / union >= iou:
+                break
+        else:
+            kept.append(item)
+    return kept
+
+
 def _relaxed_depth_status(geometry, *, min_depth_mm=300):
     """v5 depth_status with looser coverage and plane-noise limits for a hand-held, tilted card."""
     if not geometry.get("ok3d"):
@@ -262,7 +279,7 @@ class LabVision:
         try:
             if load_face:
                 self._load_face(face_models)
-            self._card_model = self._load_yolo(card_weights)
+            self._card_model = self._load_card_model(card_weights)
             self._item_model = self._load_yolo(item_weights)
             self._source = SharedSource(self._vision.RealSenseSource(width=camera_size[0], height=camera_size[1]))
             if self._preview_enabled:
@@ -302,6 +319,15 @@ class LabVision:
             raise LabVisionError(f"YOLO weights not found: {path}")
         from ultralytics import YOLO
         return YOLO(str(path))
+
+    def _load_card_model(self, weights):
+        """Card YOLO weights; class names are normalised to '<user>_card' (the EXP03 release names them just '<user>')."""
+        model = self._load_yolo(weights)
+        names = _model_names(model)
+        fixed = {index: name if name.endswith("_card") else f"{name}_card" for index, name in names.items()}
+        if fixed != names:
+            model.model.names = fixed
+        return model
 
     def _load_face(self, spec):
         config = dict(spec) if isinstance(spec, dict) else {"db": spec}
@@ -455,7 +481,7 @@ class LabVision:
                 return
             with self._lock:
                 image, _ = self._read()
-                detections = self._YoloCardFinder(self, self._any_card_as or "card", CARD_GRASP_CONF).find(image)
+                detections = _YoloCardFinder(self, self._any_card_as or "card", CARD_GRASP_CONF).find(image)
             self._preview(image, [text, f"{max(0., end - time.monotonic()):.0f}s", *self._detection_lines(detections)],
                           detections=detections)
 
@@ -488,19 +514,29 @@ class LabVision:
                     for face in self._face_backend.detect(image)]
         return self._face_test.analyze(self._face_backend, self._matcher, image)
 
+    FACE_WINDOW_SECONDS = 2.5  # frames older than this no longer count towards a decision
+
     def get_face(self, timeout=10.0, *, confirm_frames=3, min_det_score=0.6, min_face_px=60):
         """Name of the one person in view, or face_test.UNKNOWN ('Unknown').
 
-        Waits until exactly one genuine face (detector score and size) gives the same answer
-        for `confirm_frames` consecutive frames. No face / several faces until the deadline
-        raises LabVisionTimeout; that case is never turned into 'Unknown'.
+        Every frame is judged on its own (nothing carries over from a frame without a face). A decision needs
+        `confirm_frames` frames with exactly one genuine face (detector score and size) agreeing on the same name
+        inside the last FACE_WINDOW_SECONDS: a single flickering or blurred frame no longer restarts the count.
+        If two different registered people alternate in the window the decision waits. Nothing usable until the
+        deadline raises LabVisionTimeout (with a count of why frames were rejected); that case is never turned
+        into 'Unknown'.
         """
         with self._lock:
-            deadline = time.monotonic() + timeout
-            last_name, streak, reason = None, 0, "no face"
+            started = time.monotonic()
+            deadline = started + timeout
+            recent = []  # (time, name) of frames with exactly one genuine face
+            rejected, frames, best_seen = Counter(), 0, 0.
             while time.monotonic() < deadline:
                 image, _ = self._read()
+                frames += 1
                 seen = self._analyze_faces(image)
+                if seen:
+                    best_seen = max(best_seen, max(r["score"] for r in seen))
                 results = [
                     r for r in seen
                     if r["score"] >= min_det_score and r["bbox"][2] - r["bbox"][0] >= min_face_px
@@ -509,15 +545,27 @@ class LabVision:
                               boxes=[(r["bbox"], f"{r['name']} {r['score']:.2f}"
                                       + ("" if r in results else " (small/low)")) for r in seen])
                 if len(results) != 1:
-                    last_name, streak = None, 0
-                    reason = "no face" if not results else f"{len(results)} faces"
+                    if not seen:
+                        rejected["no face"] += 1
+                    elif not results:
+                        rejected["face too small or low score"] += 1
+                    else:
+                        rejected[f"{len(results)} faces"] += 1
                     continue
-                name = results[0]["name"]
-                streak = streak + 1 if name == last_name else 1
-                last_name = name
-                if streak >= confirm_frames:
-                    return name
-            raise LabVisionTimeout(f"stable single face not seen within {timeout:.1f}s ({reason})")
+                now = time.monotonic()
+                recent = [(t, n) for t, n in recent if now - t <= self.FACE_WINDOW_SECONDS]
+                recent.append((now, results[0]["name"]))
+                registered = {n for _, n in recent if n != self._face_test.UNKNOWN}
+                if len(registered) > 1:
+                    rejected["two registered names alternate"] += 1
+                    continue
+                for name in registered or {self._face_test.UNKNOWN}:
+                    if sum(1 for _, n in recent if n == name) >= confirm_frames:
+                        return name
+            average = (time.monotonic() - started) / max(frames, 1)
+            why = ", ".join(f"{reason} {count}" for reason, count in rejected.most_common()) or "-"
+            raise LabVisionTimeout(f"stable single face not seen within {timeout:.1f}s: {frames} frames "
+                                   f"({average:.2f} s each), rejected: {why}; best detector score {best_seen:.2f}")
 
     # ------------------------------------------------------------------ badge
     def get_badge(self, timeout=10.0, *, confirm_frames=3, conf=0.7):
@@ -529,15 +577,16 @@ class LabVision:
             last_label, streak, reason = None, 0, "no card"
             while time.monotonic() < deadline:
                 image, _ = self._read()
-                found = _predict(self._card_model, image, conf=conf, imgsz=self._imgsz,
-                                 device=self._device)
+                found = _one_per_card(_predict(self._card_model, image, conf=conf, imgsz=self._imgsz,
+                                               device=self._device))
                 if self._preview_enabled:
                     self._preview(image, [f"CARD ID: cards={len(found)} (need exactly 1)"],
                                   boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
                                   outlines=[(f["mask"], "") for f in found])
                 if len(found) != 1:
                     last_label, streak = None, 0
-                    reason = "no card" if not found else f"{len(found)} cards"
+                    reason = "no card" if not found else f"{len(found)} cards: " + ", ".join(
+                        f"{f['label']} {f['conf']:.2f}" for f in found)
                     continue
                 label = self._any_card_as or found[0]["label"]
                 streak = streak + 1 if label == last_label else 1
@@ -610,7 +659,7 @@ class LabVision:
             self._require_open()
             deadline = time.monotonic() + timeout
             previous, streak, status = None, 0, "NO FRAME"
-            last_status = None
+            last_status, last_printed = None, 0.
             while time.monotonic() < deadline:
                 try:
                     overlay, target, status = tracker.read_card(
@@ -623,15 +672,17 @@ class LabVision:
                 if target is not None and min_edge_z_mm is not None:
                     edge_z = float(target.edge[2])
                     if not math.isfinite(edge_z) or edge_z < min_edge_z_mm:
-                        status = f"CARD TOO LOW (BASE Z {edge_z:.0f} mm; min {min_edge_z_mm:.0f} mm)"
+                        status = (f"CARD TOO LOW (grasp edge {edge_z:.0f} mm above BASE 0; needs {min_edge_z_mm:.0f} mm: "
+                                  f"hold it higher)")
                         target = None
                 if overlay is not None:
                     self._preview(overlay, [f"grasp point: {status}", f"stable frames {streak}/{confirm_frames}",
                                             *self._detection_lines(getattr(finder, "last", []))],
                                   overlay=overlay)
-                if status != last_status:
+                category = status.split(" (")[0].split(":")[0]  # numbers in the text change every frame: report per cause
+                if category != last_status or time.monotonic() - last_printed > 2.:
                     print(f"[카드 확인] {status}", flush=True)
-                    last_status = status
+                    last_status, last_printed = category, time.monotonic()
                 if target is None or target.label != label:
                     previous, streak = None, 0
                     continue

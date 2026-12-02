@@ -147,7 +147,7 @@ class PlannerTests(unittest.TestCase):
         self.assertGreaterEqual(gap, space.ITEM_CLEARANCE_MM - 2.1)
 
     def test_fingers_need_release_space_even_when_the_outline_fits(self):
-        shape = space.ItemShape("a", box(40, 40), 190., 0., 40.)  # pads reach 95 + 12 mm each side
+        shape = space.ItemShape("a", box(40, 40), 240., 0., 40.)  # pads reach 120 + 13 mm each side: wider than even the floor diagonal
         placement, reason = space.plan_slot(self.occupancy(), shape)
         self.assertIsNone(placement)
         self.assertIn("RG2 손가락", reason)

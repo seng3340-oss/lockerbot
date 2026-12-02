@@ -37,8 +37,8 @@ MIN_COVERAGE = 0.6
 
 WALL_MARGIN_MM = 6.  # item outline to wall
 ITEM_CLEARANCE_MM = 8.  # item outline to a neighbouring item
-FINGER_THICKNESS_MM = 12.  # RG2 finger pad thickness along the closing axis
-FINGER_LENGTH_MM = 30.  # pad length across the closing axis
+FINGER_THICKNESS_MM = 13.  # RG2 finger thickness along the closing axis (measured on the real fingers)
+FINGER_LENGTH_MM = 21.  # pad width across the closing axis (measured)
 FINGER_WALL_MARGIN_MM = 2.
 FINGER_ITEM_CLEARANCE_MM = 3.
 ANGLE_STEP_DEG = 15.
@@ -48,12 +48,20 @@ PUSH_MAX_MM = 60.  # never push farther than this in one go
 PUSH_MIN_MM = 8.  # a shorter push does not free useful space
 PUSH_STEP_MM = 2.  # sweep resolution when checking the path
 PUSH_NEIGHBOR_CLEARANCE_MM = 6.  # the pushed item must stay this far from other items
-PUSHER_WIDTH_MM = 40.  # closed RG2 tip block seen from the push direction (conservative)
-PUSHER_BEHIND_MM = 35.  # gripper body that trails behind the contact point at a tilt
-PUSH_APPROACH_GAP_MM = 15.  # the tip starts this far behind the item
+PUSH_TILT_DEG = 20.  # keep equal to lab_entry.PUSH_TILT_DEG (the gripper leans this far into the push)
+PUSHER_WIDTH_MM = 21.  # closed RG2 finger seen from the push direction (= the measured pad width)
+PUSH_TIP_DEPTH_MM = 13.  # finger thickness behind the contact point (measured)
+PUSH_APPROACH_GAP_MM = 5.  # the tip starts this far behind the item (8 mm left no room in a 28 mm gap between two items; the force guard covers a touch)
+PUSH_HEIGHT_FRACTION = 0.3  # contact height = this fraction of the item height ...
+PUSH_CONTACT_MIN_MM = 5.  # ... but within these limits (keep equal to lab_entry; the grasp reaches 6 mm above the floor)
+PUSH_CONTACT_MAX_MM = 18.
+PUSH_DEFAULT_NEIGHBOR_HEIGHT_MM = 30.  # assumed height of unlabeled neighbours
+PUSH_MAX_PER_ITEM = 2  # pushes that may be planned in a row to make room for one new item
+PUSH_BEAM_WIDTH = 4  # candidates kept per search level
 PUSHER_WALL_MARGIN_MM = 3.
 PUSH_AREA_SLACK = 1.2  # free area must exceed the new item's outline area by this factor before a push is considered
 PUSH_DIRECTIONS = ((1., 0.), (-1., 0.), (0., 1.), (0., -1.))
+SPECK_AREA_MM2 = 150.  # a tall patch smaller than this is depth noise, not an object
 OFF_AXIS_PENALTY_MM = 10.  # prefer outlines parallel to the drawer walls (tighter packing)
 PACK_Y_WEIGHT = 0.35  # fill along the back wall first, then the next row
 MAX_ACCEPT_CHECKS = 40
@@ -250,8 +258,10 @@ class DrawerObservation:
 class DrawerObject:
     """A segmented item seen in (or placed into) the drawer."""
     label: str
-    polygon: np.ndarray  # (N, 2) outline in BASE mm
+    polygon: np.ndarray  # (N, 2) outline in BASE mm (depth-refined when possible)
     height_mm: float = 20.
+    mask_polygon: np.ndarray | None = None  # the camera silhouette this outline was refined from
+    center: np.ndarray | None = None  # centre of the measured footprint (area centroid); the push line passes through it
 
 
 @dataclass
@@ -263,6 +273,9 @@ class Occupancy:
     trusted: bool
     detail: str
     objects: list = field(default_factory=list)  # DrawerObject: the items that could be pushed
+    push_directions: tuple = None  # allowed push directions (default: PUSH_DIRECTIONS); the caller limits it to the drawer's sides
+    hole_mm2: float = 0.  # floor area (inside the wall margin) with no valid depth at all, e.g. a lamp reflection
+    specks: int = 0  # tiny tall patches ignored as depth noise
 
     def add_item(self, polygon, label="", height_mm=20.):
         self.grid.fill(polygon, self.occupied.view(np.uint8))
@@ -277,15 +290,54 @@ class Occupancy:
     def moved(self, index, shift):
         """A copy in which object `index` has been translated by `shift` (dx, dy) mm."""
         copy = Occupancy(self.grid, self.quad, self.occupied.copy(), self.coverage, self.trusted, self.detail,
-                         [DrawerObject(o.label, o.polygon.copy(), o.height_mm) for o in self.objects])
+                         [DrawerObject(o.label, o.polygon.copy(), o.height_mm, o.mask_polygon,
+                                       None if o.center is None else o.center.copy()) for o in self.objects],
+                         self.push_directions, self.hole_mm2, self.specks)
         obj = copy.objects[index]
         copy._erase(obj.polygon)
         obj.polygon = obj.polygon + np.asarray(shift, dtype=float)
+        if obj.center is not None:
+            obj.center = obj.center + np.asarray(shift, dtype=float)
         self.grid.fill(obj.polygon, copy.occupied.view(np.uint8))
         return copy
 
 
-def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
+DEPTH_OUTLINE_SEARCH_MM = 15.  # tall depth cells this close to the camera silhouette belong to the item
+DEPTH_OUTLINE_MIN_CELLS = 40
+DEPTH_OUTLINE_AREA_RATIO = (0.45, 1.6)  # accept the depth outline only when its area is plausible against the silhouette
+
+
+def depth_outline(grid, tall, polygon):
+    """Outline of an item from the measured depth: the tall (above-floor) cells next to its camera silhouette.
+
+    The camera silhouette of a 25 mm item seen at an angle includes its side faces, so projected onto the top
+    plane it sticks out by height * tan(view angle) on the side facing the camera. The depth points sit at their
+    true BASE position, so their hull is the real footprint. Returns None when the depth does not give a
+    plausible outline (the silhouette is then used as is).
+    """
+    silhouette = grid.fill(polygon)
+    region = (cv2.dilate(silhouette, _disc(DEPTH_OUTLINE_SEARCH_MM)) > 0) & (tall > 0)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(region.astype(np.uint8), connectivity=8)
+    best, best_overlap = 0, 0
+    for index in range(1, count):
+        overlap = int(((labels == index) & (silhouette > 0)).sum())
+        if overlap > best_overlap:
+            best, best_overlap = index, overlap
+    if best == 0 or int(stats[best, cv2.CC_STAT_AREA]) < DEPTH_OUTLINE_MIN_CELLS:
+        return None
+    rows, cols = np.nonzero(labels == best)
+    half = 0.5
+    corners = np.concatenate([np.column_stack((cols + dx, rows + dy)) for dx in (-half, half) for dy in (-half, half)])
+    hull_px = cv2.convexHull(corners.astype(np.float32)).reshape(-1, 2).astype(float)
+    hull = hull_px * grid.step + [grid.x0, grid.y0]
+    ratio = polygon_area(hull) / max(polygon_area(np.asarray(polygon, dtype=float)), 1e-6)
+    if not DEPTH_OUTLINE_AREA_RATIO[0] <= ratio <= DEPTH_OUTLINE_AREA_RATIO[1]:
+        return None
+    center = np.array([cols.mean(), rows.mean()]) * grid.step + [grid.x0, grid.y0]
+    return hull, center
+
+
+def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_blocks=True):
     corners = np.asarray(floor["corners_base_mm"], dtype=float)
     grid = make_grid(corners[:, :2])
     quad = grid.fill(corners[:, :2])
@@ -309,19 +361,43 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
     coverage = float((covered & core).sum()) / usable if usable else 0.
     # Isolated noisy cells are not objects; a real item is a patch of tall cells.
     tall = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    occupied = (tall > 0) | ((core > 0) & (covered == 0))  # no trusted depth = unknown = blocked
+    # tiny tall patches are depth noise (flying pixels): no item is smaller than SPECK_AREA_MM2, and left in they would
+    # block the pusher's path for nothing -- even when they lie inside an oversized camera silhouette
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(tall, connectivity=8)
+    specks = 0
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            tall[patch == index] = 0
+            specks += 1
+    hole_mm2 = float(((core > 0) & (covered == 0)).sum()) * RASTER_MM * RASTER_MM
+    unknown = ((core > 0) & (covered == 0)).astype(np.uint8)  # no trusted depth = unknown = blocked ...
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(unknown, connectivity=8)
+    for index in range(1, count):  # ... except pinpoint holes: a few missing pixels say nothing about the floor
+        if stats[index, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            unknown[patch == index] = 0
+            specks += 1
+    # unknown_blocks=False: only measured height (tall) and detected item outlines block; a spot with no depth at all
+    # (lamp glare) is free, because nothing but the trained items can be in the drawer
+    occupied = (tall > 0) | ((unknown > 0) if unknown_blocks else False)
     objects = []
     labels = list(observation.item_labels) + [""] * (len(observation.item_polygons) - len(observation.item_labels))
     for polygon, label in zip(observation.item_polygons, labels):
-        mask = grid.fill(polygon, occupied.view(np.uint8))
-        inside = heights[mask > 0]
-        height = float(np.percentile(inside[inside > 0], 90)) if (inside > 0).any() else 20.
+        silhouette = np.asarray(polygon, dtype=float)
+        found = depth_outline(grid, tall, silhouette) if len(silhouette) >= 3 else None
+        refined, center = (None, silhouette.mean(axis=0)) if found is None else found
+        outline = silhouette if refined is None else refined
+        # block the item's outline (the depth outline when there is one: the silhouette would block free floor too)
+        grid.fill(outline, occupied.view(np.uint8))
+        inside = heights[grid.fill(outline) > 0]  # only the cells of this item (not every occupied cell)
+        tall_inside = inside[inside > OCCUPIED_HEIGHT_MM]
+        height = float(np.percentile(tall_inside, 90)) if len(tall_inside) else 20.
         if label:
-            objects.append(DrawerObject(label, np.asarray(polygon, dtype=float), height))
+            objects.append(DrawerObject(label, outline, height, None if refined is None else silhouette, center))
     trusted = coverage >= min_coverage and observation.unprojected == 0
     detail = f"깊이 신뢰 면적 {coverage * 100:.0f}% (최소 {min_coverage * 100:.0f}%), 높이 점유 셀 {int((tall > 0).sum())}개, " \
-             f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개"
-    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects)
+             f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개" \
+             + (f", 깊이 구멍 {hole_mm2:.0f} mm²({'막힘으로 봄' if unknown_blocks else '빈 곳으로 봄'})" if hole_mm2 >= 100. else "") + (f", 잡티 {specks}개 무시" if specks else "")
+    return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects, PUSH_DIRECTIONS, hole_mm2, specks)
 
 
 # ----------------------------------------------------------------------------- planning
@@ -376,6 +452,26 @@ def _blocked_overlap(blocked, kernel, half):
     padded = cv2.copyMakeBorder(blocked, half, half, half, half, cv2.BORDER_CONSTANT, value=1.0)
     overlap = cv2.filter2D(padded, -1, kernel, anchor=(half, half), borderType=cv2.BORDER_CONSTANT)
     return overlap[half:-half, half:-half] > 0.5
+
+
+def _maps(occupancy):
+    occupied = occupancy.occupied.astype(np.uint8)
+    quad = occupancy.quad
+    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | (cv2.dilate(occupied, _disc(ITEM_CLEARANCE_MM)) > 0)
+    finger_blocked = (cv2.erode(quad, _disc(FINGER_WALL_MARGIN_MM)) == 0) | \
+                     (cv2.dilate(occupied, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0)
+    return item_blocked.astype(np.float32), finger_blocked.astype(np.float32)
+
+
+def _fits(occupancy, shape, rotation):
+    """(row, col) positions where outline and finger sweep both fit at this rotation."""
+    item_map, finger_map = _maps(occupancy)
+    item_kernel, item_half = _kernel([rotate(np.asarray(shape.outline, dtype=float), rotation)])
+    pads = finger_polygons(shape.opening_mm, shape.closing_axis_deg + rotation, shape.grip_width_mm)
+    finger_kernel, finger_half = _kernel(pads)
+    ok = ~_blocked_overlap(item_map, item_kernel, item_half) & ~_blocked_overlap(finger_map, finger_kernel, finger_half)
+    rows, cols = np.nonzero(ok)
+    return list(zip(rows.tolist(), cols.tolist()))
 
 
 def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
@@ -466,17 +562,64 @@ def _blocked_by_walls(occupancy, margin_mm):
     return cv2.erode(occupancy.quad, _disc(margin_mm)) == 0
 
 
-def plan_push(occupancy, index, direction):
+def contact_height_mm(height_mm):
+    return min(max(PUSH_HEIGHT_FRACTION * height_mm, PUSH_CONTACT_MIN_MM), PUSH_CONTACT_MAX_MM)
+
+
+def pusher_depth_mm(occupancy, index):
+    """How far behind the contact point the leaning gripper reaches at the height of the other items.
+
+    The tip block is PUSH_TIP_DEPTH_MM thick; the tool leans back by tan(tilt) for every millimetre above the
+    contact point, so only neighbours taller than the contact height matter.
+    """
+    contact = contact_height_mm(occupancy.objects[index].height_mm)
+    tallest = max([o.height_mm for i, o in enumerate(occupancy.objects) if i != index] or [PUSH_DEFAULT_NEIGHBOR_HEIGHT_MM])
+    return PUSH_TIP_DEPTH_MM + math.tan(math.radians(PUSH_TILT_DEG)) * max(0., tallest - contact)
+
+
+def rear_face_point(polygon, center, direction):
+    """Point where the line through `center` along `direction` first meets the outline (its rear face)."""
+    polygon = np.asarray(polygon, dtype=float)
+    direction = np.asarray(direction, dtype=float)
+    hits = []
+    for a, b in zip(polygon, np.roll(polygon, -1, axis=0)):
+        edge = b - a
+        denom = direction[0] * edge[1] - direction[1] * edge[0]
+        if abs(denom) < 1e-9:
+            continue
+        w = a - center
+        t = (w[0] * edge[1] - w[1] * edge[0]) / denom
+        u = (w[0] * direction[1] - w[1] * direction[0]) / denom
+        if -1e-9 <= u <= 1. + 1e-9:
+            hits.append(t)
+    if not hits:  # the centre lies off the outline: fall back to the rearmost point
+        return center + direction * float(((polygon - center) @ direction).min())
+    return center + direction * min(hits)
+
+
+def plan_push(occupancy, index, direction, explain=None):
     """Largest straight push of object `index` along `direction` that stays clear of walls and neighbours.
 
-    Returns a Push or None when it cannot move at least PUSH_MIN_MM, when the pusher (the gripper tip block and
-    the body trailing behind it) would hit a wall or another item, or when the object is already at the wall.
+    Returns a Push, or None when it cannot move at least PUSH_MIN_MM or when the pusher (tip block plus the
+    body leaning behind it) would hit a wall or another item. `explain` (a list) receives the reason.
     """
     obj = occupancy.objects[index]
     direction = np.asarray(direction, dtype=float)
+
+    def refuse(reason):
+        if explain is not None:
+            explain.append(f"{obj.label} {tuple(int(v) for v in direction)}: {reason}")
+        return None
     grid, polygon = occupancy.grid, obj.polygon
     others = occupancy.occupied.astype(np.uint8)
-    others[cv2.dilate(grid.fill(polygon), _disc(6.)) > 0] = 0  # without the object itself
+    own = cv2.dilate(grid.fill(polygon), _disc(6.)) > 0
+    # the object's own depth cells can stick out of its outline (side faces): drop the blob that touches it
+    count, labels = cv2.connectedComponents(others, connectivity=8)
+    touching = {int(v) for v in np.unique(labels[own & (others > 0)]) if v}
+    near = cv2.dilate(grid.fill(polygon), _disc(12.)) > 0
+    for component in touching:
+        others[(labels == component) & near] = 0
+    others[own] = 0
     item_blocked = _blocked_by_walls(occupancy, WALL_MARGIN_MM) | (cv2.dilate(others, _disc(PUSH_NEIGHBOR_CLEARANCE_MM)) > 0)
     reach = 0.
     for distance in np.arange(PUSH_STEP_MM, PUSH_MAX_MM + 1e-9, PUSH_STEP_MM):
@@ -484,22 +627,19 @@ def plan_push(occupancy, index, direction):
             break
         reach = float(distance)
     if reach < PUSH_MIN_MM:
-        return None
-    centroid = polygon.mean(axis=0)
-    along = (polygon - centroid) @ direction
-    contact = centroid + direction * along.min()  # rear face point on the line through the centroid
+        return refuse(f"벽·이웃에 막혀 {reach:.0f} mm밖에 못 움직입니다(최소 {PUSH_MIN_MM:.0f})")
+    centroid = polygon.mean(axis=0) if obj.center is None else np.asarray(obj.center, dtype=float)
+    contact = rear_face_point(polygon, centroid, direction)  # where the line through the centre meets the rear face
     start = contact - direction * PUSH_APPROACH_GAP_MM
     end = start + direction * reach
     side = np.array([-direction[1], direction[0]])
-    # Swept area of the pusher: tip block plus the trailing body, from the start to the end of the push.
-    behind = PUSHER_BEHIND_MM
-    sweep = np.array([start - direction * behind - side * PUSHER_WIDTH_MM / 2., end + side * 0 - side * PUSHER_WIDTH_MM / 2.,
-                      end + side * PUSHER_WIDTH_MM / 2., start - direction * behind + side * PUSHER_WIDTH_MM / 2.])
-    sweep_mask = grid.fill(sweep).astype(bool)
+    behind = pusher_depth_mm(occupancy, index)
+    half = PUSHER_WIDTH_MM / 2.
+    sweep = np.array([start - direction * behind - side * half, end - side * half,
+                      end + side * half, start - direction * behind + side * half])
     pusher_blocked = _blocked_by_walls(occupancy, PUSHER_WALL_MARGIN_MM) | (cv2.dilate(others, _disc(3.)) > 0)
-    # the object's own current outline lies in front of the tip, never inside the trailing body
-    if (sweep_mask & pusher_blocked).any():
-        return None
+    if (grid.fill(sweep).astype(bool) & pusher_blocked).any():
+        return refuse(f"그리퍼가 들어갈 뒤쪽 공간 {behind + PUSH_APPROACH_GAP_MM:.0f} mm가 벽·다른 물품에 막힙니다")
     return Push(index, obj.label, tuple(float(v) for v in direction), reach, tuple(float(v) for v in contact),
                 tuple(float(v) for v in start), tuple(float(v) for v in end), obj.height_mm)
 
@@ -510,9 +650,81 @@ def free_area_mm2(occupancy):
     return float(free.sum()) * RASTER_MM * RASTER_MM
 
 
-def plan_with_push(occupancy, shape, *, pushable_labels=(), accept=None, accept_push=None):
-    """Place `shape` where it fits; if it does not fit but enough area is free, nudge one item toward a wall first.
+CENTER_DEADBAND_MM = 5.  # an object this close to the middle of an axis may go either way along it
 
+
+def drawer_center_mm(occupancy):
+    """Middle of the drawer floor (BASE mm)."""
+    moments = cv2.moments(occupancy.quad, binaryImage=True)
+    grid = occupancy.grid
+    return np.array([grid.x0 + moments["m10"] / moments["m00"] * grid.step, grid.y0 + moments["m01"] / moments["m00"] * grid.step])
+
+
+def outward_directions(occupancy, obj):
+    """Push directions that move `obj` from the middle toward a wall (never toward the middle).
+
+    Along each BASE axis the object may only go the way it already lies from the drawer centre; pushing toward
+    the middle would only trade one gap for another and the leaning tool needs the room behind the object.
+    """
+    middle = np.asarray(obj.polygon, dtype=float).mean(axis=0) if obj.center is None else np.asarray(obj.center, dtype=float)
+    offset = middle - drawer_center_mm(occupancy)
+    result = []
+    for direction in (occupancy.push_directions or PUSH_DIRECTIONS):
+        axis = 0 if direction[0] else 1
+        if abs(offset[axis]) < CENTER_DEADBAND_MM or offset[axis] * direction[axis] > 0:
+            result.append(direction)
+    return result
+
+
+def wall_gap_mm(occupancy, polygon, direction, limit_mm=120.):
+    """How far `polygon` can still travel along `direction` before it leaves the drawer floor."""
+    direction = np.asarray(direction, dtype=float)
+    blocked = _blocked_by_walls(occupancy, 0.)
+    gap = 0.
+    for distance in np.arange(1., limit_mm + 1e-9, 1.):
+        if (occupancy.grid.fill(np.asarray(polygon, dtype=float) + direction * distance).astype(bool) & blocked).any():
+            break
+        gap = float(distance)
+    return gap
+
+
+def _candidate_pushes(occupancy, pushable_labels, accept_push, explain):
+    result = []
+    for index, obj in enumerate(occupancy.objects):
+        if obj.label not in pushable_labels:
+            continue
+        for direction in outward_directions(occupancy, obj):
+            push = plan_push(occupancy, index, direction, explain)
+            if push is None:
+                continue
+            if accept_push is not None and not accept_push(push):
+                explain.append(f"{obj.label} {tuple(int(v) for v in direction)}: 로봇이 그 자세로 밀 수 없습니다(도달 불가)")
+                continue
+            result.append(push)
+    return result
+
+
+def proxy_fit(occupancy, shape):
+    """Cheap measure of room for `shape`: number of positions where it fits at 0/90/180/270 degrees."""
+    count = 0
+    for rotation in (0., 90., 180., 270.):
+        count += len(_fits(occupancy, shape, rotation))
+    return count
+
+
+def describe_shape(shape):
+    """One line about the size the planner must find room for (outline box and finger span)."""
+    outline = np.asarray(shape.outline, dtype=float)
+    span = np.ptp(outline, axis=0) if len(outline) else np.zeros(2)
+    fingers = shape.opening_mm + 2. * FINGER_THICKNESS_MM
+    return (f"{shape.label}: 윤곽 {span[0]:.0f}×{span[1]:.0f} mm(면적 {polygon_area(outline) if len(outline) >= 3 else 0:.0f} mm²), "
+            f"손가락 개방 {shape.opening_mm:.0f} mm → 집는 방향으로 약 {fingers:.0f} mm 폭이 필요")
+
+
+def plan_with_push(occupancy, shape, *, pushable_labels=(), accept=None, accept_push=None):
+    """Place `shape` where it fits; if it does not fit but enough area is free, nudge pushable items toward walls first.
+
+    Up to PUSH_MAX_PER_ITEM pushes are searched (beam search ranked by how much room each push creates).
     Returns (pushes, placement, reason). pushes is [] when no push is needed.
     """
     placement, reason = plan_slot(occupancy, shape, accept=accept)
@@ -520,26 +732,36 @@ def plan_with_push(occupancy, shape, *, pushable_labels=(), accept=None, accept_
         return [], placement, ""
     outline = np.asarray(shape.outline, dtype=float)
     need = polygon_area(outline) * PUSH_AREA_SLACK if len(outline) >= 3 else 0.
-    if free_area_mm2(occupancy) < need:
-        return [], None, reason + " 남은 면적도 부족해 물품을 밀어도 들어가지 않습니다."
-    candidates = []
-    for index, obj in enumerate(occupancy.objects):
-        if obj.label not in pushable_labels:
-            continue
-        for direction in PUSH_DIRECTIONS:
-            push = plan_push(occupancy, index, direction)
-            if push is not None and (accept_push is None or accept_push(push)):
-                candidates.append(push)
-    for push in sorted(candidates, key=lambda candidate: candidate.distance_mm):
-        trial = occupancy.moved(push.object_index, np.asarray(push.direction) * push.distance_mm)
-        placement, _ = plan_slot(trial, shape, accept=accept)
-        if placement is not None:
-            return [push], placement, ""
-    return [], None, reason + " 밀 수 있는 물품을 밀어도 들어갈 자리가 생기지 않습니다."
+    free = free_area_mm2(occupancy)
+    if free < need:
+        return [], None, reason + f" 남은 면적 {free:.0f} mm²가 필요 면적 {need:.0f} mm²보다 작아 밀어도 들어가지 않습니다."
+    explain = []
+    pushable_seen = [o.label for o in occupancy.objects if o.label in pushable_labels]
+    if not pushable_seen:
+        others = sorted({o.label for o in occupancy.objects}) or ["(인식된 물품 없음)"]
+        return [], None, reason + f" 서랍 안 물품 {others} 중 밀 수 있는 물품이 없습니다(허용: {sorted(pushable_labels)})."
+    frontier = [([], occupancy)]
+    for _ in range(PUSH_MAX_PER_ITEM):
+        scored = []
+        for pushes, state in frontier:
+            for push in _candidate_pushes(state, pushable_labels, accept_push, explain):
+                trial = state.moved(push.object_index, np.asarray(push.direction) * push.distance_mm)
+                chain = pushes + [push]
+                if proxy_fit(trial, shape) > 0:
+                    found, _ = plan_slot(trial, shape, accept=accept)
+                    if found is not None:
+                        return chain, found, ""
+                scored.append((proxy_fit(trial, shape), -sum(p.distance_mm for p in chain), chain, trial))
+        scored.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+        frontier = [(chain, trial) for _, _, chain, trial in scored[:PUSH_BEAM_WIDTH]]
+        if not frontier:
+            break
+    detail = "; ".join(list(dict.fromkeys(explain))[:6]) if explain else "밀 수 있는 방향이 없습니다"
+    return [], None, reason + f" 밀기 검토 결과 — {detail}"
 
 
 def plan_items_with_push(occupancy, shapes, *, pushable_labels=(), accept=None, accept_push=None):
-    """Like plan_items, but may add a Push before a placement. Returns (steps, failed).
+    """Like plan_items, but may add Pushes before a placement. Returns (steps, failed).
 
     steps: list of ("push", Push) / ("place", index, Placement) in execution order.
     """

@@ -636,7 +636,7 @@ class LabVision:
             self._require_open()
             deadline = time.monotonic() + timeout
             previous, streak, status = None, 0, "NO FRAME"
-            last_status = None
+            last_status, last_printed = None, 0.
             while time.monotonic() < deadline:
                 try:
                     overlay, target, status = tracker.read_card(
@@ -649,15 +649,17 @@ class LabVision:
                 if target is not None and min_edge_z_mm is not None:
                     edge_z = float(target.edge[2])
                     if not math.isfinite(edge_z) or edge_z < min_edge_z_mm:
-                        status = f"CARD TOO LOW (BASE Z {edge_z:.0f} mm; min {min_edge_z_mm:.0f} mm)"
+                        status = (f"CARD TOO LOW (grasp edge {edge_z:.0f} mm above BASE 0; needs {min_edge_z_mm:.0f} mm: "
+                                  f"hold it higher or lower --card-min-height-mm)")
                         target = None
                 if overlay is not None:
                     self._preview(overlay, [f"grasp point: {status}", f"stable frames {streak}/{confirm_frames}",
                                             *self._detection_lines(getattr(finder, "last", []))],
                                   overlay=overlay)
-                if status != last_status:
+                category = status.split(" (")[0].split(":")[0]  # numbers in the text change every frame: report per cause
+                if category != last_status or time.monotonic() - last_printed > 2.:
                     print(f"[카드 확인] {status}", flush=True)
-                    last_status = status
+                    last_status, last_printed = category, time.monotonic()
                 if target is None or target.label != label:
                     previous, streak = None, 0
                     continue

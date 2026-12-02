@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import lab_dialog as dialog_module
@@ -178,6 +178,61 @@ class PrewarmedListenerTests(unittest.TestCase):
             dialog.say("안녕하세요")
             dialog._listener.kill(); dialog._listener.wait()
             self.assertEqual("cold", dialog.hear(5.))
+
+
+class FaceRetryTests(unittest.TestCase):
+    """A face that is not found / not registered lowers the head and waits for the wake word again."""
+
+    def run_flow(self, faces, wake_times=3):
+        from lab_entry_vision import LabVisionTimeout
+        robot, vision, dialog = Mock(), Mock(), Mock()
+        results = iter(faces)
+
+        def get_face():
+            value = next(results)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        vision.get_face.side_effect = get_face
+        poses = {"waiting": [0.] * 6, "greeting": [1.] * 6}
+        args = SimpleNamespace(test_unknown_face=False, test_user="jihwan")
+        with patch.object(lab, "listen_for_wake_word") as wake:
+            user = lab.wait_for_registered_face(robot, vision, dialog, poses, args)
+        return user, robot, dialog, wake, poses, LabVisionTimeout
+
+    def test_a_timeout_lowers_the_head_waits_again_and_the_next_call_succeeds(self):
+        from lab_entry_vision import LabVisionTimeout
+        user, robot, dialog, wake, poses, _ = self.run_flow([LabVisionTimeout("no face"), "jihwan"])
+        self.assertEqual("jihwan", user)
+        self.assertEqual(2, wake.call_count)  # waited for the wake word a second time
+        self.assertEqual([call(poses["waiting"], poses["greeting"]), call(poses["greeting"], poses["waiting"]),
+                          call(poses["waiting"], poses["greeting"])], robot.move_camera_view.call_args_list)
+        self.assertTrue(any("얼굴을 확인하지 못했어요" in str(c) for c in dialog.say.call_args_list))
+
+    def test_an_unregistered_face_does_the_same_instead_of_stopping(self):
+        user, robot, dialog, wake, poses, _ = self.run_flow(["Unknown", "soeun"])
+        self.assertEqual("soeun", user)
+        self.assertEqual(2, wake.call_count)
+        self.assertEqual(call(poses["greeting"], poses["waiting"]), robot.move_camera_view.call_args_list[1])
+
+    def test_a_recognised_face_goes_straight_on_without_lowering_the_head(self):
+        user, robot, dialog, wake, poses, _ = self.run_flow(["jihwan"])
+        self.assertEqual("jihwan", user)
+        self.assertEqual(1, wake.call_count)
+        robot.move_camera_view.assert_called_once_with(poses["waiting"], poses["greeting"])
+
+    def test_it_keeps_trying_for_several_failed_calls(self):
+        from lab_entry_vision import LabVisionTimeout
+        user, robot, dialog, wake, poses, _ = self.run_flow([LabVisionTimeout("x"), "Unknown", LabVisionTimeout("y"), "hojin"])
+        self.assertEqual("hojin", user)
+        self.assertEqual(4, wake.call_count)
+
+    def test_a_wake_word_timeout_still_ends_the_run(self):
+        robot, vision, dialog = Mock(), Mock(), Mock()
+        with patch.object(lab, "listen_for_wake_word", side_effect=RuntimeError("호출을 기다리는 시간이 지났습니다")), \
+                self.assertRaises(RuntimeError):
+            lab.wait_for_registered_face(robot, vision, dialog, {"waiting": [0.] * 6, "greeting": [1.] * 6},
+                                         SimpleNamespace(test_unknown_face=False, test_user="x"))
 
 
 if __name__ == "__main__":

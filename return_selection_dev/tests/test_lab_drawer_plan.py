@@ -45,6 +45,41 @@ class GraspTargetTests(unittest.TestCase):
         self.assertEqual(.50, vision._tracker.read_card.call_args.args[1].conf)
 
 
+class CardHeightRuleTests(unittest.TestCase):
+    def make(self, edges):
+        vision = object.__new__(vision_module.LabVision)
+        vision._any_card_as = None
+        vision._card_model = SimpleNamespace(names={0: "jihwan_card"})
+        vision._lock, vision._closed = threading.RLock(), False
+        vision._source, vision._vision = object(), object()
+        poses = [SimpleNamespace(label="jihwan_card", edge=[400., 0., z], inward=[1., 0., 0.]) for z in edges]
+        frames = iter(poses)
+        last = poses[-1]  # a camera keeps delivering: after the scripted frames it repeats the last one
+        vision._tracker = SimpleNamespace(min_card_depth_mm=210., read_card=Mock(
+            side_effect=lambda *a, **k: (None, next(frames, last), "CARD POSE")))
+        return vision
+
+    def test_the_default_card_height_limit_is_20_mm_above_the_table_for_a_13_mm_finger(self):
+        self.assertEqual(20., lab.CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
+        self.assertGreater(lab.CARD_MIN_HEIGHT_ABOVE_TABLE_MM, space.FINGER_THICKNESS_MM)
+
+    def test_a_card_edge_between_the_old_and_new_limit_is_now_accepted(self):
+        vision = self.make([22., 22.])
+        with patch.dict(sys.modules, {"track_card_v3": SimpleNamespace(depth_status=None)}):
+            target = vision.card_target(Mock(), np.eye(4), "jihwan_card", min_edge_z_mm=lab.CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
+        self.assertEqual(22., target.edge[2])
+
+    def test_a_lower_card_is_refused_and_the_log_says_how_high_it_was(self):
+        vision = self.make([12.])
+        with patch.dict(sys.modules, {"track_card_v3": SimpleNamespace(depth_status=None)}), \
+                patch("builtins.print") as printed, self.assertRaises(vision_module.LabVisionTimeout):
+            vision.card_target(Mock(), np.eye(4), "jihwan_card", timeout=.05, min_edge_z_mm=20.)
+        text = " ".join(str(c.args[0]) for c in printed.call_args_list)
+        self.assertIn("CARD TOO LOW", text)
+        self.assertIn("12 mm", text)
+        self.assertLess(text.count("CARD TOO LOW"), 5)  # reported once per cause, not once per frame
+
+
 class DrawerViewReviewTests(unittest.TestCase):
     def setUp(self):
         self.robot = Mock()

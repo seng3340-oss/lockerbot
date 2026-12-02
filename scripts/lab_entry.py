@@ -56,7 +56,7 @@ ITEM_EXTRA_GRASP_DEPTH_MM = 15.
 ITEM_TABLE_CLEARANCE_MM = 6.  # 손끝이 테이블 위 이 높이 아래로 내려가지 않음
 NEIGHBOR_WARNING_MM = 60.  # 물품 중심 간 거리가 이보다 가까우면 경고
 CARD_REACH_MM = 25.  # 손끝(grip TCP)을 J6 쪽으로 짧게 본 것과 같게, 카드 쪽으로 더 깊이 들어가는 거리
-CARD_MIN_HEIGHT_ABOVE_TABLE_MM = 25.
+CARD_MIN_HEIGHT_ABOVE_TABLE_MM = 20.  # 집을 변(카드 가장자리)이 테이블 위 이 높이 미만이면 '너무 낮음'. 아래 손가락(두께 13 mm)이 테이블에 닿지 않을 여유(이전 25)
 CARD_PRESENT_SECONDS = 3.  # 카드를 기울여 고정할 시간(v5 카운트다운)
 TRAY_POINTS = ("tray_scan", "tray_pick_axis", "tray_corner_a", "tray_corner_b")
 CARD_POINTS = ("card_drop_above", "card_drop_release")
@@ -159,6 +159,10 @@ def listen_for_wake_word(timeout):
         raise RuntimeError("호출어 결과를 읽지 못했습니다.")
 
 
+class FaceNotRecognized(RuntimeError):
+    """No usable face, or a face that is not in the database: the robot lowers its head and waits to be called again."""
+
+
 def identify_user(face, args):
     """Face-database name -> user id. An unknown face is only accepted in the explicit test mode."""
     if face not in (None, "Unknown"):
@@ -166,7 +170,25 @@ def identify_user(face, args):
     if face == "Unknown" and args.test_unknown_face:
         print(f"[교육장 테스트] 등록되지 않은 얼굴을 {args.test_user} 로 처리합니다.", flush=True)
         return args.test_user
-    raise RuntimeError(f"등록된 얼굴이 아닙니다. 관측: {face!r}")
+    raise FaceNotRecognized(f"등록된 얼굴이 아닙니다. 관측: {face!r}")
+
+
+def wait_for_registered_face(robot, vision, dialog, poses, args):
+    """Wake word -> raise the head -> face check. When the face is not found or not registered the robot says so,
+    lowers its head back to the waiting pose and waits for the wake word again instead of stopping."""
+    from lab_entry_vision import LabVisionTimeout
+
+    while True:
+        print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
+        listen_for_wake_word(120.)
+        dialog.say("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.")
+        robot.move_camera_view(poses["waiting"], poses["greeting"])
+        try:
+            return identify_user(vision.get_face(), args)
+        except (LabVisionTimeout, FaceNotRecognized) as error:
+            print(f"[얼굴 확인 실패] {error}", flush=True)
+            dialog.say("얼굴을 확인하지 못했어요. 고개를 숙이고 기다릴게요. 다시 불러 주세요.")
+            robot.move_camera_view(poses["greeting"], poses["waiting"])
 
 
 def new_dialog(args):
@@ -1440,12 +1462,7 @@ def run(args):
         motion.pushable_labels = ITEMS if args.push_all else PUSHABLE_LABELS
         motion.card_holder, motion.visit_card_holder_view = holder, args.card_holder_view
         motion.card_clear_mm = args.card_clear_mm
-        print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
-        listen_for_wake_word(120.)
-        dialog.say("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.")
-        robot.move_camera_view(poses["waiting"], poses["greeting"])
-        face = vision.get_face()
-        user = identify_user(face, args)
+        user = wait_for_registered_face(robot, vision, dialog, poses, args)
         display = lab_dialog.display_name(user)
         badge_class = f"{user}_card"
         vision.accept_any_card_as(badge_class if args.accept_any_card else None)
@@ -1493,7 +1510,7 @@ def run(args):
             vision.show_card_preview(CARD_PRESENT_SECONDS, "Tilt the card toward the robot")
             table_z = min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b"))
             target = vision.card_target(robot, calibration, label,
-                                        min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
+                                        min_edge_z_mm=table_z + args.card_min_height_mm)
             current, _ = robot.tcp()
             motion.store_badge(robot, current, target, args.contact_z)
             record_store(storage, user, badge_class, "ACCESS_CARD",
@@ -1567,6 +1584,8 @@ def main():
                         help="--wall-push 접촉 높이를 MM 만큼 더 낮춘다(기본 0, 안 닿으면 2~4 씩 늘려 보기)")
     parser.add_argument("--push-all", action="store_true",
                         help="--wall-push 에서 캔·립밤 같은 굴러가거나 쓰러질 수 있는 물품도 밀기 허용")
+    parser.add_argument("--card-min-height-mm", type=float, default=CARD_MIN_HEIGHT_ABOVE_TABLE_MM, metavar="MM",
+                        help="카드 집을 변이 테이블 위 이 높이 이상이어야 집기점으로 받아들임(기본 20, 10~60). 카드를 덜 높이 들게 하려면 낮춘다")
     parser.add_argument("--card-clear-mm", type=float, default=CARD_APPROACH_CLEARANCE_MM, metavar="MM",
                         help="카드를 꽂이에 꽂으러 갈 때 놓기 전 자세보다 이만큼 높은 곳을 거쳐 접근(기본 50, 0~120)")
     parser.add_argument("--card-drop-top", action="store_true",
@@ -1710,6 +1729,8 @@ def main():
         parser.error("--place-gap-mm는 -8~10 mm 안에서 지정하세요.")
     if not math.isfinite(args.push_force) or not 2. <= args.push_force <= 30.:
         parser.error("--push-force는 2~30 N 안에서 지정하세요.")
+    if not math.isfinite(args.card_min_height_mm) or not 10. <= args.card_min_height_mm <= 60.:
+        parser.error("--card-min-height-mm는 10~60 mm 안에서 지정하세요.")
     if not 0. <= args.card_clear_mm <= 120.:
         parser.error("--card-clear-mm는 0~120 mm 안에서 지정하세요.")
     if args.drawer_plan:

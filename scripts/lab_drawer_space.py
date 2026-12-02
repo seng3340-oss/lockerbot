@@ -348,7 +348,7 @@ def depth_outline(grid, tall, polygon):
     return hull, center
 
 
-def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
+def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_blocks=True):
     corners = np.asarray(floor["corners_base_mm"], dtype=float)
     grid = make_grid(corners[:, :2])
     quad = grid.fill(corners[:, :2])
@@ -387,7 +387,9 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
         if stats[index, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
             unknown[patch == index] = 0
             specks += 1
-    occupied = (tall > 0) | (unknown > 0)
+    # unknown_blocks=False: only measured height (tall) and detected item outlines block; a spot with no depth at all
+    # (lamp glare) is free, because nothing but the trained items can be in the drawer
+    occupied = (tall > 0) | ((unknown > 0) if unknown_blocks else False)
     objects = []
     labels = list(observation.item_labels) + [""] * (len(observation.item_polygons) - len(observation.item_labels))
     for polygon, label in zip(observation.item_polygons, labels):
@@ -405,7 +407,7 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE):
     trusted = coverage >= min_coverage and observation.unprojected == 0
     detail = f"깊이 신뢰 면적 {coverage * 100:.0f}% (최소 {min_coverage * 100:.0f}%), 높이 점유 셀 {int((tall > 0).sum())}개, " \
              f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개" \
-             + (f", 깊이 구멍 {hole_mm2:.0f} mm²" if hole_mm2 >= 100. else "") + (f", 잡티 {specks}개 무시" if specks else "")
+             + (f", 깊이 구멍 {hole_mm2:.0f} mm²({'막힘으로 봄' if unknown_blocks else '빈 곳으로 봄'})" if hole_mm2 >= 100. else "") + (f", 잡티 {specks}개 무시" if specks else "")
     return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects, PUSH_DIRECTIONS, hole_mm2, specks)
 
 

@@ -272,6 +272,46 @@ class NoiseAndGlareTests(unittest.TestCase):
         self.assertEqual(20, merged.pixel_count)
 
 
+class GlareFreeByDefaultTests(unittest.TestCase):
+    """Nothing but trained items can be in the drawer: where the camera has no depth at all, the floor is free."""
+
+    def hole_points(self, extra=()):
+        xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
+        pts = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
+        keep = (xs.ravel() - 80.) ** 2 + (ys.ravel() - 50.) ** 2 > 22. ** 2
+        return np.vstack((pts[keep], *extra)) if extra else pts[keep]
+
+    def test_a_depth_hole_is_free_when_unknown_does_not_block(self):
+        occ = space.build_occupancy(record(), space.DrawerObservation(self.hole_points(), [], 0, 0, []), unknown_blocks=False)
+        col, row = np.round(occ.grid.to_px([80., 50.])).astype(int)
+        self.assertFalse(occ.occupied[row, col])
+        self.assertTrue(occ.trusted)
+        self.assertIn("빈 곳으로 봄", occ.detail)
+
+    def test_the_strict_mode_still_blocks_the_hole(self):
+        occ = space.build_occupancy(record(), space.DrawerObservation(self.hole_points(), [], 0, 0, []), unknown_blocks=True)
+        col, row = np.round(occ.grid.to_px([80., 50.])).astype(int)
+        self.assertTrue(occ.occupied[row, col])
+
+    def test_measured_height_still_blocks_even_without_a_detection(self):
+        occ = space.build_occupancy(record(), space.DrawerObservation(self.hole_points([slab(30, 60, 35, 65)]), [], 0, 0, []),
+                                    unknown_blocks=False)
+        col, row = np.round(occ.grid.to_px([45., 50.])).astype(int)
+        self.assertTrue(occ.occupied[row, col])  # an undetected but really tall thing is not walked over
+
+    def test_a_detected_item_blocks_its_outline_even_where_the_depth_is_missing(self):
+        outline = box(70, 100, 40, 60)  # inside the hole
+        occ = space.build_occupancy(record(), space.DrawerObservation(self.hole_points(), [outline], 0, 0, ["car_key"]),
+                                    unknown_blocks=False)
+        col, row = np.round(occ.grid.to_px([85., 50.])).astype(int)
+        self.assertTrue(occ.occupied[row, col])
+
+    def test_a_blind_camera_is_still_not_trusted(self):
+        pts = np.array([[10., 10., 10.]])  # hardly any depth: the arm may be in the way
+        occ = space.build_occupancy(record(), space.DrawerObservation(pts, [], 0, 0, []), unknown_blocks=False)
+        self.assertFalse(occ.trusted)
+
+
 class GlareRetryFlowTests(unittest.TestCase):
     def test_a_large_hole_makes_the_robot_look_again_from_a_turned_viewpoint_only_when_needed(self):
         xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
@@ -290,6 +330,7 @@ class GlareRetryFlowTests(unittest.TestCase):
         motion.pose_reachable = lambda pose: True
         motion.save_observation, motion.save_occupancy_image = Mock(), Mock()
         motion.wall_push, motion.pushable_labels = False, ()
+        motion.strict_depth = True  # only the strict mode treats a hole as blocked and therefore looks again
         floor = record()
         floor["observe_joints"] = [10., 20., 30., 40., 50., 60.]
         item = ItemDetection("ear_phone_case", (300., 0., 30.), 30., 30.,

@@ -538,6 +538,7 @@ class LabMotion:
     wall_push = False
     pushable_labels = PUSHABLE_LABELS
     pending_push = None
+    strict_depth = False  # True: 깊이가 없는 곳(반사)도 막힘으로 보고 시점을 바꿔 다시 본다(--strict-depth)
     push_force_n = PUSH_FORCE_LIMIT_N  # 밀기 외력 한계(--push-force)
     push_lower_mm = 0.  # 밀기 접촉 높이를 이만큼 더 낮춘다(--push-lower)
     card_holder = None  # lab_card_holder.CardHolder: 교시한 카드 꽂이 자세. None 이면 수납함 상판에 놓는 예전 동작
@@ -1192,8 +1193,8 @@ class LabMotion:
                 self.joint(f"{level}층 서랍 관측 자세", floor["observe_joints"])
                 time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
                 observation = vision.observe_drawer(self.robot, calibration, floor)
-                occupancy = space.build_occupancy(floor, observation)
-                for delta in DRAWER_REVIEW_J1_DEG:
+                occupancy = space.build_occupancy(floor, observation, unknown_blocks=self.strict_depth)
+                for delta in (DRAWER_REVIEW_J1_DEG if self.strict_depth else ()):
                     if occupancy.hole_mm2 < space.HOLE_RETRY_MM2:
                         break
                     print(f"[서랍 계획] 깊이 구멍 {occupancy.hole_mm2:.0f} mm²(반사 의심) → 시점을 J1 {delta:+g}° 돌려 다시 봅니다.", flush=True)
@@ -1202,7 +1203,7 @@ class LabMotion:
                     self.joint(f"{level}층 서랍 관측 자세(시점 {delta:+g}°)", other)
                     time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
                     observation = space.merge_observations(observation, vision.observe_drawer(self.robot, calibration, floor))
-                    occupancy = space.build_occupancy(floor, observation)
+                    occupancy = space.build_occupancy(floor, observation, unknown_blocks=self.strict_depth)
                 occupancy.push_directions = PUSH_SIDE_DIRECTIONS
                 print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
                 self.save_occupancy_image(level, floor, occupancy)
@@ -1391,6 +1392,7 @@ def run(args):
         motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
         motion.soft_grip = not args.no_soft_grip
         motion.wall_push = args.wall_push
+        motion.strict_depth = args.strict_depth
         motion.push_lower_mm = args.push_lower
         motion.push_force_n = args.push_force
         motion.pushable_labels = ITEMS if args.push_all else PUSHABLE_LABELS
@@ -1511,6 +1513,8 @@ def main():
                         help="카드 쪽으로 손끝을 더 깊이 넣는 거리. grip TCP z를 이만큼 줄인 것과 같음(기본 25)")
     parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
+    parser.add_argument("--strict-depth", action="store_true",
+                        help="서랍 안에서 깊이가 아예 없는 곳(형광등 반사 등)도 막힌 곳으로 본다(기본: 빈 곳. 측정된 높이와 탐지된 물품만 막힘)")
     parser.add_argument("--wall-push", action="store_true",
                         help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
     parser.add_argument("--push-force", type=float, default=PUSH_FORCE_LIMIT_N, metavar="N",

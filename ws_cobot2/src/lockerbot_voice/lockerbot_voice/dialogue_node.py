@@ -32,10 +32,10 @@ from lockerbot_interfaces.action import ExecuteTask
 from lockerbot_interfaces.msg import DialogueContext, OperationStatus, TabletState
 from lockerbot_interfaces.srv import StartSession, SubmitAnswer
 
-from . import answers, tts
+from . import answers, goals, tts
 from .decision import ITEMS, ONTOLOGY
 from .resources import model_dir
-from .task_mapping import Plan, plan_turn
+from .task_mapping import Plan, plan_goal
 
 FRAME_SAMPLES = 1280            # 80 ms at 16 kHz = voice_input.FRAME_BYTES / 2
 IDLE, LISTENING, TASK, ANSWERING = "IDLE", "LISTENING", "TASK", "ANSWERING"
@@ -119,6 +119,11 @@ class DialogueNode(Node):
         self.goal_handle = None
         self.spoken_events = []
         self.router = None
+        self.pipeline = None           # cascaded NLU (rules -> [explorer] -> formalizer/gpt), when used
+        self.last_trace = None
+        self.sent = None               # (utterance, goal) of the running task, for the Planning Manager retry
+        self.repairs = 0
+        self.max_repairs = p("max_repairs", 1).value
 
         self.interpret = self.load_interpreter()
         self.voice = self.load_voice()
@@ -164,10 +169,13 @@ class DialogueNode(Node):
                 self.interpreter_name = name
         pipeline = build_pipeline(name, self.router, self.openai_env or None, self.gpt_model or None,
                                   self.laya_threshold)
+        self.pipeline = pipeline
         self.token_total = {"input": 0, "output": 0, "calls": 0}
 
         def interpret(context):
-            trace = pipeline(context["transcript"], self.pending or None, self.user_item_kinds)
+            trace = pipeline(context["transcript"], self.pending or None, self.user_item_kinds,
+                             self.explore if self.world_user else None)
+            self.last_trace = trace
             tokens = trace.tokens
             if tokens["input"]:
                 self.token_total["input"] += tokens["input"]
@@ -176,7 +184,8 @@ class DialogueNode(Node):
             errors = [s["error"] for s in trace.stages if "error" in s]
             self.get_logger().info(f"해석 단계={trace.stage} GPT토큰={tokens['input']}+{tokens['output']} "
                                    f"(누적 {self.token_total}) {trace.seconds}s" + (f" 오류={errors}" if errors else ""))
-            self.publish_status("nlu", stage=trace.stage, tokens=tokens, seconds=trace.seconds)
+            self.publish_status("nlu", stage=trace.stage, tokens=tokens, seconds=trace.seconds,
+                                goal=trace.goal)
             return trace.parsed
         return interpret
 
@@ -431,6 +440,14 @@ class DialogueNode(Node):
         kinds = sorted({r["kind"] for r in rows or [] if r.get("kind") in ITEMS})
         return kinds or None
 
+    def explore(self, text):
+        """Explorer (world SPARQL, no LLM): this user's items the sentence refers to + a hint."""
+        result = self.world_query("explore", user=self.world_user, text=text, timeout=0.5)
+        if result is not None:
+            self.get_logger().info(f"Explorer: {[r['item'] for r in result.get('items', [])]} "
+                                   f"hint={result.get('hint')}")
+        return result
+
     def resolve_arrival(self, parsed):
         """'나 왔어' (ARRIVAL): off duty -> CHECK_IN, outside -> RESUME, from the world model."""
         if parsed.get("intent") != "ARRIVAL" or not self.world_user:
@@ -445,9 +462,15 @@ class DialogueNode(Node):
         context = {"transcript": text, "catalog": ITEMS, "ontology": ONTOLOGY,
                    "pending_offer": ITEMS.get(self.pending)}
         started = time.perf_counter()
-        parsed = self.resolve_arrival(self.interpret(context))
-        plan = plan_turn(parsed, self.pending)
-        self.get_logger().info(f"의도 {parsed} -> {plan.kind} {plan.task_type} "
+        self.last_trace = None
+        parsed = self.interpret(context)
+        goal = self.last_trace.goal if self.last_trace is not None else goals.from_intent(parsed, self.pending)
+        arrival = parsed.get("intent") == "ARRIVAL"
+        parsed = self.resolve_arrival(parsed)
+        if arrival and parsed.get("intent") in ("CHECK_IN", "RESUME"):
+            goal = {**goal, "macro": parsed["intent"]}
+        plan = plan_goal(goal, parsed, self.pending)
+        self.get_logger().info(f"의도 {parsed} 목표 {goals.format_goal(goal)} -> {plan.kind} {plan.task_type} "
                                f"({time.perf_counter() - started:.2f}s)")
         self.publish_status("plan", parsed=parsed, plan=plan.__dict__)
         if plan.kind == "QUERY":
@@ -455,6 +478,7 @@ class DialogueNode(Node):
             self.end_turn()
         elif plan.kind == "TASK":
             self.say(plan.reply)
+            self.repairs = 0
             self.send_task(plan, text)
         elif plan.kind in ("ASK", "PROPOSE"):
             self.tries += 1
@@ -491,9 +515,12 @@ class DialogueNode(Node):
         goal = ExecuteTask.Goal(session_id=self.session_id, task_id=f"voice-{uuid.uuid4()}",
                                 task_type=plan.task_type, utterance=utterance,
                                 include_item_ids=include, exclude_item_ids=exclude,
-                                return_access_card=plan.return_access_card, timeout=timeout)
+                                return_access_card=plan.return_access_card, timeout=timeout,
+                                goal_json=json.dumps(plan.goal, ensure_ascii=False) if plan.goal else "")
+        self.sent = (utterance, plan.goal)
         self.get_logger().info(f"ExecuteTask 전송: {goal.task_type} include={include} exclude={exclude} "
-                               f"return_access_card={goal.return_access_card} task_id={goal.task_id}")
+                               f"return_access_card={goal.return_access_card} goal={goal.goal_json or '-'} "
+                               f"task_id={goal.task_id}")
         handle = wait_future(self.task_client.send_goal_async(goal, feedback_callback=self.on_feedback),
                              self.service_timeout)
         if handle is None or not handle.accepted:
@@ -519,12 +546,47 @@ class DialogueNode(Node):
 
     def on_task_done(self, response):
         result = response.result
+        diagnosis = json.loads(result.diagnosis_json) if getattr(result, "diagnosis_json", "") else None
         self.get_logger().info(f"ExecuteTask 종료: code={result.status.code} success={result.status.success} "
-                               f"{result.status.message} unresolved={list(result.unresolved_item_ids)}")
+                               f"{result.status.message} unresolved={list(result.unresolved_item_ids)}"
+                               + (f" 진단={diagnosis}" if diagnosis else ""))
         self.publish_status("task_done", task_id=result.task_id, success=result.status.success,
-                            code=result.status.code, message=result.status.message)
+                            code=result.status.code, message=result.status.message, diagnosis=diagnosis)
         self.goal_handle = None
+        if diagnosis and not result.status.success and self.sent and self.sent[1]:
+            self.handle_diagnosis(diagnosis, result.status.message)
+            return
         self.end_turn()
+
+    def handle_diagnosis(self, diagnosis, message):
+        """Planning Manager: the goal could not be planned. Ask the Formalizer once to fix sub-goals
+        (never by dropping the user's conditions); otherwise tell the user why and listen again."""
+        utterance, goal = self.sent
+        question = message
+        if self.repairs < self.max_repairs and self.pipeline is not None:
+            self.repairs += 1
+            try:
+                fixed = self.pipeline.repair(utterance, goal, diagnosis, self.explore if self.world_user else None)
+            except Exception as error:  # noqa: BLE001 - no key / network: fall back to asking
+                self.get_logger().warn(f"목표 수정 실패: {type(error).__name__}: {error}")
+                fixed = None
+            if fixed is not None:
+                new_goal, tokens = fixed
+                self.get_logger().info(f"목표 수정({diagnosis.get('code')}): {goals.format_goal(goal)} -> "
+                                       f"{goals.format_goal(new_goal)} 토큰={tokens['input']}+{tokens['output']}")
+                plan = plan_goal(new_goal, goals.to_intent(new_goal, (self.last_trace.parsed or {}).get("item_kinds")
+                                                           if self.last_trace else None))
+                if plan.kind == "TASK" and goals.key(new_goal) != goals.key(goal) and self.start_session():
+                    self.say(plan.reply)
+                    self.send_task(plan, utterance)
+                    return
+                question = new_goal.get("question") or question
+        if not self.start_session():
+            self.end_turn()
+            return
+        # The Formalizer's question already asks something; the planner's message only states why.
+        self.say(question if question != message else f"{message}. 다시 말씀해 주시겠어요?")
+        self.listen(LISTENING)
 
     # ------------------------------------------------------------------ questions
     def on_question(self, msg):

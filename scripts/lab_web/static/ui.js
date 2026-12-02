@@ -1,0 +1,589 @@
+"use strict";
+/* LockerBot 출입 단말(/)과 관리자 HMI(/admin). 모든 값은 /api/state 로 받은 실제 상태이며, 시연 데이터는 demo.js 가 서버 시연 모드에서만 덧씌운다. */
+const $ = id => document.getElementById(id);
+const IS_ADMIN = location.pathname === "/admin";
+const SUFFIX = IS_ADMIN ? "?admin=1" : "";
+const LABEL = {in: "출근", out: "외출", off: "퇴근", na: "기록 없음"};
+const STATUS = {present: "in", away: "out", off: "off", unknown: "na"};
+const CAMERA_PHASES = ["waking", "face", "intent", "card", "card_pose", "consent"];
+const ROBOT = {starting: "준비 중", idle: "호출 대기", waking: "얼굴 확인", face: "얼굴 확인", intent: "용건 확인", card: "출입증 확인",
+  consent: "출입증 확인", card_pose: "출입증 확인", working: "작업 중", done: "작업 완료", unsupported: "호출 대기", error: "점검 필요"};
+const DRAWER = {idle: "대기", unavailable: "사용 중", opening: "여는 중", viewing: "내부 확인 중", closing: "닫는 중", fault: "점검 필요"};
+const TASK_LABEL = {CHECK_IN: "출근", RETURN: "복귀"};
+
+const ICON = {
+  mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4"/>',
+  cam: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  unlock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  inbox: '<path d="M12 3v12M7 10l5 5 5-5M4 20h16"/>',
+  scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10"/>',
+  box: '<rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4"/>',
+  robot: '<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 14h.01M15 14h.01"/>'
+};
+/* 상태 표식: 채움 = 출근, 반쪽 = 외출, 링 = 퇴근, 점선 링 = 기록 없음 (색만으로 구분하지 않는다) */
+const MARK = {
+  in: '<circle cx="8" cy="8" r="5.5" fill="currentColor"/>',
+  out: '<circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 2.5a5.5 5.5 0 0 0 0 11z" fill="currentColor"/>',
+  off: '<circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" stroke-width="1.75"/>',
+  na: '<circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.2"/>'
+};
+
+function h(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value == null || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node[key] = value;
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  return node;
+}
+function svg(viewBox, className, inner) {
+  const wrap = document.createElement("template");  // inner is one of the constants above, never data
+  wrap.innerHTML = `<svg class="${className}" viewBox="${viewBox}" aria-hidden="true">${inner}</svg>`;
+  return wrap.content.firstChild;
+}
+const ic = (name, extra = "") => svg("0 0 24 24", ("i " + extra).trim(), ICON[name]);
+const mk = status => svg("0 0 16 16", "mk", MARK[status]);
+const tone = status => h("span", {class: "tone", "data-s": status}, mk(status), LABEL[status]);
+const hm = date => String(date.getHours()).padStart(2, "0") + ":" + String(date.getMinutes()).padStart(2, "0");
+
+/* ---------------- runtime state ---------------- */
+let model = null;          // last /api/state
+let online = false;
+let demo = null;           // demo.js controller (server demo mode only)
+let mic = null, micBusy = false, micError = "", audioSending = false;
+let spokenNotice = null;
+const sigs = {};           // per-view render signatures: rebuild the DOM only when the data changed
+const changed = {};        // person id -> expiry time of the "just changed" outline
+let lastPeople = null;
+let sessionFrom = null;    // attendance status when the current visitor was recognised
+const local = {floor: null, closed: false, log: [], prev: null, note: ""};
+
+const same = (key, value) => {
+  const next = JSON.stringify(value);
+  if (sigs[key] === next) return true;
+  sigs[key] = next;
+  return false;
+};
+const personOf = (m, id) => (m.people || []).find(p => p.id === id);
+
+function steps(list, at) {
+  if (same("steps", [list, at])) return;
+  $("flow").replaceChildren(...list.map((title, i) => h("li", {class: i < at ? "done" : i === at ? "on" : "", "aria-current": i === at ? "step" : null},
+    h("span", {class: "n"}, i < at ? ic("check") : String(i + 1)), title)));
+}
+
+/* ---------------- shared pieces ---------------- */
+function badge(person, opts = {}) {
+  const status = STATUS[person.status] || "na";
+  const photo = h("div", {class: "ph"});
+  const initial = () => photo.replaceChildren(h("span", {class: "init"}, person.name.slice(0, 1)));
+  if (person.photo) {
+    const img = h("img", {alt: person.name + " 출입증 사진", src: "/portraits/" + person.id + ".jpg", width: 258, height: 344});
+    img.onerror = initial;
+    photo.append(img);
+  } else initial();
+  return h("article", {class: "badge" + (opts.mini ? " mini" : "") + (opts.changed ? " changed" : ""), "data-s": status},
+    h("span", {class: "slit"}), photo,
+    h("div", {class: "nm"}, h("b", {}, person.name)),
+    h("div", {class: "band"}, mk(status), h("span", {}, LABEL[status]), person.time ? h("time", {}, person.time) : null));
+}
+
+function renderRoster(m) {
+  const people = m.people || [];
+  const now = Date.now();
+  if (lastPeople) for (const p of people) {
+    const before = lastPeople.find(q => q.id === p.id);
+    if (before && (before.status !== p.status || before.time !== p.time)) changed[p.id] = now + 4000;
+  }
+  lastPeople = people;
+  const marked = people.filter(p => changed[p.id] > now).map(p => p.id);
+  if (!same("roster", [people, marked, m.records, m.demo])) {
+    $("roster").replaceChildren(...people.map(p => h("li", {}, badge(p, {changed: marked.includes(p.id)}))));
+    const count = {in: 0, out: 0, off: 0, na: 0};
+    people.forEach(p => count[STATUS[p.status] || "na"]++);
+    $("counts").replaceChildren(...["in", "out", "off", "na"].filter(k => k !== "na" || count.na)
+      .map(k => h("span", {"data-s": k}, mk(k), `${LABEL[k]} ${count[k]}`)));
+    const foot = $("roster-foot");
+    foot.className = "foot" + (m.demo ? " demo" : m.records === "error" ? " bad" : "");
+    foot.textContent = m.demo ? "시연용 데이터이며 실물과 연결되어 있지 않습니다"
+      : m.records === "ok" ? "출입 기록(SQLite) 기준 · 기록이 없는 사람은 ‘기록 없음’"
+      : m.records === "none" ? "출입 기록 파일이 아직 없어요" : "출입 기록을 읽지 못했어요. 상태를 확인할 수 없어요";
+  }
+  if (marked.length) setTimeout(() => render(), 4100);
+}
+
+/* ---------------- header ---------------- */
+function renderHeader(m) {
+  const phase = m.phase;
+  const chips = [];
+  if (!online) chips.push(h("span", {class: "chip off"}, "연결 끊김"));
+  chips.push(h("span", {class: "chip"}, ic("robot"), "로키 " + (ROBOT[phase] || phase)));
+  const drawer = m.drawer;
+  if (m.level && ["opening", "viewing", "closing"].includes(drawer)) chips.push(h("span", {class: "chip warn"}, ic("unlock"), `보관함 ${m.level}층 ${drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림"}`));
+  if (!same("stat", chips.map(c => c.textContent))) $("stat").replaceChildren(...chips);
+  $("warnDot").classList.toggle("on", Boolean(m.level) && ["opening", "viewing", "closing"].includes(drawer));
+  $("demo-tag").hidden = !m.demo;
+}
+
+/* ---------------- wait ---------------- */
+function renderWait(m) {
+  steps(["호출", "얼굴 확인", "용건·출입증 확인", "수납"], 0);
+  const listening = Boolean(mic) && online && m.phase === "idle";
+  const phase = m.phase;
+  $("bars").classList.toggle("idle", !listening);
+  const status = !online ? "실행 노트북과의 연결을 확인해 주세요."
+    : m.demo ? "시연 화면입니다. 아래 버튼으로 호출 이후 화면을 볼 수 있어요."
+    : phase === "error" ? "운영 프로그램을 다시 시작해 주세요."
+    : phase === "starting" ? (mic ? "로봇이 준비 중이에요. 준비되면 호출을 들어요." : "로봇이 준비 중이에요.")
+    : mic ? "호출어를 듣는 중" : micError || "마이크를 켜면 호출을 기다려요.";
+  const text = $("mic-status");
+  text.textContent = status;
+  text.className = !online || (!mic && !m.demo) ? "warn" : "";
+  const button = $("microphone");
+  button.hidden = m.demo || Boolean(mic);
+  button.disabled = micBusy || !online || phase === "error";
+
+  const rows = [["마이크", ic("mic"), mic ? "켜짐" : "꺼짐", !mic],
+    ["실행 노트북", ic("robot"), online ? "연결됨" : "끊김", !online],
+    ["로키", ic("robot"), ROBOT[phase] || phase, phase === "error"]];
+  if (m.drawer && m.drawer !== "unavailable") for (const level of [1, 2]) {
+    const state = m.drawer === "fault" ? "점검 필요" : m.level === level && ["opening", "viewing", "closing"].includes(m.drawer)
+      ? (m.drawer === "opening" ? "여는 중" : m.drawer === "closing" ? "닫는 중" : "열림") : "닫힘";
+    rows.push([`보관함 ${level}층`, ic(state === "열림" || state === "여는 중" ? "unlock" : "lock"), state, state === "점검 필요"]);
+  }
+  if (!same("devs", [rows.map(r => r.filter(x => typeof x === "string")), online])) {
+    $("devs").replaceChildren(...rows.map(([name, icon, value, warn]) => h("div", {}, h("dt", {}, name), h("dd", {class: warn ? "warn" : ""}, icon, value))));
+  }
+  const cap = $("log-cap");
+  cap.className = "cap" + (m.demo ? " demo" : "");
+  cap.textContent = m.demo ? "시연 데이터" : m.records === "ok" ? "출입 기록 기준" : "";
+  if (!same("log", [m.log, m.records])) {
+    const note = text => h("tr", {class: "none"}, h("td", {colspan: 3}, text));
+    $("logt").replaceChildren(...((m.log || []).length ? m.log.map(r => h("tr", {}, h("td", {}, r.t), h("td", {}, r.name), h("td", {}, tone(STATUS[r.status] || "na"))))
+      : [note(m.records === "none" ? "출입 기록 파일이 아직 없어요." : m.records === "error" ? "출입 기록을 읽지 못했어요. 확인할 수 없어요." : "오늘 처리한 내역이 없어요.")]));
+  }
+}
+
+/* ---------------- camera ---------------- */
+const frames = {tablet: null, drawer: null};
+function coverBoxes(img, host, boxes) {
+  const cw = host.clientWidth, ch = host.clientHeight, nw = img.naturalWidth, nh = img.naturalHeight;
+  const scale = Math.max(cw / nw, ch / nh), width = nw * scale, height = nh * scale;
+  const left = (cw - width) / 2, top = (ch - height) / 2;
+  host.replaceChildren(...boxes.map(({name, known, xyxy: [x1, y1, x2, y2]}) => {
+    const box = h("div", {class: "facebox", "data-f": known ? "ok" : "scan"},
+      h("span", {class: "tag"}, known ? ic("check") : null, known ? name : "인식 중"));
+    Object.assign(box.style, {left: left + width * x1 + "px", top: top + height * y1 + "px", width: width * (x2 - x1) + "px", height: height * (y2 - y1) + "px"});
+    return box;
+  }));
+}
+/* 이미지를 먼저 해독한 뒤 영상과 박스를 함께 바꿔 둘이 어긋나지 않게 한다. */
+function showFrame(slot, key, url, imgId, hostId, boxes, onState) {
+  const img = $(imgId);
+  if (!img) { frames[slot] = null; onState(false); return; }  // the picture element exists only while a floor is open
+  if (!key) {
+    frames[slot] = null;
+    if (!img.hidden) { img.hidden = true; img.removeAttribute("src"); }
+    if (hostId) $(hostId).replaceChildren();
+    onState(false);
+    return;
+  }
+  if (frames[slot] === key) return;
+  frames[slot] = key;
+  const next = new Image();
+  next.onload = () => {
+    if (frames[slot] !== key) return;
+    img.src = url;
+    img.hidden = false;
+    if (hostId) coverBoxes(next, $(hostId), boxes);
+    onState(true, next);
+  };
+  next.onerror = () => { if (frames[slot] === key) { frames[slot] = null; onState(false); } };
+  next.src = url;
+}
+
+function renderFeed(m) {
+  const phase = m.phase, person = personOf(m, m.user), name = person ? person.name : "";
+  const cardFlow = m.task !== "RETURN";
+  const at = {waking: 1, face: 1, intent: 2, card: 2, consent: 2, card_pose: 2}[phase];
+  steps(["호출", "얼굴 확인", "용건·출입증 확인", "수납"], at);
+  if (m.user && sessionFrom === null) sessionFrom = person ? STATUS[person.status] : "na";
+
+  // camera: stays on after the face check; face boxes only exist while the face is being checked
+  const cam = $("cam");
+  const key = m.camera ? String(m.frame) : null;
+  const url = m.demoFrame || "/api/frame?frame=" + key;
+  showFrame("tablet", key, url, "shot", "faceHost", phase === "face" ? m.boxes : [], (ok, img) => {
+    cam.dataset.has = String(ok);
+    $("camLive").hidden = !ok;
+    $("camInfo").textContent = ok && img ? `로봇 카메라 ${img.naturalWidth}×${img.naturalHeight}` : "로봇 카메라";
+  });
+  if (phase !== "face") $("faceHost").replaceChildren();
+  $("cam-empty").textContent = phase === "waking" ? "카메라를 켜는 중" : "카메라 영상 연결 중";
+  $("camCap").textContent = {waking: "카메라를 켜는 중", face: "얼굴 확인 중", intent: "얼굴 확인 완료", card: "출입증을 기다리는 중",
+    consent: "출입증 확인 완료", card_pose: "출입증을 고정하는 중"}[phase];
+  const held = $("held");
+  const showHeld = person && cardFlow && ["consent", "card_pose"].includes(phase);
+  if (!same("held", [showHeld, name, person && person.photo])) held.replaceChildren(showHeld ? badge(person, {mini: true}) : "");
+  held.classList.toggle("show", Boolean(showHeld));
+
+  const msg = {
+    waking: ["카메라를 바라봐 주세요", "카메라가 켜지고 있어요"],
+    face: ["얼굴을 확인하는 중", "잠시 그대로 계세요"],
+    intent: [`${name} 님으로 확인했습니다`, "어떤 일로 오셨는지 말씀해 주세요"],
+    card: ["출입증을 보여 주세요", "카메라 쪽으로 카드를 들어 주세요"],
+    consent: ["출입증이 일치합니다", "보관해도 될지 ‘네’ 또는 ‘아니요’로 말씀해 주세요"],
+    card_pose: ["출입증을 기울여 주세요", "카드를 로봇 방향으로 기울여 고정하고 손을 빼 주세요"]
+  }[phase];
+  $("msg").textContent = msg[0];
+  $("msgSub").textContent = msg[1];
+
+  const order = CAMERA_PHASES.indexOf(phase);
+  const row = (label, state, detail) => ({label, state, detail});
+  const rows = [row("얼굴 일치", phase === "waking" ? "wait" : phase === "face" ? "run" : "ok", phase === "waking" ? "대기" : phase === "face" ? "등록 얼굴과 비교" : name)];
+  if (order >= CAMERA_PHASES.indexOf("intent")) {
+    const spoken = m.task ? TASK_LABEL[m.task] : null;
+    rows.push(row("용건 확인", phase === "intent" && !spoken ? "run" : "ok", spoken || "말씀을 듣는 중"));
+  }
+  if (cardFlow && m.task && order >= CAMERA_PHASES.indexOf("card")) {
+    rows.push(row("출입증 일치", phase === "card" ? "run" : "ok", phase === "card" ? "카드를 읽는 중" : name));
+    if (order >= CAMERA_PHASES.indexOf("consent")) rows.push(row("보관 동의", phase === "consent" ? "run" : "ok", phase === "consent" ? "답을 듣는 중" : "동의함"));
+  }
+  if (!same("checks", rows)) {
+    $("checks").replaceChildren(...rows.map(r => h("li", {"data-c": r.state}, h("span", {class: "bx"}, ic("check")), h("span", {class: "lb"}, r.label), h("span", {class: "dt"}, r.detail))));
+  }
+
+  // speech path: show when the robot is listening, and warn when the tablet microphone is off
+  const talk = $("talk");
+  const listening = m.listening === "reply";
+  talk.hidden = !listening;
+  talk.className = "talk" + (listening && !mic && !m.demo ? " warn" : "");
+  if (!same("talk", [listening, Boolean(mic), m.demo])) {
+    talk.replaceChildren(...(listening ? [h("span", {class: "bars", "aria-hidden": "true"}, ...Array.from({length: 14}, (_, i) => h("i", {style: `--d:${(-(i * .41) % 1.8).toFixed(2)}s`}))),
+      h("span", {}, mic || m.demo ? "말씀을 듣는 중" : "마이크를 켜야 대답을 들을 수 있어요 (처음 화면의 ‘마이크 켜기’)")] : []));
+  }
+  const say = $("say");
+  say.hidden = !m.message || phase === "intent";
+  if (!same("say", m.message)) say.replaceChildren(h("small", {}, "로봇 안내"), m.message || "");
+
+  // approved list of what can be said; display only — the choice is made by voice in the real flow
+  if (phase === "intent" && !same("acts", [person && person.status, person && person.time])) {
+    const current = person ? STATUS[person.status] : "na";
+    const info = {in: "출근 또는 외출 후 복귀", out: "로봇 처리는 아직 연결 전이에요", off: "로봇 처리는 아직 연결 전이에요"};
+    $("acts").replaceChildren(...["in", "out", "off"].map(a => h("div", {class: "act static" + (current === a ? " cur" : ""), "data-s": a}, mk(a), h("b", {}, LABEL[a]),
+      h("small", {}, current === a && person && person.time ? `현재 상태 ${person.time}` : info[a]))));
+  } else if (phase !== "intent") { $("acts").replaceChildren(); sigs.acts = null; }
+  $("cancel").hidden = !m.demo;
+}
+
+/* ---------------- task ---------------- */
+const STATIONS = [
+  {n: "인수", ico: "inbox", how: "출입증을 받아 카드 꽂이에 보관", wait: "앞 단계가 끝나면 시작합니다", run: "로키가 출입증을 받는 중", done: "출입증을 보관했습니다", now: "출입증을 받는 중이에요", tip: "손을 빼고 잠시 기다려 주세요"},
+  {n: "스캔", ico: "scan", how: "트레이의 물품을 카메라로 확인", wait: "앞 단계가 끝나면 시작합니다", run: "트레이를 확인하는 중", done: "물품 확인을 마쳤습니다", now: "트레이를 확인하는 중이에요", tip: "맡길 물품은 트레이에 둔 채 기다려 주세요"},
+  {n: "수납", ico: "box", how: "물품을 서랍에 넣기", wait: "앞 단계가 끝나면 시작합니다", run: "로키가 서랍에 넣는 중", done: "수납 단계를 마쳤습니다", now: "로키가 서랍에 넣는 중이에요", tip: "다음 단계는 자동으로 이어집니다"}
+];
+function taskIndex(m) {
+  if (m.phase === "done") return 3;
+  return {badge: 0, scan: 1, store: 2, drawer_open: 2, drawer_close: 2}[m.step] ?? (m.task === "RETURN" ? 1 : 0);
+}
+function renderTask(m) {
+  const person = personOf(m, m.user);
+  if (!person) return;
+  const done = m.phase === "done", at = taskIndex(m), isReturn = m.task === "RETURN";
+  const label = TASK_LABEL[m.task] || "처리";
+  steps(["호출", "얼굴 확인", "용건·출입증 확인", "수납"], done ? 4 : 3);
+  const to = "in";
+  const from = sessionFrom;
+  const levelText = m.active_level ? m.active_level + "층 " : "";
+  const detail = {drawer_open: `${levelText}서랍을 여는 중`, drawer_close: `${levelText}서랍을 닫는 중`, store: `${levelText}서랍에 넣는 중`}[m.step];
+  const head = [done, person.name, person.photo, label, from, isReturn];
+  if (!same("thead", head)) {
+    $("thead").replaceChildren(badge(person, {mini: true}), h("div", {class: "who"}, h("h1", {}, `${person.name} 님 ${label} 처리`),
+      h("p", {}, isReturn ? "물품을 서랍에 보관합니다" : "출입증은 카드 꽂이에, 맡길 물품은 서랍에 보관합니다")),
+      h("div", {class: "chg"}, from ? [tone(from), ic("arrow")] : null, tone(to)));
+    $("cabm").replaceChildren(...[2, 1].map(f => h("div", {class: "cm-row"}, h("b", {}, f + "층"), h("div", {class: "cm-cell", id: "cm" + f}))));
+    $("stns").replaceChildren(...STATIONS.map((s, i) => h("div", {class: "stn", id: "stn" + i},
+      h("div", {class: "sh"}, ic(s.ico), h("b", {}, `${i + 1}. ${s.n}`), h("span")), h("p"), h("div", {class: "how"}, s.how), h("div", {class: "bar2"}, h("i")))));
+    sigs.stn = null;
+  }
+  const states = STATIONS.map((_, i) => isReturn && i === 0 ? "skip" : i < at ? "done" : i === at ? "run" : "wait");
+  if (!same("stn", [states, detail, m.step])) STATIONS.forEach((s, i) => {
+    const el = $("stn" + i), st = states[i];
+    el.dataset.s = st;
+    el.querySelector(".sh span").textContent = {done: "완료", run: "진행 중", wait: "대기", skip: "생략"}[st];
+    el.querySelector("p").textContent = st === "done" ? s.done : st === "run" ? (i === 2 && detail ? detail : s.run) : st === "skip" ? "복귀는 출입증을 받지 않아요" : s.wait;
+    el.querySelector(".bar2 i").className = st === "run" ? "pulse" : "";
+  });
+  if (!same("cabm", [at, m.step, m.active_level, done])) for (const f of [1, 2]) {
+    const cell = $("cm" + f), used = m.active_level === f;
+    const text = used ? (done ? "이 층에 보관했습니다" : {drawer_open: "서랍을 여는 중", store: "서랍에 넣는 중", drawer_close: "서랍을 닫는 중"}[m.step] || "작업 중") : done ? "사용 안 함" : "대기";
+    cell.textContent = text;
+    cell.className = "cm-cell" + (used ? " target" : "");
+  }
+  const track = document.querySelector(".track");
+  const slot = Math.max(0, Math.min(at, 2));
+  $("tok").style.transform = `translateX(${(((slot + .5) / 3) * track.clientWidth).toFixed(0)}px)`;
+  const now = $("now");
+  if (!same("now", [done, at, detail, m.message])) {
+    const lead = done ? "모두 마쳤습니다" : `${at + 1}/3 ${STATIONS[at].now}`;
+    // the robot's last spoken line is only current before the drawer work starts
+    const line = done ? m.message : at < 2 ? m.message : "";
+    now.replaceChildren(lead, h("small", {}, line || detail || STATIONS[at].tip));
+  }
+  if (!same("tfoot", [done, person.name, person.time, label])) {
+    $("tfoot").replaceChildren(h("div", {class: "res"}, done ? `${person.name} 님 ${label} 처리 완료` : `${label} 처리 중`,
+      h("small", {}, done ? (person.time ? `${person.time} 기록 · 잠시 뒤 처음 화면으로 돌아갑니다` : "잠시 뒤 처음 화면으로 돌아갑니다") : `${person.name} 님의 요청을 순서대로 처리합니다`)));
+  }
+}
+
+function renderNote(m) {
+  const bad = m.phase === "error";
+  steps(["호출", "얼굴 확인", "용건·출입증 확인", "수납"], bad ? 3 : 2);
+  $("v-note").className = "view" + (bad ? " bad" : "");
+  if (!same("note", [m.phase, m.message])) $("v-note").replaceChildren(
+    h("div", {class: "big"}, bad ? "작업이 중단됐어요" : "아직 연결되지 않은 업무예요"),
+    h("p", {}, m.message || (bad ? "실행 노트북에서 상태를 확인해 주세요." : "처음 화면으로 돌아갑니다.")));
+}
+
+/* ---------------- locker (관리자 HMI) ---------------- */
+const SAMPLES = {1: ["badge", "key", "case"], 2: ["badge", "balm"]};
+function drawerReason(m) {
+  if (!online) return "실행 노트북과의 연결을 확인해 주세요.";
+  if (m.drawer === "fault") return "작업이 멈췄어요. 실제 서랍과 로봇 상태를 확인해 주세요.";
+  if (m.drawer === "unavailable") return m.phase === "idle" ? "관리자 기능이 꺼져 있어요. 실행할 때 --ui-admin 을 지정하세요."
+    : m.phase === "starting" ? "로봇이 준비 중이에요." : "로봇이 작업 중이라 지금은 점검할 수 없어요.";
+  return "";
+}
+function inventoryView(m, level) {
+  const inv = m.inventory;
+  const title = h("h2", {}, `${level}층 보관 물품`, m.demo ? h("span", {class: "demo-tag"}, "시연 데이터") : null);
+  if (!inv) return h("div", {class: "inventory"}, title, h("p", {class: "inventory-empty"}, "보관 기록을 불러오는 중이에요."));
+  if (inv.state !== "ok") return h("div", {class: "inventory"}, title, h("p", {class: "inventory-bad"}, "보관 기록을 확인할 수 없어요",
+    h("small", {}, inv.reason === "none" ? "기록 파일이 아직 없어요. 빈 서랍이라는 뜻이 아니에요." : "기록을 읽는 중 오류가 났어요. 빈 서랍이라는 뜻이 아니에요.")));
+  return h("div", {class: "inventory"}, title,
+    inv.items.length ? h("ul", {}, ...inv.items.map(r => h("li", {class: "inventory-row"}, h("b", {}, r.owner), h("span", {}, r.item),
+      h("span", {class: "inventory-state" + (r.status === "unknown" ? " unknown" : "")}, r.status === "unknown" ? "위치 확인 필요" : "보관 중"))))
+      : h("p", {class: "inventory-empty"}, "기록상 보관 중인 물품이 없어요."),
+    inv.other ? h("p", {class: "inventory-note"}, `층을 알 수 없는 보관 기록 ${inv.other}건은 이 목록에 넣지 않았어요.`) : null);
+}
+function cameraView(m, level) {
+  const body = m.demo
+    ? h("div", {class: "drawer-preview", "aria-hidden": "true"}, h("div", {class: "drawer-interior"}, ...SAMPLES[level].map(k => h("i", {class: `sample ${k}-sample`}))))
+    : h("div", {class: "drawer-preview"}, h("img", {class: "live-img", id: "drawer-video", alt: `${level}층 서랍 내부 실시간 영상`, hidden: true}),
+      h("p", {class: "live-note", id: "drawer-note"}, "카메라 영상 연결 중"));
+  return h("figure", {class: "drawer-camera"}, h("figcaption", {}, `${level}층 내부 카메라`,
+    m.demo ? h("span", {}, "예시 영상") : h("span", {class: "live", id: "drawer-live", hidden: true}, h("i"), "실시간")), body);
+}
+function renderLocker(m) {
+  const drawer = m.drawer, level = m.level, active = ["opening", "viewing", "closing"].includes(drawer);
+  const idle = online && drawer === "idle";
+  if (active) { local.floor = level; local.closed = false; }
+  if (drawer === "unavailable" || drawer === "fault") { local.floor = null; local.closed = false; }  // robot busy: start over
+  // record real transitions for the small log under the steps
+  const stamp = `${drawer}:${level}`;
+  if (local.prev !== null && local.prev !== stamp) {
+    const [was, wasLevel] = local.prev.split(":");
+    const say = drawer === "viewing" ? `${level}층 열고 내부 확인`
+      : drawer === "idle" && was === "closing" ? `${wasLevel}층 닫음`
+      : drawer === "fault" ? "점검 필요: 서랍·로봇 상태 확인" : null;
+    if (say) local.log.unshift({t: hm(new Date()), text: say});
+    if (drawer === "idle" && was === "closing") local.closed = true;
+  }
+  local.prev = stamp;
+  const floor = local.floor;
+  const lstep = active ? 2 : local.closed ? 3 : floor ? 1 : 0;
+  steps(["층 선택", "열고 내부 확인", "닫기"], lstep);
+
+  const structure = [drawer, level, floor, online, local.closed, m.demo, m.phase];
+  const inv = m.inventory;
+  if (!same("locker", [structure, inv, local.log])) {
+    const bays = [2, 1].map(f => {
+      if (drawer === "viewing" && level === f) {
+        return h("div", {class: "bay sel open"}, h("div", {class: "plate"}, h("b", {}, f + "층"), h("span", {}, "열림")),
+          h("div", {class: "slots"}, h("div", {class: "drawer-detail"}, cameraView(m, f), inventoryView(m, f))));
+      }
+      const moving = active && level === f;
+      const status = moving ? (drawer === "opening" ? "여는 중" : "닫는 중") : "닫힘";
+      return h("button", {type: "button", class: "bay" + (floor === f ? " sel" : "") + (moving ? " moving" : ""), "data-act": "floor", "data-v": f,
+        disabled: !idle || null, "aria-label": `${f}층 보관함 ${status}`},
+        h("div", {class: "plate"}, h("b", {}, f + "층"), h("span", {}, status)), h("div", {class: "slots"}),
+        h("div", {class: "shutter", "aria-hidden": "true"}, ...[20, 36, 64, 80].map(top => h("i", {class: "rib", style: `top:${top}%`})),
+          h("span", {class: "st"}, ic(moving ? "unlock" : "lock"), moving ? `${f}층 서랍을 ${status}…` : "닫힘"),
+          h("small", {}, moving ? "잠시 기다려 주세요" : `${f}층 서랍이 닫혀 있습니다`), h("i", {class: "grip"})));
+    });
+    $("cab").replaceChildren(...bays);
+    frames.drawer = null;  // the picture element was rebuilt
+
+    const floorBtn = n => h("button", {type: "button", class: "btn" + (active && level === n ? " isopen" : ""), "data-act": "floor", "data-v": n,
+      "aria-pressed": String(floor === n), disabled: !idle || null}, h("b", {}, n + "층"), h("small", {}, active && level === n ? (drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림") : "닫힘"));
+    const reason = drawerReason(m);
+    const openNote = reason ? reason : drawer === "opening" ? `로봇이 ${level}층 서랍을 여는 중이에요.`
+      : drawer === "viewing" ? `${level}층 내부 영상과 보관 기록을 확인하세요.` : floor ? `${floor}층을 열어 내부를 확인하세요.` : "확인할 층을 선택하세요.";
+    const closeNote = drawer === "closing" ? `로봇이 ${level}층 서랍을 닫는 중이에요.` : local.closed ? "서랍을 닫았고 대기 자세로 돌아갔어요" : "내부를 확인한 뒤 닫아 주세요";
+    $("lp").replaceChildren(h("h1", {}, "보관함 점검"), h("div", {class: "steps3"},
+      h("div", {class: "st3 " + (lstep === 0 ? "on" : "done")}, h("h2", {}, h("span", {class: "n"}, lstep > 0 ? ic("check") : "1"), "층 선택"), h("div", {class: "fl2"}, floorBtn(1), floorBtn(2))),
+      h("div", {class: "st3 " + (lstep === 1 ? "on" : lstep > 1 ? "done" : "")}, h("h2", {}, h("span", {class: "n"}, lstep > 1 ? ic("check") : "2"), "열고 내부 확인"),
+        h("button", {type: "button", class: "btn" + (idle && floor && lstep < 2 ? " primary" : ""), "data-act": "open", disabled: !(idle && floor) || null}, ic("unlock"), floor ? floor + "층 열기" : "열기"),
+        h("p", {class: "note" + (reason ? " bad" : ""), "aria-live": "polite"}, openNote)),
+      h("div", {class: "st3 " + (lstep === 2 ? "on" : lstep > 2 ? "done" : "")}, h("h2", {}, h("span", {class: "n"}, lstep > 2 ? ic("check") : "3"), "확인 완료 · 닫기"),
+        h("button", {type: "button", class: "btn" + (drawer === "viewing" ? " primary" : ""), "data-act": "close", disabled: !(online && drawer === "viewing") || null}, ic("lock"), active ? level + "층 닫기" : "닫기"),
+        h("p", {class: "note"}, closeNote))),
+      h("ul", {class: "lock-log", "aria-label": "보관함 기록"}, ...local.log.slice(0, 3).map(r => h("li", {}, h("time", {}, r.t), r.text))));
+  }
+  // live robot camera of the opened floor, drawn where the approved mock shows the drawer picture
+  if (!m.demo) {
+    const viewing = drawer === "viewing" && m.camera;
+    showFrame("drawer", viewing ? String(m.frame) : null, "/api/frame?admin=1&frame=" + m.frame, "drawer-video", null, [], ok => {
+      const note = $("drawer-note"), live = $("drawer-live");
+      if (note) note.hidden = ok;
+      if (live) live.hidden = !ok;
+    });
+  } else frames.drawer = null;
+}
+
+async function drawerAction(action, level) {
+  local.note = "";
+  try {
+    const response = await fetch("/api/drawer", {method: "POST", body: JSON.stringify({level, action})});
+    if (!response.ok) local.log.unshift({t: hm(new Date()), text: response.status === 409 ? "지금은 서랍을 조작할 수 없어요" : "요청이 거절됐어요"});
+  } catch {
+    local.log.unshift({t: hm(new Date()), text: "실행 노트북과의 연결을 확인해 주세요"});
+  }
+  sigs.locker = null;
+  await poll();
+}
+document.addEventListener("click", event => {
+  const control = event.target.closest("[data-act]");
+  if (!control || control.disabled || !model) return;
+  const {act, v} = control.dataset;
+  if (act === "floor" && ["idle"].includes(model.drawer)) { local.floor = Number(v); local.closed = false; sigs.locker = null; render(); }
+  else if (act === "open" && local.floor) drawerAction("open", local.floor);
+  else if (act === "close" && model.level) drawerAction("close", model.level);
+});
+for (const button of document.querySelectorAll("[data-go]")) button.onclick = () => { if (location.pathname !== button.dataset.go) location.href = button.dataset.go; };
+
+/* ---------------- speech (tablet only) ---------------- */
+function speak(m) {
+  if (IS_ADMIN || m.demo || spokenNotice === m.notice) return;
+  spokenNotice = m.notice;
+  if (!m.speech) return;
+  const acknowledge = () => fetch("/api/spoken", {method: "POST", body: String(m.notice)}).catch(() => {});
+  if (!mic || !window.speechSynthesis) return acknowledge();
+  speechSynthesis.cancel();
+  const line = new SpeechSynthesisUtterance(m.speech);
+  line.lang = "ko-KR";
+  line.onend = line.onerror = acknowledge;
+  speechSynthesis.speak(line);
+}
+$("microphone").onclick = async () => {
+  if (micBusy || mic) return;
+  micBusy = true;
+  micError = "";
+  $("microphone").disabled = true;
+  let stream, context;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("태블릿 마이크는 신뢰된 HTTPS 주소에서 사용할 수 있어요.");
+    stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true}});
+    context = new AudioContext({sampleRate: 16000});
+    await context.resume();
+    if (context.sampleRate !== 16000) throw new Error("이 브라우저에서 16 kHz 마이크 처리를 시작할 수 없어요.");
+    await context.audioWorklet.addModule("/mic.js");
+    const node = new AudioWorkletNode(context, "locker-mic");
+    node.port.onmessage = async ({data}) => {
+      if (!model?.listening || audioSending || !online || window.speechSynthesis?.speaking) return;
+      audioSending = true;
+      try { await fetch("/api/audio", {method: "POST", body: data, signal: AbortSignal.timeout(1000)}); }
+      catch { /* 다음 프레임이 다시 보낸다 */ }
+      finally { audioSending = false; }
+    };
+    const mute = context.createGain();
+    mute.gain.value = 0;
+    context.createMediaStreamSource(stream).connect(node).connect(mute).connect(context.destination);
+    mic = {stream, context, node};
+    if (window.speechSynthesis) {
+      const ready = new SpeechSynthesisUtterance("로키가 호출을 기다리고 있어요.");
+      ready.lang = "ko-KR";
+      speechSynthesis.speak(ready);
+    }
+  } catch (error) {
+    stream?.getTracks().forEach(track => track.stop());
+    context?.close();
+    micError = error.message;
+  } finally {
+    micBusy = false;
+    render();
+  }
+};
+
+/* ---------------- frame ---------------- */
+function view(m) {
+  if (IS_ADMIN) return "locker";
+  if (!online) return "wait";
+  if (CAMERA_PHASES.includes(m.phase)) return "feed";
+  if (["working", "done"].includes(m.phase)) return "task";
+  if (["unsupported", "error"].includes(m.phase)) return "note";
+  return "wait";
+}
+function render() {
+  if (!model) return;
+  const m = demo && model.demo && !IS_ADMIN ? demo.apply(model) : model;
+  const which = view(m);
+  $("stage").dataset.view = which;
+  $("term").dataset.mode = IS_ADMIN ? "locker" : "flow";
+  $("seg").hidden = !IS_ADMIN;
+  if (IS_ADMIN && m.demo && !sigs.tray) {
+    sigs.tray = "demo";
+    $("tray").replaceChildren(h("span", {class: "tag"}, "데모 조작"), h("span", {class: "hint"}, "로봇에 연결되지 않은 시연입니다. 보관함은 화면 안에서만 열고 닫습니다."));
+  }
+  $("tray").hidden = !(m.demo && (demo || IS_ADMIN));
+  if (!(CAMERA_PHASES.includes(m.phase) || !online)) sessionFrom = ["working", "done"].includes(m.phase) ? sessionFrom : null;
+  renderHeader(m);
+  if (!IS_ADMIN) renderRoster(m);
+  if (which === "wait") renderWait(m);
+  else if (which === "feed") renderFeed(m);
+  else if (which === "task") renderTask(m);
+  else if (which === "note") renderNote(m);
+  else renderLocker(m);
+  if (!IS_ADMIN && which !== "feed") { showFrame("tablet", null, "", "shot", "faceHost", [], () => {}); $("cam").dataset.has = "false"; }
+}
+async function poll() {
+  try {
+    const response = await fetch("/api/state" + SUFFIX, {signal: AbortSignal.timeout(1500)});
+    if (!response.ok) throw new Error("state");
+    model = await response.json();
+    online = true;
+    speak(model);
+    if (model.demo && !IS_ADMIN && !demo) {
+      demo = (await import("/demo.js")).createDemo({h, ic, mk, render, poll: () => {}, tray: $("tray")});
+    }
+  } catch {
+    online = false;
+  }
+  render();
+}
+function fit() {
+  const term = $("term");
+  const zoom = Math.min(1, innerWidth / 1200, innerHeight / 790);
+  term.style.zoom = zoom < 1 ? String(zoom) : "";
+  term.style.width = zoom < 1 ? innerWidth / zoom + "px" : "";
+  term.style.height = zoom < 1 ? innerHeight / zoom + "px" : "";
+}
+function tick() {
+  const now = new Date();
+  $("time").textContent = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, "0")).join(":");
+  $("date").textContent = now.toLocaleDateString("ko-KR", {month: "long", day: "numeric", weekday: "short"});
+}
+$("bars").replaceChildren(...Array.from({length: 28}, (_, i) => h("i", {style: `--d:${(-(i * .41) % 1.8).toFixed(2)}s`})));
+addEventListener("resize", () => { fit(); sigs.locker = null; render(); });
+fit(); tick(); setInterval(tick, 1000);
+(async function refresh() {
+  await poll();
+  setTimeout(refresh, 240);
+})();

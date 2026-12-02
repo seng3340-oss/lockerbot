@@ -275,6 +275,8 @@ class LabVision:
         self._published = None  # (annotated frame, monotonic time) from the latest recognition step
         self._viewer_stop = threading.Event()
         self._viewer_thread = None
+        self._tablet = None
+        self._tablet_thread = None
         self._lock = threading.RLock()
         self._source = None
         self._closed = False
@@ -365,6 +367,7 @@ class LabVision:
 
     # -------------------------------------------------------------- lifecycle
     def close(self):
+        self.stop_tablet()
         self.stop_viewer()
         with self._lock:
             self._closed = True
@@ -373,6 +376,31 @@ class LabVision:
                 source.release()
 
     # ------------------------------------------------------------ live viewer
+    def start_tablet(self, panel):
+        self._tablet = panel
+        self._tablet_stop = threading.Event()
+
+        def stream():
+            while not self._tablet_stop.wait(.10):
+                source = self._source
+                if source is None:
+                    return
+                try:
+                    if self._tablet.wants_image():
+                        image = source.try_read() if not self._preview_enabled else source.latest
+                        if image is not None and time.monotonic() - source.latest_time < .4:
+                            panel.publish(image)
+                except (RuntimeError, cv2.error):
+                    continue
+
+        self._tablet_thread = threading.Thread(target=stream, daemon=True)
+        self._tablet_thread.start()
+
+    def stop_tablet(self):
+        if self._tablet_thread is not None:
+            self._tablet_stop.set()
+            self._tablet_thread.join()
+
     def start_viewer(self):
         """Open the live camera window. It stays up for the whole run: plain video while the arm moves,
         annotated with boxes/outlines/labels while a recognition step is working."""
@@ -545,6 +573,8 @@ class LabVision:
                     r for r in seen
                     if r["score"] >= min_det_score and r["bbox"][2] - r["bbox"][0] >= min_face_px
                 ]
+                if getattr(self, "_tablet", None):
+                    self._tablet.publish(image, results)
                 self._preview(image, ["FACE ID", f"faces: {len(seen)} (need exactly 1)"],
                               boxes=[(r["bbox"], f"{r['name']} {r['score']:.2f}"
                                       + ("" if r in results else " (small/low)")) for r in seen])

@@ -39,6 +39,7 @@ DRAWERS = {
     ),
 }
 WRIST_MARGIN_DEG = 8.  # v5와 같은 손목 여유
+CARD_FOLLOW_STAGE_MM = 100.  # 카드 따라가기에서 손목 특이점 때문에 경로가 거부되면 카드 앞 이만큼 물러난 점까지만 따라간다
 MAX_CARD_APPROACH_TURN_DEG = 140.  # 카드 접근 MoveJ에서 허용하는 최대 관절 회전
 CARD_FINAL_JOINT_SPEED_DEG_S = 12.  # 카드 진입·인출 관절 이동 속도
 # 서랍 중앙(교시점) 기준 칸 위치(BASE mm). X는 서랍이 열리는 방향, Y는 서랍 폭 방향. 물품 수에 따라 겹치지 않게 나눈다.
@@ -572,6 +573,13 @@ class LabMotion:
     card_user = None
     visit_card_holder_view = False
     _grip_tenths = None  # 드라이버가 기억하는 RG2 힘(0.1 N). 모르면 None
+    # 카드 따라가기(card_tracker/card_follow.py): 손에 든 카드를 servol 로 멈추지 않고 따라가 카드 앞까지 간다.
+    # 끄거나 조건이 안 맞으면(autonomous 모드 아님 등) 예전처럼 관측 자세에서 MoveJ 로 바로 간다.
+    card_follow = False
+    card_vision = None   # LabVision
+    card_calibration = None
+    card_label = None
+    card_follow_params = None
 
     def __init__(self, robot, teaching, drawer_io):
         self.robot, self.teaching, self.drawer_io = robot, teaching, drawer_io
@@ -842,6 +850,12 @@ class LabMotion:
             self.robot.gripper("o")
             self.set_grip_force(CARD_GRIP_FORCE_N)  # 카드는 검증된 최대 힘(이전 물품 파지로 낮아진 힘을 되돌린다)
         approach, grasp, retreat = self.choose_card_route(tracker, view, plan, 0.)
+        start = view
+        if self.card_follow:
+            followed = self.follow_card(tracker, view, target, plan, approach)
+            if followed is not None:
+                approach, grasp, retreat = followed
+                start, _ = tracker.tcp()
         if self.card_reach_mm:
             # grip TCP를 J6 쪽으로 card_reach_mm 짧게 잡은 것과 같다: 접근점은 그대로 두고 진입점과 들기점만 더 깊이.
             from scipy.spatial.transform import Rotation
@@ -850,7 +864,7 @@ class LabMotion:
             retreat = [*(float(v) for v in (retreat[:3] + axis * self.card_reach_mm)), *retreat[3:]]
             print(f"[집기] 손끝을 카드 쪽으로 {self.card_reach_mm:g} mm 더 깊이 넣습니다.", flush=True)
         self.robot.gripper("o")
-        tracker.move_camera_view(view, approach)
+        tracker.move_camera_view(start, approach)
         try:
             checked = tracker.check_segments(approach, (grasp, retreat, approach),
                                              deadline=time.monotonic() + 8., wrist_margin_deg=WRIST_MARGIN_DEG)
@@ -869,6 +883,69 @@ class LabMotion:
         time.sleep(1.)
         self.line(above, speed=25.)
         print("[카드] 수납함 고정 상판 위에 놓았습니다.", flush=True)
+
+    def follow_card(self, tracker, view, target, plan, approach):
+        """손에 든 카드를 servol 로 따라가 카드 앞 근처까지 간다. 반환: 멈춘 자리에서 다시 고른 (접근, 진입, 들기) 자세.
+
+        None 이면 따라가기를 쓰지 않은 것이다(모드·경로 조건) → 호출한 쪽이 예전 방식으로 간다.
+        따라가다 중단되면(카드를 놓침 등) 카드 관측 자세로 돌아가 RuntimeError.
+        카드를 정면 가운데에 들면 집기 자세가 손목 특이점(J5≈0) 근처라 손목까지 돌리는 경로가 거부된다(실측).
+        그때만 손목은 관측 자세 그대로 두고 카드 앞 100 mm 물러난 점까지 따라간 뒤, 손목은 기존 MoveJ 로 돌린다.
+        """
+        from dataclasses import replace
+
+        import numpy as np
+        import card_follow as cf
+        from track_card_v2 import PathRejected
+
+        try:
+            mode = cf.robot_mode(tracker)
+        except RuntimeError as error:
+            print(f"[카드 따라가기] 로봇 모드를 확인하지 못해 예전 방식으로 갑니다: {error}", flush=True)
+            return None
+        if mode != 1:
+            print("[카드 따라가기] autonomous 모드가 아니라 servol 이 반영되지 않습니다. 예전 방식으로 갑니다.", flush=True)
+            return None
+        params = self.card_follow_params or cf.Params()
+
+        def preflight(p):
+            if p.stage_mm > 0:
+                inward = np.asarray(target.inward, dtype=float)
+                end = cf.pose_from(np.asarray(plan.pre_grasp[:3]) - inward * p.stage_mm, cf.to_rotation(view))
+            else:
+                end = approach
+            if not tracker.check_segments(view, (end,), deadline=time.monotonic() + 8., wrist_margin_deg=WRIST_MARGIN_DEG):
+                raise PathRejected("경로 사전 검사 시간이 초과됐습니다.")
+
+        try:
+            preflight(params)
+        except PathRejected as error:
+            print(f"[카드 따라가기] 손목까지 돌리는 경로 거부({error}). 손목은 고정하고 앞까지만 따라갑니다.", flush=True)
+            params = replace(params, stage_mm=CARD_FOLLOW_STAGE_MM)
+            try:
+                preflight(params)
+            except PathRejected as error2:
+                print(f"[카드 따라가기] 이 경로도 거부({error2}). 예전 방식으로 갑니다.", flush=True)
+                return None
+
+        stream = cf.ServolStream(tracker)
+        perception = self.card_vision.follow_perception(self.card_label)
+        log = cf.RunLog(Path.home() / ".local/state/lockerbot/card_follow")
+        perception.start()
+        try:
+            result = cf.follow(stream, perception, view, target, self.card_calibration, params, cf.RealClock(), log,
+                               initial_rotation=cf.to_rotation(approach))
+        finally:
+            perception.stop()
+            log.close()
+            stream.end()
+        print(f"[카드 따라가기] {result.outcome} | 수락 {result.accepted} | 최대 못 본 시간 {result.max_lost_s:.2f}s"
+              f" | 남은 거리 {result.final_error_mm:.1f} mm | 기록 {log.path}", flush=True)
+        if result.outcome != "ARRIVED":
+            current, _ = tracker.tcp()
+            tracker.move_camera_view(current, view)
+            raise RuntimeError(f"카드를 따라가다 멈췄습니다({result.outcome}). 카드를 다시 보여 주세요.")
+        return self.choose_card_route(tracker, view, result.plan, 0.)
 
     def store_items(self, detections, level, correction, record):
         # The taught corners bound the real tray in BASE XY. Unrelated
@@ -1458,6 +1535,8 @@ def run(args):
         motion.soft_grip = not args.no_soft_grip
         motion.wall_push = not args.no_wall_push
         motion.card_holder, motion.visit_card_holder_view = holder, args.card_holder_view
+        motion.card_follow = not args.no_card_follow
+        motion.card_vision, motion.card_calibration = vision, calibration
         user = wait_for_registered_face(robot, vision, dialog, poses, args)
         display = lab_dialog.display_name(user)
         badge_class = f"{user}_card"
@@ -1505,6 +1584,7 @@ def run(args):
             # v5와 같이 YES 없이 짧은 카운트다운 뒤 새 깊이 영상으로 바로 집는다.
             vision.show_card_preview(CARD_PRESENT_SECONDS, "Tilt the card toward the robot")
             table_z = min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b"))
+            motion.card_label = label
             target = vision.card_target(robot, calibration, label,
                                         min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
             current, _ = robot.tcp()
@@ -1566,6 +1646,8 @@ def main():
     parser.add_argument("--typed-input", action="store_true", help="마이크 대신 키보드로 대답 입력")
     parser.add_argument("--card-reach-mm", type=float, default=CARD_REACH_MM, metavar="MM",
                         help="카드 쪽으로 손끝을 더 깊이 넣는 거리. grip TCP z를 이만큼 줄인 것과 같음(기본 25)")
+    parser.add_argument("--no-card-follow", action="store_true",
+                        help="카드 따라가기(servol 연속 접근)를 끄고 예전처럼 관측 자세에서 MoveJ 로 바로 집으러 간다")
     parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
     parser.add_argument("--no-wall-push", action="store_true",

@@ -56,7 +56,9 @@ def test_arrival_depends_on_world_state(world):
 def test_task_rules_from_ontology(world):
     rule = world.rows("task_rule", task="CHECK_OUT")
     assert {r["allowed"] for r in rule} == {"AT_WORK", "OUTSIDE"}
-    assert rule[0]["badge"] == "MUST_RETURN" and rule[0]["result"] == "OFF_DUTY"
+    assert rule[0]["result"] == "OFF_DUTY"
+    goals = {(g["strength"], g["goal"]) for g in world.rows("task_goals", task="CHECK_OUT")}
+    assert goals == {("require", "at_end:onTray:badge"), ("default", "at_end:onTray:*")}
     assert world.rows("task_rule", task="RETRIEVE_ITEMS")[0]["result"] is None   # attendance unchanged
 
 

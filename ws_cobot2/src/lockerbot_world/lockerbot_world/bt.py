@@ -11,6 +11,10 @@ A step that still fails after its retries fails the tree; `run_task` then reload
 plans again from the real state (max_replans), so a robot that dropped an item or found a drawer
 different from the DB continues from where it is instead of replaying the old script.
 
+Every step that succeeds is told to the world (WorldModel.apply_step), including moves the DB never
+sees (an item put aside in the temp area), so the replan and the next utterance start from the truth.
+When the goal cannot be planned, the outcome carries the structured diagnosis for the Planning Manager.
+
 Executors implement start(step) -> handle and poll(handle) -> "RUNNING" | "SUCCESS" | "FAILURE".
 MockExecutor simulates; a real executor would send ExecuteRobotStep goals.
 """
@@ -131,6 +135,7 @@ class TaskOutcome:
     executed: list = field(default_factory=list)   # executed Steps
     naive_cost: float = 0.0
     notes: list = field(default_factory=list)
+    diagnosis: dict = None                         # TaskRejected / NoPlan diagnosis when planning failed
 
 
 def run_task(world, request, executor, *, reload=None, record=None, algorithm="astar", max_replans=1,
@@ -143,6 +148,7 @@ def run_task(world, request, executor, *, reload=None, record=None, algorithm="a
     def on_event(kind, step):
         if kind == "step_done":
             outcome.executed.append(step)
+            world.apply_step(step)        # tell: the world follows the robot step by step
             if record:
                 record(step)
         events(kind, step)
@@ -151,7 +157,7 @@ def run_task(world, request, executor, *, reload=None, record=None, algorithm="a
         try:
             problem, names, notes = build_problem(world, request)
         except TaskRejected as error:
-            outcome.message = str(error)
+            outcome.message, outcome.diagnosis = str(error), error.diagnosis
             return outcome
         outcome.notes = notes
         if attempt == 0:
@@ -159,7 +165,7 @@ def run_task(world, request, executor, *, reload=None, record=None, algorithm="a
         try:
             plan = ALGORITHMS[algorithm](problem)
         except NoPlan as error:
-            outcome.message = str(error)
+            outcome.message, outcome.diagnosis = str(error), error.diagnosis
             return outcome
         outcome.plans.append((plan.algorithm, plan.summary(names), plan.cost))
         events("plan", plan)

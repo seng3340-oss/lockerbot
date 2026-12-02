@@ -82,3 +82,24 @@ def test_rejected_task_does_not_move(env):
     executor = MockExecutor()
     out = run_task(world, TaskRequest("hojin", "GO_OUT"), executor)
     assert not out.success and "OFF_DUTY" in out.message and executor.log == []
+
+
+def test_replan_after_failure_starts_from_told_state(env):
+    """RETURN_ITEM keeps failing after the earphone was moved aside: the replan must know the earphone is in
+    the temp area (only the world's tell knows, not the DB) and put it back."""
+    world, db = env
+    world.set_occlusion("soeun-earphone", "soeun-lip")
+    executor = MockExecutor(fail={("RETURN_ITEM", "soeun-lip"): 3})
+    out = run_task(world, TaskRequest("soeun", "RETRIEVE_ITEMS", include=("lip",)), executor,
+                   reload=lambda: world.load_storage(db), max_replans=1)
+    assert out.success and len(out.plans) == 2
+    second = out.plans[1][1]
+    assert not any("임시 공간으로" in s for s in second)          # not moved aside twice
+    assert any("원래 서랍에 되돌리기" in s for s in second)
+
+
+def test_goal_request_and_diagnosis(env):
+    world, _ = env
+    goal = {"route": "TASK", "macro": None, "at_end": [{"pred": "onTray", "item": "candy_can"}], "always": []}
+    out = run_task(world, TaskRequest("soeun", "RETRIEVE_ITEMS", goal=goal), MockExecutor())
+    assert not out.success and out.diagnosis == {"code": "NOT_STORED", "item": "candy_can"}

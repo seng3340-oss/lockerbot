@@ -88,11 +88,16 @@ class DialogueNode(Node):
         self.tts_engines = [e.strip() for e in p("tts_engines", "edge-tts,openai,spd-say").value.split(",")
                             if e.strip()]
         self.speak_questions = p("speak_questions", False).value
+        # Identified user (face ID / simulation). When set, the world model resolves "나 왔어" by
+        # attendance and limits the GPT item list to what this user has stored.
+        self.world_user = p("world_user", "").value
         self.id_map = dict(entry.split("=", 1) for entry in p("item_id_map", [""]).value if "=" in entry)
 
         group = ReentrantCallbackGroup()
         self.start_client = self.create_client(StartSession, "/lockerbot/start_session", callback_group=group)
         self.answer_client = self.create_client(SubmitAnswer, "/lockerbot/submit_answer", callback_group=group)
+        from lockerbot_interfaces.srv import QueryWorld
+        self.world_client = self.create_client(QueryWorld, "/lockerbot/world/query", callback_group=group)
         self.task_client = ActionClient(self, ExecuteTask, "/lockerbot/execute_task", callback_group=group)
         self.create_subscription(DialogueContext, "/lockerbot/dialogue_context", self.on_context, 10,
                                  callback_group=group)
@@ -162,7 +167,8 @@ class DialogueNode(Node):
         self.token_total = {"input": 0, "output": 0, "calls": 0}
 
         def interpret(context):
-            trace = pipeline(context["transcript"], self.pending or None)
+            items = self.user_item_kinds()
+            trace = pipeline(context["transcript"], self.pending or None, items)
             tokens = trace.tokens
             if tokens["input"]:
                 self.token_total["input"] += tokens["input"]
@@ -403,11 +409,40 @@ class DialogueNode(Node):
         self.publish_status("session_started")
         return True
 
+    def world_query(self, name, **params):
+        """Named SPARQL query on world_state_node; None when it is not running."""
+        from lockerbot_interfaces.srv import QueryWorld
+        if not self.world_client.wait_for_service(timeout_sec=0.5):
+            return None
+        response = wait_future(self.world_client.call_async(
+            QueryWorld.Request(query=name, params_json=json.dumps(params, ensure_ascii=False))), self.service_timeout)
+        if response is None or not response.status.success:
+            return None
+        return json.loads(response.result_json)
+
+    def user_item_kinds(self):
+        """Item kinds the identified user has stored (GPT enum), or None for the whole catalog."""
+        if not self.world_user:
+            return None
+        rows = self.world_query("stored_items", user=self.world_user)
+        kinds = sorted({r["kind"] for r in rows or [] if r.get("kind") in ITEMS})
+        return kinds or None
+
+    def resolve_arrival(self, parsed):
+        """'나 왔어' (ARRIVAL): off duty -> CHECK_IN, outside -> RESUME, from the world model."""
+        if parsed.get("intent") != "ARRIVAL" or not self.world_user:
+            return parsed
+        rows = self.world_query("arrival_task", user=self.world_user) or []
+        task = rows[0]["task"] if rows else None
+        intent = {"CHECK_IN": "CHECK_IN", "RETURN": "RESUME"}.get(task)
+        self.get_logger().info(f"ARRIVAL -> world({self.world_user}) -> {task or '판단 불가'}")
+        return {**parsed, "intent": intent} if intent else parsed
+
     def handle_utterance(self, text):
         context = {"transcript": text, "catalog": ITEMS, "ontology": ONTOLOGY,
                    "pending_offer": ITEMS.get(self.pending)}
         started = time.perf_counter()
-        parsed = self.interpret(context)
+        parsed = self.resolve_arrival(self.interpret(context))
         plan = plan_turn(parsed, self.pending)
         self.get_logger().info(f"의도 {parsed} -> {plan.kind} {plan.task_type} "
                                f"({time.perf_counter() - started:.2f}s)")

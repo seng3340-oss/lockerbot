@@ -24,5 +24,6 @@ setup(
     entry_points={"console_scripts": [
         f"world_state_node = {package_name}.world_state_node:main",
         f"seed_demo_db = {package_name}.demo_db:main",
+        f"sim_task_manager = {package_name}.sim_task_manager:main",
     ]},
 )

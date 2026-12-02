@@ -67,10 +67,9 @@ def test_store_goes_into_one_drawer_with_space():
 
 
 def test_impossible_goal_raises():
-    p = Problem(items={"a": D1, "b": D1, "c": D1, "d": D1}, drawers={D1: 4}, to_tray=frozenset("abcd"),
-                tray_capacity=3)
+    p = Problem(items={"a": "presented", "b": "presented"}, drawers={D1: 1}, to_store=frozenset("ab"))
     with pytest.raises(NoPlan):
-        bfs(p)
+        bfs(p)                                   # two items, one drawer slot
 
 
 # ---------------------------------------------------------------- task rules from the ontology
@@ -118,3 +117,13 @@ def test_occlusion_from_world_changes_the_plan(world):
     world.set_occlusion("soeun-earphone", "soeun-lip")
     problem, _, _ = build_problem(world, TaskRequest("soeun", "RETRIEVE_ITEMS", include=("lip",)))
     assert "TEMP_MOVE_ITEM" in [s.action for s in astar(problem).steps]
+
+
+def test_full_tray_waits_for_pickup_only_when_needed():
+    p = Problem(items={"a": D1, "b": D1, "c": D1, "d": D1}, drawers={D1: 4}, to_tray=frozenset("abcd"),
+                tray_capacity=3)
+    plan = astar(p)
+    kinds = [s.action for s in plan.steps]
+    assert kinds.count("WAIT_PICKUP") == 1 and kinds.count("RETURN_ITEM") == 4
+    small = astar(Problem(items={"a": D1}, drawers={D1: 4}, to_tray=frozenset("a")))
+    assert "WAIT_PICKUP" not in [s.action for s in small.steps]

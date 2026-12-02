@@ -123,3 +123,6 @@ lb:act_return_badge a lb:RobotAction ; lb:key "RETURN_BADGE" ; lb:operation "RET
     lb:precondition "badge in card holder, tray slot free" ; lb:effect "badge ON_TRAY" .
 lb:act_store_badge a lb:RobotAction ; lb:key "STORE_BADGE" ; lb:operation "STORE_ITEM" ; lb:durationSec 25.0 ;
     lb:precondition "badge presented and verified" ; lb:effect "badge STORED in card holder" .
+lb:act_wait_pickup a lb:RobotAction ; lb:key "WAIT_PICKUP" ; lb:operation "WAIT_PICKUP" ; lb:durationSec 12.0 ;
+    lb:precondition "items on the tray" ; lb:effect "user took the tray items (tray empty)" ;
+    rdfs:comment "Not a robot motion: tablet asks the user to take the items, perception confirms the tray is empty." .

@@ -92,6 +92,7 @@ def build_problem(world, request: TaskRequest, costs=None):
         badges |= {i for i in request.presented if i.endswith("card") or i.endswith("badge")}
 
     locations = world.rows("locations")
+    names.update({r["location"]: r["label"] for r in locations})
     drawers = {r["location"]: int(r["capacity"]) for r in locations if r["type"] == "Drawer"}
     capacity = {r["location"]: int(r["capacity"]) for r in locations}
     occludes = frozenset(pair for pair in world.runtime["occludes"] if pair[0] in items and pair[1] in items)

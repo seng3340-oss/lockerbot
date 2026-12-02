@@ -78,12 +78,12 @@ SELECT ?action ?operation ?duration WHERE {
 
     # 위치: 종류·용량·층·열림·현재 물품 수
     "locations": ("", """
-SELECT ?location ?type ?capacity ?level ?open (COUNT(?i) AS ?count) WHERE {
-  ?l lb:locationId ?location ; a ?c ; lb:capacity ?capacity . ?c rdfs:subClassOf lb:Location .
+SELECT ?location ?type ?label ?capacity ?level ?open (COUNT(?i) AS ?count) WHERE {
+  ?l lb:locationId ?location ; a ?c ; lb:capacity ?capacity ; rdfs:label ?label . ?c rdfs:subClassOf lb:Location .
   BIND(STRAFTER(STR(?c), "#") AS ?type)
   OPTIONAL { ?l lb:level ?level } OPTIONAL { ?l lb:isOpen ?open }
   OPTIONAL { ?i lb:storedAt ?l ; lb:status ?st . FILTER(?st IN ("STORED", "ON_TRAY")) }
-} GROUP BY ?location ?type ?capacity ?level ?open ORDER BY ?location"""),
+} GROUP BY ?location ?type ?label ?capacity ?level ?open ORDER BY ?location"""),
 }
 
 

@@ -62,7 +62,6 @@ PUSHER_WALL_MARGIN_MM = 3.
 PUSH_AREA_SLACK = 1.2  # free area must exceed the new item's outline area by this factor before a push is considered
 PUSH_DIRECTIONS = ((1., 0.), (-1., 0.), (0., 1.), (0., -1.))
 SPECK_AREA_MM2 = 150.  # a tall patch smaller than this is depth noise, not an object
-HOLE_RETRY_MM2 = 400.  # depth holes larger than this (in total) are worth another look from a different angle
 OFF_AXIS_PENALTY_MM = 10.  # prefer outlines parallel to the drawer walls (tighter packing)
 PACK_Y_WEIGHT = 0.35  # fill along the back wall first, then the next row
 MAX_ACCEPT_CHECKS = 40
@@ -253,16 +252,6 @@ class DrawerObservation:
     pixel_count: int = 0
     unprojected: int = 0  # segmented items whose outline could not be projected (treated as untrusted)
     item_labels: list = field(default_factory=list)  # class name for each polygon in item_polygons
-
-
-def merge_observations(first, second):
-    """Depth points of two looks from different viewpoints (a glare hole in one is usually filled by the other).
-
-    Items (outlines, labels) come from the first look; the second only adds depth.
-    """
-    points = np.vstack((np.asarray(first.points, dtype=float).reshape(-1, 3), np.asarray(second.points, dtype=float).reshape(-1, 3)))
-    return DrawerObservation(points, first.item_polygons, first.pixel_count + second.pixel_count, first.unprojected,
-                             first.item_labels)
 
 
 @dataclass

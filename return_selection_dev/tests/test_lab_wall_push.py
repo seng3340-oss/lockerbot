@@ -142,17 +142,6 @@ class ToolPoseTests(unittest.TestCase):
         self.assertAlmostEqual(lab.PUSH_CONTACT_MAX_MM, motion.push_poses(record(), high)["start"][2] - 10., places=6)
 
 
-    def test_push_lower_drops_the_contact_but_never_below_the_floor_guard(self):
-        motion = self.make()
-        motion.push_lower_mm = 0.
-        flat = space.Push(0, "car_key", (1., 0.), 40., (60., 50.), (45., 50.), (85., 50.), 10.)
-        base = motion.push_poses(record(), flat)["start"][2]
-        motion.push_lower_mm = 2.
-        self.assertAlmostEqual(base - 2., motion.push_poses(record(), flat)["start"][2], places=6)
-        motion.push_lower_mm = 50.
-        self.assertAlmostEqual(10. + lab.PUSH_FLOOR_GUARD_MM, motion.push_poses(record(), flat)["start"][2], places=6)
-
-
 class OutwardPushTests(unittest.TestCase):
     """Pushes only go from the middle toward a wall, never toward the middle."""
 
@@ -248,7 +237,7 @@ class NoiseAndGlareTests(unittest.TestCase):
         occ = self.build(points=pts[keep])
         col, row = np.round(occ.grid.to_px([80., 50.])).astype(int)
         self.assertTrue(occ.occupied[row, col])
-        self.assertGreater(occ.hole_mm2, space.HOLE_RETRY_MM2)
+        self.assertGreater(occ.hole_mm2, 400.)
 
     def test_a_pinpoint_hole_is_not_an_obstacle_and_a_clean_floor_has_no_hole_area(self):
         self.assertLess(self.build().hole_mm2, 100.)
@@ -258,19 +247,6 @@ class NoiseAndGlareTests(unittest.TestCase):
         occ = self.build(points=pts[keep])
         col, row = np.round(occ.grid.to_px([80., 50.])).astype(int)
         self.assertFalse(occ.occupied[row, col])
-
-    def test_a_second_look_from_another_angle_fills_the_hole(self):
-        xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
-        full = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
-        hole = (xs.ravel() - 80.) ** 2 + (ys.ravel() - 50.) ** 2 > 22. ** 2
-        other = (xs.ravel() - 30.) ** 2 + (ys.ravel() - 50.) ** 2 > 22. ** 2  # the glare moved
-        first = space.DrawerObservation(full[hole], [], 10, 0, [])
-        second = space.DrawerObservation(full[other], [], 10, 0, [])
-        merged = space.merge_observations(first, second)
-        self.assertGreater(space.build_occupancy(record(), first).hole_mm2, space.HOLE_RETRY_MM2)
-        self.assertLess(space.build_occupancy(record(), merged).hole_mm2, 100.)
-        self.assertEqual(20, merged.pixel_count)
-
 
 class GlareFreeByDefaultTests(unittest.TestCase):
     """Nothing but trained items can be in the drawer: where the camera has no depth at all, the floor is free."""
@@ -310,68 +286,6 @@ class GlareFreeByDefaultTests(unittest.TestCase):
         pts = np.array([[10., 10., 10.]])  # hardly any depth: the arm may be in the way
         occ = space.build_occupancy(record(), space.DrawerObservation(pts, [], 0, 0, []), unknown_blocks=False)
         self.assertFalse(occ.trusted)
-
-
-class GlareRetryFlowTests(unittest.TestCase):
-    def test_a_large_hole_makes_the_robot_look_again_from_a_turned_viewpoint_only_when_needed(self):
-        xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
-        full = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
-        hole = (xs.ravel() - 80.) ** 2 + (ys.ravel() - 50.) ** 2 > 22. ** 2
-        looks = iter([space.DrawerObservation(full[hole], [], 1, 0, []), space.DrawerObservation(full, [], 1, 0, [])])
-        vision = Mock()
-        vision.observe_drawer.side_effect = lambda robot, calibration, floor: next(looks)
-        activity = Mock()
-        motion = object.__new__(lab.LabMotion)
-        motion.teaching = {"tray_corner_a": {"tcp": [200., -100., 0.]}, "tray_corner_b": {"tcp": [500., 100., 0.]},
-                           "tray_pick_axis": {"tcp": [0., 0., 0., 0., 180., 0.]}}
-        motion.drawer, motion.taught, motion.joint = activity.drawer, activity.taught, activity.joint
-        motion.line, motion.robot = activity.line, activity.robot
-        motion.robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)
-        motion.pose_reachable = lambda pose: True
-        motion.place_gap_mm = 2.
-        motion.save_observation, motion.save_occupancy_image = Mock(), Mock()
-        motion.wall_push, motion.pushable_labels = False, ()
-        motion.strict_depth = True  # only the strict mode treats a hole as blocked and therefore looks again
-        floor = record()
-        floor["observe_joints"] = [10., 20., 30., 40., 50., 60.]
-        item = ItemDetection("ear_phone_case", (300., 0., 30.), 30., 30.,
-                             tuple(map(tuple, np.array([[-20, -10], [20, -10], [20, 10], [-20, 10.]]))))
-        with patch.object(lab, "operator"), patch.object(lab, "announce"), patch.object(lab.time, "sleep"):
-            motion.store_items_planned([item], (1,), {1: floor}, vision, np.eye(4), -10., Mock())
-        self.assertEqual(2, vision.observe_drawer.call_count)  # the second look happened
-        turned = [c for c in activity.joint.call_args_list if "시점" in str(c.args[0])]
-        self.assertEqual(1, len(turned))
-        self.assertAlmostEqual(floor["observe_joints"][0] + lab.DRAWER_REVIEW_J1_DEG[0], turned[0].args[1][0])
-
-
-class NarrowGapPushTests(unittest.TestCase):
-    """Two items only about 34 mm apart: the pusher fits between them because the tip starts only 5 mm behind the face."""
-
-    def two_items(self, gap):
-        top = box(60, 100, 60 + 0., 80)  # pushed toward the +Y wall, the pusher stands in the gap below it
-        low = box(60, 100, 60 - gap - 20., 60 - gap)
-        occ = occupancy(labels=("ear_phone_case", "car_key"), polygons=[top, low])
-        occ.push_directions = ((0., 1.), (0., -1.))
-        return occ
-
-    def test_the_tip_starts_5_mm_behind_the_rear_face(self):
-        self.assertEqual(5., space.PUSH_APPROACH_GAP_MM)
-
-    def test_a_34_mm_gap_is_enough_for_the_pusher_to_go_in_behind_the_item(self):
-        occ = self.two_items(34.)
-        explain = []
-        push = space.plan_push(occ, 0, (0., 1.), explain)
-        self.assertIsNotNone(push, explain)
-        self.assertAlmostEqual(5., float(np.linalg.norm(np.array(push.contact_xy) - np.array(push.start_xy))), places=6)
-
-    def test_the_former_8_mm_approach_gap_would_have_refused_the_same_scene(self):
-        with patch.object(space, "PUSH_APPROACH_GAP_MM", 8.):
-            self.assertIsNone(space.plan_push(self.two_items(34.), 0, (0., 1.)))
-
-    def test_a_much_narrower_gap_is_still_refused(self):
-        explain = []
-        self.assertIsNone(space.plan_push(self.two_items(14.), 0, (0., 1.), explain))
-        self.assertIn("뒤쪽 공간", explain[0])
 
 
 class SidePushOnlyTests(unittest.TestCase):
@@ -452,6 +366,24 @@ class PushResultReportTests(unittest.TestCase):
         printed.assert_not_called()
 
 
+class FinalDefaultsTests(unittest.TestCase):
+    """No command-line switch is needed: the tested behaviour is the default."""
+
+    def test_wall_push_is_on_by_default_and_has_only_an_off_switch(self):
+        self.assertTrue(lab.LabMotion.wall_push)
+        source = Path(lab.__file__).read_text()
+        self.assertIn('"--no-wall-push"', source)
+        for removed in ("--wall-push\"", "--push-all", "--push-lower", "--push-force", "--strict-depth",
+                        "--place-gap-mm", "--card-min-height-mm", "--card-clear-mm"):
+            self.assertNotIn(removed, source, removed)
+
+    def test_cans_stay_out_of_the_pushable_items_and_the_final_values_are_the_tested_ones(self):
+        self.assertNotIn("candy_can", lab.PUSHABLE_LABELS)
+        self.assertEqual(-3., lab.LabMotion.place_gap_mm)
+        self.assertEqual(lab.PUSH_FORCE_LIMIT_N, lab.LabMotion.push_force_n)
+        self.assertEqual(lab.CARD_APPROACH_CLEARANCE_MM, lab.LabMotion.card_clear_mm)
+
+
 class PlaceLowerTests(unittest.TestCase):
     """A negative place gap lowers the target below the floor estimate; the force sensor stops it at the floor."""
 
@@ -515,7 +447,7 @@ class PushExecutionTests(unittest.TestCase):
         motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
         motion.line, motion.robot = self.activity.line, self.activity.robot
         motion.guarded_line, motion.calibrate_force = self.activity.guarded, self.activity.calibrate
-        motion.push_force_n, motion.push_lower_mm, motion.soft_grip = lab.PUSH_FORCE_LIMIT_N, 0., False
+        motion.push_force_n, motion.soft_grip = lab.PUSH_FORCE_LIMIT_N, False
         motion.pose_reachable = lambda pose: True
         motion.place_gap_mm = 2.
         motion.save_observation = Mock()

@@ -80,6 +80,59 @@ class CardHeightRuleTests(unittest.TestCase):
         self.assertLess(text.count("CARD TOO LOW"), 5)  # reported once per cause, not once per frame
 
 
+class DrawerChainTests(unittest.TestCase):
+    """The real drawer(): no Safe Point between closing one drawer and opening the other."""
+
+    def make(self):
+        self.moves = []
+        motion = object.__new__(lab.LabMotion)
+        motion.joint = lambda label, target: self.moves.append(label)
+        motion.line = lambda target, **k: self.moves.append("line")
+        motion.pulse = lambda pin: self.moves.append(f"pulse{pin}")
+        motion.robot = Mock()
+        motion.robot.tcp.return_value = ([100., 0., 100., 0., 180., 0.], 0)
+        return motion
+
+    def run_drawer(self, motion, *args, **kwargs):
+        with patch.object(lab, "operator"):
+            motion.drawer(*args, **kwargs)
+
+    def count(self):
+        return self.moves.count("서랍 Safe Point")
+
+    def test_a_single_drawer_still_goes_in_and_out_through_the_safe_point(self):
+        motion = self.make()
+        self.run_drawer(motion, 2, True)
+        self.assertEqual("서랍 Safe Point", self.moves[0])
+        self.assertEqual("서랍 Safe Point", self.moves[-1])
+        self.assertEqual(2, self.count())
+
+    def test_closing_one_drawer_and_opening_the_other_skips_the_safe_point_between_them(self):
+        motion = self.make()
+        self.run_drawer(motion, 2, False, chain_next=True)
+        first = list(self.moves)
+        self.assertNotEqual("서랍 Safe Point", first[-1])  # left from the handle, not via Safe
+        self.run_drawer(motion, 1, True)
+        second = self.moves[len(first):]
+        self.assertNotEqual("서랍 Safe Point", second[0])  # goes straight to the other handle
+        self.assertEqual("서랍 Safe Point", second[-1])  # and leaves the last drawer the normal way
+        self.assertEqual(2, self.count())  # one Safe at the start of the first, one at the end of the last
+
+    def test_the_skip_applies_only_to_the_very_next_drawer(self):
+        motion = self.make()
+        self.run_drawer(motion, 2, False, chain_next=True)
+        self.run_drawer(motion, 1, True)
+        before = self.count()
+        self.run_drawer(motion, 1, False)
+        self.assertEqual(before + 2, self.count())  # a later, unrelated drawer uses the Safe Point again
+
+    def test_it_works_the_same_in_the_other_direction_level_1_then_level_2(self):
+        motion = self.make()
+        self.run_drawer(motion, 1, False, chain_next=True)
+        self.run_drawer(motion, 2, True)
+        self.assertEqual(2, self.count())
+
+
 class DrawerViewReviewTests(unittest.TestCase):
     def setUp(self):
         self.robot = Mock()
@@ -224,11 +277,13 @@ class PlannedStoreTests(unittest.TestCase):
         free = space.DrawerObservation(floor_points(), [])
         self.run_store([item("car_key")], {2: full, 1: free})
         calls = self.activity.mock_calls
+        close_2 = call.drawer(2, False, chain_next=True)  # level 1 opens right after: no Safe Point in between
         self.assertIn(call.drawer(2, True), calls)
-        self.assertIn(call.drawer(2, False), calls)
+        self.assertIn(close_2, calls)
         self.assertIn(call.drawer(1, True), calls)
+        self.assertIn(call.drawer(1, False), calls)  # the last drawer closes the normal way (via the Safe Point)
         self.activity.record.assert_called_once_with("car_key", "BELONGING", "drawer:main:level:1")
-        self.assertLess(calls.index(call.drawer(2, False)), calls.index(call.drawer(1, True)))
+        self.assertLess(calls.index(close_2), calls.index(call.drawer(1, True)))
 
     def test_nothing_is_lifted_when_no_level_has_room(self):
         wall = np.array([[x, y, 10. + 40.] for x in np.arange(-5, 205, 1.5) for y in np.arange(-5, 155, 1.5)])
@@ -236,7 +291,8 @@ class PlannedStoreTests(unittest.TestCase):
         self.run_store([item("car_key")], {2: full, 1: full})
         self.activity.robot.gripper.assert_not_called()
         self.activity.record.assert_not_called()
-        self.assertEqual(2, [c for c in self.activity.mock_calls if c == call.drawer(2, False) or c == call.drawer(1, False)].__len__())
+        closes = [c for c in self.activity.mock_calls if c in (call.drawer(2, False, chain_next=True), call.drawer(1, False))]
+        self.assertEqual([call.drawer(2, False, chain_next=True), call.drawer(1, False)], closes)
 
     def test_an_untrusted_observation_is_never_a_reason_to_place(self):
         blind = space.DrawerObservation(floor_points()[:100], [])

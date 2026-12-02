@@ -673,7 +673,7 @@ class LabVision:
                     edge_z = float(target.edge[2])
                     if not math.isfinite(edge_z) or edge_z < min_edge_z_mm:
                         status = (f"CARD TOO LOW (grasp edge {edge_z:.0f} mm above BASE 0; needs {min_edge_z_mm:.0f} mm: "
-                                  f"hold it higher or lower --card-min-height-mm)")
+                                  f"hold it higher)")
                         target = None
                 if overlay is not None:
                     self._preview(overlay, [f"grasp point: {status}", f"stable frames {streak}/{confirm_frames}",

@@ -85,7 +85,7 @@ CARD_APPROACH_CLEARANCE_MM = 50.  # 꽂이로 갈 때 놓기 전 자세보다 �
 CARD_APPROACH_SPEED_MM_S = 30.
 CARD_RELEASE_OPENING = 450  # 0.1 mm 단위(45 mm). 카드 두께보다 충분히 열되 옆 꽂이에는 닿지 않게
 CARD_RELEASE_SETTLE_SECONDS = 0.8
-# 벽 밀기(--wall-push): 닫은 그리퍼를 미는 방향으로 기울여 '살짝' 옆에서 천천히 민다
+# 벽 밀기(기본 켜짐, 끄려면 --no-wall-push): 닫은 그리퍼를 미는 방향으로 기울여 '살짝' 옆에서 천천히 민다
 PUSH_TILT_DEG = 20.  # 툴 Z를 미는 방향으로 기울이는 각도
 PUSH_SPEED_MM_S = 8.
 PUSH_STROKE_MM = 15.  # 한 번에 이 거리씩 끊어서 밀고, 저항이 있으면 멈춘다
@@ -93,18 +93,16 @@ PUSH_CLEAR_Z_MM = 40.  # 접근·후퇴 높이
 PUSH_CONTACT_FRACTION = 0.3  # 물품 높이의 이 비율 높이에서 민다(무게중심 아래, 이전 0.4 는 닿지 않았음)
 PUSH_CONTACT_MIN_MM = 5.  # 물품 집기가 내려가는 가장 낮은 손끝 높이(6 mm)와 비슷하게
 PUSH_CONTACT_MAX_MM = 18.
-PUSH_FLOOR_GUARD_MM = 3.  # --push-lower 로 더 내려도 서랍 바닥 위 이 높이 아래로는 가지 않는다
 PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 DRAWER_ZONE_MARGIN_MM = 40.  # 서랍 바닥 영역에서 이만큼 바깥까지, 바닥 위 DRAWER_ZONE_MIN_Z_MM 이상이면 '서랍 위 작업 구역'
 DRAWER_ZONE_MIN_Z_MM = 30.
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
 PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
 MAX_PUSHES_PER_LEVEL = 3
-PUSHABLE_LABELS = ("car_key", "ear_phone_case", "lip_balm")  # 캔은 굴러가거나 쓰러질 수 있어 제외(--push-all 로 해제)
+PUSHABLE_LABELS = ("car_key", "ear_phone_case", "lip_balm")  # 캔은 굴러가거나 쓰러질 수 있어 제외
 PUSH_SIDE_DIRECTIONS = ((0., 1.), (0., -1.))  # 서랍은 BASE X 방향으로 열리므로(drawer(): ±155 mm) 밀기는 옆(±Y)으로만. X 로 밀면 그리퍼가 서랍에 닿는다
 PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
 DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
-DRAWER_REVIEW_J1_DEG = (8., -8.)  # 깊이 구멍(형광등 반사 등)이 클 때 J1 을 이만큼 돌려 다시 본다(구멍은 시점이 바뀌면 옮겨 간다)
 
 
 def configure_imports():
@@ -561,13 +559,12 @@ class LabMotion:
     card_clear_mm = CARD_APPROACH_CLEARANCE_MM
     card_entry = "movej"
     soft_grip = True
-    wall_push = False
+    wall_push = True  # 서랍에 자리가 모자라면 밀 수 있는 물품을 벽 쪽으로 밀어 자리를 만든다(끄려면 --no-wall-push)
     pushable_labels = PUSHABLE_LABELS
     pending_push = None
-    place_gap_mm = PLACE_GAP_MM  # 놓을 때 물품 바닥과 서랍 바닥 사이 간격(--place-gap-mm)
-    strict_depth = False  # True: 깊이가 없는 곳(반사)도 막힘으로 보고 시점을 바꿔 다시 본다(--strict-depth)
-    push_force_n = PUSH_FORCE_LIMIT_N  # 밀기 외력 한계(--push-force)
-    push_lower_mm = 0.  # 밀기 접촉 높이를 이만큼 더 낮춘다(--push-lower)
+    place_gap_mm = PLACE_GAP_MM  # 놓을 때 목표 높이(물품 바닥 기준). 음수면 외력으로 바닥 접촉을 감지해 멈춘다
+    push_force_n = PUSH_FORCE_LIMIT_N  # 밀기 외력 한계
+    _chained = False  # 직전 drawer() 가 Safe Point 없이 끝났다(다음 서랍으로 바로 이어짐)
     card_holder = None  # lab_card_holder.CardHolder: 교시한 카드 꽂이 자세. None 이면 수납함 상판에 놓는 예전 동작
     card_user = None
     visit_card_holder_view = False
@@ -654,9 +651,14 @@ class LabMotion:
             self.robot.request("drawer_out", index=pin, value=0)
         time.sleep(1.)
 
-    def drawer(self, level, opening):
+    def drawer(self, level, opening, *, chain_next=False):
+        """Open or close one drawer. Between two drawers (close one, open the other) the arm goes straight from one
+        handle to the other: `chain_next` skips the Safe Point at the end, and the following call skips the one at the
+        start. Coming from anywhere else the Safe Point is still the way in and out."""
         closed_grasp, open_grasp, lift = DRAWERS[level]
-        self.joint("서랍 Safe Point", SAFE)
+        chained, self._chained = self._chained, False
+        if not chained:
+            self.joint("서랍 Safe Point", SAFE)
         self.joint("서랍 손잡이 교시 자세", closed_grasp if opening else open_grasp)
         self.pulse(1)
         operator(f"{level}층 손잡이가 확실히 파지됐고 이동 경로가 비어 있습니다.")
@@ -666,7 +668,10 @@ class LabMotion:
         delta = 155. if opening else -155.
         self.line([start[0] + delta, *start[1:]])
         self.pulse(2)
-        self.joint("서랍 Safe Point", SAFE)
+        if chain_next:
+            self._chained = True  # the next drawer() starts from here
+        else:
+            self.joint("서랍 Safe Point", SAFE)
 
     def choose_card_route(self, tracker, view, plan, correction):
         """과회전·테이블 접촉 없는 카드 접근 자세를 고른다. 이동 명령은 보내지 않는다.
@@ -1030,8 +1035,6 @@ class LabMotion:
         angles = (lean * base).as_euler("ZYZ", degrees=True).tolist()
         contact_height = space.contact_height_mm(push.height_mm)
 
-        contact_height = max(contact_height - self.push_lower_mm, PUSH_FLOOR_GUARD_MM)
-
         def pose(xy, lift=0.):
             return [float(xy[0]), float(xy[1]), plane[0] * xy[0] + plane[1] * xy[1] + plane[2] + contact_height + lift, *angles]
         return {"hover": pose(push.start_xy, PUSH_CLEAR_Z_MM), "start": pose(push.start_xy), "end": pose(push.end_xy),
@@ -1175,7 +1178,7 @@ class LabMotion:
         self.line([*current[:2], current[2] + PUSH_CLEAR_Z_MM, *current[3:]], speed=30.)
         self.robot.gripper("o")
         print(f"[밀기] 최대 외력 수평 {monitor.peak_xy:.1f} N · 수직 {monitor.peak_z:.1f} N"
-              + ("" if monitor.touched else " — 접촉이 감지되지 않았습니다(물품 위로 지나갔을 수 있음, 안 밀렸다면 --push-lower 로 더 낮추세요)."),
+              + ("" if monitor.touched else " — 접촉이 감지되지 않았습니다(물품 위로 지나갔을 수 있음. 접촉 높이는 PUSH_CONTACT_* 상수)."),
               flush=True)
         return True
 
@@ -1255,17 +1258,8 @@ class LabMotion:
                 self.joint(f"{level}층 서랍 관측 자세", floor["observe_joints"])
                 time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
                 observation = vision.observe_drawer(self.robot, calibration, floor)
-                occupancy = space.build_occupancy(floor, observation, unknown_blocks=self.strict_depth)
-                for delta in (DRAWER_REVIEW_J1_DEG if self.strict_depth else ()):
-                    if occupancy.hole_mm2 < space.HOLE_RETRY_MM2:
-                        break
-                    print(f"[서랍 계획] 깊이 구멍 {occupancy.hole_mm2:.0f} mm²(반사 의심) → 시점을 J1 {delta:+g}° 돌려 다시 봅니다.", flush=True)
-                    other = list(floor["observe_joints"])
-                    other[0] += delta
-                    self.joint(f"{level}층 서랍 관측 자세(시점 {delta:+g}°)", other)
-                    time.sleep(DRAWER_OBSERVE_SETTLE_SECONDS)
-                    observation = space.merge_observations(observation, vision.observe_drawer(self.robot, calibration, floor))
-                    occupancy = space.build_occupancy(floor, observation, unknown_blocks=self.strict_depth)
+                # 서랍에는 학습된 물품만 들어간다: 깊이가 없는 곳(반사)은 빈 곳, 막힘은 측정된 높이와 탐지 윤곽뿐
+                occupancy = space.build_occupancy(floor, observation, unknown_blocks=False)
                 occupancy.push_directions = PUSH_SIDE_DIRECTIONS
                 print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
                 self.save_occupancy_image(level, floor, occupancy)
@@ -1364,10 +1358,14 @@ class LabMotion:
                 todo = [pick for pick in current_picks if not any(pick is done for done in placed_here)]
                 if not pushed:
                     break
-            self.drawer(level, False)
+            leftover = [pick for pick in remaining if not any(pick is done for done in placed_here)]
+            if leftover and level != level_order[-1]:  # the next level's drawer opens right after this one closes
+                self.drawer(level, False, chain_next=True)
+            else:
+                self.drawer(level, False)
             for pick in placed_here:
                 record(pick["label"], "BELONGING", f"drawer:main:level:{level}")
-            remaining = [pick for pick in remaining if not any(pick is done for done in placed_here)]
+            remaining = leftover
         if remaining:
             labels = [pick["label"] for pick in remaining]
             print(f"[서랍 계획] 두 층 모두 적합한 자리를 찾지 못해 집지 않은 물품: {labels}", flush=True)
@@ -1455,14 +1453,8 @@ def run(args):
         motion = LabMotion(robot, teaching, args.drawer_io)
         motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
         motion.soft_grip = not args.no_soft_grip
-        motion.wall_push = args.wall_push
-        motion.place_gap_mm = args.place_gap_mm
-        motion.strict_depth = args.strict_depth
-        motion.push_lower_mm = args.push_lower
-        motion.push_force_n = args.push_force
-        motion.pushable_labels = ITEMS if args.push_all else PUSHABLE_LABELS
+        motion.wall_push = not args.no_wall_push
         motion.card_holder, motion.visit_card_holder_view = holder, args.card_holder_view
-        motion.card_clear_mm = args.card_clear_mm
         user = wait_for_registered_face(robot, vision, dialog, poses, args)
         display = lab_dialog.display_name(user)
         badge_class = f"{user}_card"
@@ -1511,7 +1503,7 @@ def run(args):
             vision.show_card_preview(CARD_PRESENT_SECONDS, "Tilt the card toward the robot")
             table_z = min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b"))
             target = vision.card_target(robot, calibration, label,
-                                        min_edge_z_mm=table_z + args.card_min_height_mm)
+                                        min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
             current, _ = robot.tcp()
             motion.store_badge(robot, current, target, args.contact_z)
             record_store(storage, user, badge_class, "ACCESS_CARD",
@@ -1573,22 +1565,8 @@ def main():
                         help="카드 쪽으로 손끝을 더 깊이 넣는 거리. grip TCP z를 이만큼 줄인 것과 같음(기본 25)")
     parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
-    parser.add_argument("--strict-depth", action="store_true",
-                        help="서랍 안에서 깊이가 아예 없는 곳(형광등 반사 등)도 막힌 곳으로 본다(기본: 빈 곳. 측정된 높이와 탐지된 물품만 막힘)")
-    parser.add_argument("--place-gap-mm", type=float, default=PLACE_GAP_MM, metavar="MM",
-                        help="서랍에 놓을 때 목표 높이(물품 바닥 기준, 기본 -3 = 바닥 위 2 mm 에서 5 mm 낮춤). 음수는 외력으로 바닥 접촉을 감지해 멈춘다(-8~10)")
-    parser.add_argument("--wall-push", action="store_true",
-                        help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
-    parser.add_argument("--push-force", type=float, default=PUSH_FORCE_LIMIT_N, metavar="N",
-                        help="--wall-push 중 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춤(기본 10 N, 수직은 70%%)")
-    parser.add_argument("--push-lower", type=float, default=0., metavar="MM",
-                        help="--wall-push 접촉 높이를 MM 만큼 더 낮춘다(기본 0, 안 닿으면 2~4 씩 늘려 보기)")
-    parser.add_argument("--push-all", action="store_true",
-                        help="--wall-push 에서 캔·립밤 같은 굴러가거나 쓰러질 수 있는 물품도 밀기 허용")
-    parser.add_argument("--card-min-height-mm", type=float, default=CARD_MIN_HEIGHT_ABOVE_TABLE_MM, metavar="MM",
-                        help="카드 집을 변이 테이블 위 이 높이 이상이어야 집기점으로 받아들임(기본 20, 10~60). 카드를 덜 높이 들게 하려면 낮춘다")
-    parser.add_argument("--card-clear-mm", type=float, default=CARD_APPROACH_CLEARANCE_MM, metavar="MM",
-                        help="카드를 꽂이에 꽂으러 갈 때 놓기 전 자세보다 이만큼 높은 곳을 거쳐 접근(기본 50, 0~120)")
+    parser.add_argument("--no-wall-push", action="store_true",
+                        help="서랍에 자리가 모자라도 물품을 밀지 않는다(기본: 밀 수 있는 물품을 벽 쪽으로 밀어 자리를 만듦)")
     parser.add_argument("--card-drop-top", action="store_true",
                         help="카드를 꽂이에 꽂지 않고 예전처럼 수납함 상판에 놓는다(card_drop_* 교시 또는 모델 좌표 사용)")
     parser.add_argument("--card-holder-file", type=Path, default=None,
@@ -1726,14 +1704,6 @@ def main():
         parser.error("--card-view-dx는 ±150 mm, --card-view-tilt는 0~30° 안에서 지정하세요.")
     if not math.isfinite(args.card_reach_mm) or not 0. <= args.card_reach_mm <= 60.:
         parser.error("--card-reach-mm는 0~60 mm 안에서 지정하세요.")
-    if not math.isfinite(args.place_gap_mm) or not -8. <= args.place_gap_mm <= 10.:
-        parser.error("--place-gap-mm는 -8~10 mm 안에서 지정하세요.")
-    if not math.isfinite(args.push_force) or not 2. <= args.push_force <= 30.:
-        parser.error("--push-force는 2~30 N 안에서 지정하세요.")
-    if not math.isfinite(args.card_min_height_mm) or not 10. <= args.card_min_height_mm <= 60.:
-        parser.error("--card-min-height-mm는 10~60 mm 안에서 지정하세요.")
-    if not 0. <= args.card_clear_mm <= 120.:
-        parser.error("--card-clear-mm는 0~120 mm 안에서 지정하세요.")
     if args.drawer_plan:
         import lab_drawer_space as space
 

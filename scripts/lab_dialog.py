@@ -19,6 +19,7 @@ import re
 import select
 import subprocess
 import sys
+import threading
 import time
 
 MEMBERS = {"jihwan": "유지환", "seungmuk": "강승묵", "hojin": "소호진", "soeun": "이소은"}
@@ -149,6 +150,16 @@ class Dialog:
             self._runner(["speak", text], timeout=60)
         except (OSError, subprocess.SubprocessError):
             pass  # the text is already on the screen
+
+    def say_during(self, text, action):
+        """Speak `text` while `action()` runs (e.g. the head moves); returns action's result once BOTH are finished,
+        so whatever follows (face recognition, listening) starts after the sentence and the move are done."""
+        speaker = threading.Thread(target=self.say, args=(text,), daemon=True)
+        speaker.start()
+        try:
+            return action()
+        finally:
+            speaker.join()
 
     def hear(self, timeout=20.):
         """One spoken sentence (or a typed one). Returns '' when nothing was understood."""

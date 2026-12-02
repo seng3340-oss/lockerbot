@@ -181,14 +181,15 @@ def wait_for_registered_face(robot, vision, dialog, poses, args):
     while True:
         print("[대기] 펜던트의 대기 자세 확인. 호출어를 기다립니다.", flush=True)
         listen_for_wake_word(120.)
-        dialog.say("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.")
-        robot.move_camera_view(poses["waiting"], poses["greeting"])
+        # the sentence is spoken while the head rises; the face check starts after both are done
+        dialog.say_during("네, 부르셨어요? 고개를 들어 얼굴을 확인할게요. 카메라를 바라봐 주세요.",
+                          lambda: robot.move_camera_view(poses["waiting"], poses["greeting"]))
         try:
             return identify_user(vision.get_face(), args)
         except (LabVisionTimeout, FaceNotRecognized) as error:
             print(f"[얼굴 확인 실패] {error}", flush=True)
-            dialog.say("얼굴을 확인하지 못했어요. 고개를 숙이고 기다릴게요. 다시 불러 주세요.")
-            robot.move_camera_view(poses["greeting"], poses["waiting"])
+            dialog.say_during("얼굴을 확인하지 못했어요. 고개를 숙이고 기다릴게요. 다시 불러 주세요.",
+                              lambda: robot.move_camera_view(poses["greeting"], poses["waiting"]))
 
 
 def new_dialog(args):

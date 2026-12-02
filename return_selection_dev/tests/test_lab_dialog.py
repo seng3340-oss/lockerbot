@@ -180,12 +180,53 @@ class PrewarmedListenerTests(unittest.TestCase):
             self.assertEqual("cold", dialog.hear(5.))
 
 
+class SpeakWhileMovingTests(unittest.TestCase):
+    def make(self, speak):
+        return dialog_module.Dialog("x", speak=True, runner=lambda args, stdin=None, timeout=60: speak(args))
+
+    def test_the_sentence_is_spoken_while_the_action_runs_and_both_finish_before_it_returns(self):
+        import threading
+        spoke, moved = threading.Event(), threading.Event()
+        order = []
+
+        def speak(args):
+            order.append("speech start")
+            spoke.set()
+            self.assertTrue(moved.wait(2))  # the move is in progress while the robot is still talking
+            order.append("speech end")
+
+        def action():
+            self.assertTrue(spoke.wait(2))  # the speech began before the move finished
+            order.append("move")
+            moved.set()
+            return "moved"
+
+        dialog = self.make(speak)
+        with patch("builtins.print"):
+            result = dialog.say_during("안녕하세요", action)
+        self.assertEqual("moved", result)
+        self.assertEqual(["speech start", "move", "speech end"], order)
+
+    def test_a_failing_action_still_waits_for_the_sentence_and_raises(self):
+        done = []
+        dialog = self.make(lambda args: done.append("spoke"))
+        with patch("builtins.print"), self.assertRaises(RuntimeError):
+            dialog.say_during("안녕", Mock(side_effect=RuntimeError("이동 실패")))
+        self.assertEqual(["spoke"], done)
+
+    def test_a_silent_run_still_performs_the_action(self):
+        dialog = dialog_module.Dialog("x", speak=False, runner=lambda *a, **k: self.fail("must not speak"))
+        with patch("builtins.print"):
+            self.assertEqual(5, dialog.say_during("조용히", lambda: 5))
+
+
 class FaceRetryTests(unittest.TestCase):
     """A face that is not found / not registered lowers the head and waits for the wake word again."""
 
     def run_flow(self, faces, wake_times=3):
         from lab_entry_vision import LabVisionTimeout
         robot, vision, dialog = Mock(), Mock(), Mock()
+        dialog.say_during.side_effect = lambda text, action: action()  # the real one speaks while the action runs
         results = iter(faces)
 
         def get_face():
@@ -207,7 +248,7 @@ class FaceRetryTests(unittest.TestCase):
         self.assertEqual(2, wake.call_count)  # waited for the wake word a second time
         self.assertEqual([call(poses["waiting"], poses["greeting"]), call(poses["greeting"], poses["waiting"]),
                           call(poses["waiting"], poses["greeting"])], robot.move_camera_view.call_args_list)
-        self.assertTrue(any("얼굴을 확인하지 못했어요" in str(c) for c in dialog.say.call_args_list))
+        self.assertTrue(any("얼굴을 확인하지 못했어요" in str(c) for c in dialog.say_during.call_args_list))
 
     def test_an_unregistered_face_does_the_same_instead_of_stopping(self):
         user, robot, dialog, wake, poses, _ = self.run_flow(["Unknown", "soeun"])
@@ -229,6 +270,7 @@ class FaceRetryTests(unittest.TestCase):
 
     def test_a_wake_word_timeout_still_ends_the_run(self):
         robot, vision, dialog = Mock(), Mock(), Mock()
+        dialog.say_during.side_effect = lambda text, action: action()
         with patch.object(lab, "listen_for_wake_word", side_effect=RuntimeError("호출을 기다리는 시간이 지났습니다")), \
                 self.assertRaises(RuntimeError):
             lab.wait_for_registered_face(robot, vision, dialog, {"waiting": [0.] * 6, "greeting": [1.] * 6},

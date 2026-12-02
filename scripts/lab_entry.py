@@ -65,7 +65,8 @@ TEACH_POINTS = CARD_POINTS + TRAY_POINTS + DRAWER_POINTS
 MODEL_ANCHOR_LEVEL = 2  # cabinet_positions()/REFERENCE_UPPER_GRIP 이 2층 닫힌 손잡이 기준
 DRAWER_VIEW_POINTS = ("drawer_view_1", "drawer_view_2")  # 열린 서랍 안쪽 관측 자세(--teach-floor 가 사용)
 SPACE_FILE = LAB_CONFIG / "lab-drawer-space.json"
-PLACE_GAP_MM = 2.  # 놓을 때 물품 바닥과 서랍 바닥 사이 간격(살포시)
+PLACE_GAP_MM = -3.  # 놓을 때 목표: 물품 바닥이 서랍 바닥 위 이 높이(음수 = 바닥보다 아래까지 내려가 보고, 닿으면 그 자리에서 놓는다). 이전 +2 에서 5 mm 낮춤
+PLACE_CONTACT_FORCE_N = 5.  # 내려가다 수직 외력이 이만큼 변하면 바닥에 닿은 것으로 보고 멈춰 놓는다
 PLACE_HOVER_MM = 12.  # 이 높이까지는 보통 속도, 그 아래는 천천히 내려 놓는다
 PLACE_FINAL_SPEED_MM_S = 8.
 PLACE_SETTLE_SECONDS = 0.6  # 내려놓은 뒤 손가락을 열기 전/후 안정 시간
@@ -1140,6 +1141,28 @@ class LabMotion:
               flush=True)
         return True
 
+    def lower_to_place(self, target):
+        """Slow final descent of a placement. With a negative place gap the target is below the floor estimate, so the
+        external force is watched and the descent stops (and the item is released) the moment the floor is touched.
+        Without a usable force reading a negative gap is cut back to 0 (never press into the floor blindly)."""
+        from lab_push_force import DOWN_FORCE_RATIO, ForceMonitor, PushForceExceeded
+
+        if self.place_gap_mm >= 0.:
+            self.line(target, speed=PLACE_FINAL_SPEED_MM_S)
+            return
+        monitor = ForceMonitor(PLACE_CONTACT_FORCE_N / DOWN_FORCE_RATIO)  # vertical limit = PLACE_CONTACT_FORCE_N
+        try:
+            self.calibrate_force(monitor)
+        except (ValueError, RuntimeError) as error:
+            print(f"[놓기] 외력을 읽지 못해({error}) 바닥 위 0 mm 까지만 내려갑니다.", flush=True)
+            self.line([*target[:2], target[2] - self.place_gap_mm, *target[3:]], speed=PLACE_FINAL_SPEED_MM_S)
+            return
+        try:
+            self.guarded_line(target, speed=PLACE_FINAL_SPEED_MM_S, monitor=monitor)
+            print(f"[놓기] 목표 높이까지 내려갔습니다(최대 수직 외력 {monitor.peak_z:.1f} N).", flush=True)
+        except PushForceExceeded:
+            print(f"[놓기] 바닥에 닿아 그 자리에서 놓습니다(수직 외력 {monitor.peak_z:.1f} N).", flush=True)
+
     def report_push_result(self, space, occupancy):
         """After a push: how far the item really moved, compared with the plan, and how far it still is from the wall."""
         import numpy as np
@@ -1293,7 +1316,7 @@ class LabMotion:
                     print(f"[놓기] {pick['label']}: 물품 바닥 = 서랍 바닥 위 {self.place_gap_mm:g} mm 목표, 손끝 Z {slot_place[2]:.1f} mm, "
                           f"그 위 {PLACE_HOVER_MM:g} mm 까지 보통 속도 후 {PLACE_FINAL_SPEED_MM_S:g} mm/s 로 하강.", flush=True)
                     self.line(hover, speed=35.)
-                    self.line(slot_place, speed=PLACE_FINAL_SPEED_MM_S)
+                    self.lower_to_place(slot_place)
                     time.sleep(PLACE_SETTLE_SECONDS)
                     # 계획은 이 벌림 폭의 손가락 스윕 기준이다. 전체 개방("o")은 이웃·벽에 닿을 수 있어 쓰지 않는다.
                     self.robot.gripper(str(pick["opening"]))
@@ -1520,7 +1543,7 @@ def main():
     parser.add_argument("--strict-depth", action="store_true",
                         help="서랍 안에서 깊이가 아예 없는 곳(형광등 반사 등)도 막힌 곳으로 본다(기본: 빈 곳. 측정된 높이와 탐지된 물품만 막힘)")
     parser.add_argument("--place-gap-mm", type=float, default=PLACE_GAP_MM, metavar="MM",
-                        help="서랍에 놓을 때 물품 바닥과 서랍 바닥 사이 간격(기본 2, 0~10). 세게 떨어지면 1이나 0 으로")
+                        help="서랍에 놓을 때 목표 높이(물품 바닥 기준, 기본 -3 = 바닥 위 2 mm 에서 5 mm 낮춤). 음수는 외력으로 바닥 접촉을 감지해 멈춘다(-8~10)")
     parser.add_argument("--wall-push", action="store_true",
                         help="서랍 안 자리가 모자라면 밀 수 있는 물품을 닫은 그리퍼로 벽 쪽으로 밀어 자리를 만듦(실험 기능)")
     parser.add_argument("--push-force", type=float, default=PUSH_FORCE_LIMIT_N, metavar="N",
@@ -1668,8 +1691,8 @@ def main():
         parser.error("--card-view-dx는 ±150 mm, --card-view-tilt는 0~30° 안에서 지정하세요.")
     if not math.isfinite(args.card_reach_mm) or not 0. <= args.card_reach_mm <= 60.:
         parser.error("--card-reach-mm는 0~60 mm 안에서 지정하세요.")
-    if not math.isfinite(args.place_gap_mm) or not 0. <= args.place_gap_mm <= 10.:
-        parser.error("--place-gap-mm는 0~10 mm 안에서 지정하세요.")
+    if not math.isfinite(args.place_gap_mm) or not -8. <= args.place_gap_mm <= 10.:
+        parser.error("--place-gap-mm는 -8~10 mm 안에서 지정하세요.")
     if not math.isfinite(args.push_force) or not 2. <= args.push_force <= 30.:
         parser.error("--push-force는 2~30 N 안에서 지정하세요.")
     if not 0. <= args.card_clear_mm <= 120.:

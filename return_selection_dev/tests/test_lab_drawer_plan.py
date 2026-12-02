@@ -117,6 +117,7 @@ class PlannedStoreTests(unittest.TestCase):
         motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
         motion.line, motion.robot = self.activity.line, self.activity.robot
         motion.pose_reachable = lambda pose: True
+        motion.place_gap_mm = 2.  # these tests cover the plain slow descent; the force-stop descent has its own tests
         motion.save_observation = Mock()
         motion.save_occupancy_image = Mock()  # never overwrite the operator's real occupancy pictures
         motion.robot.tcp.return_value = ([0.] * 6, 0)
@@ -165,7 +166,7 @@ class PlannedStoreTests(unittest.TestCase):
         calls = self.activity.mock_calls
         release = max(i for i, c in enumerate(calls) if c == call.robot.gripper("520"))
         self.assertLess(calls.index(call.line(*final.args, **final.kwargs)), release)
-        self.assertEqual(2., lab.PLACE_GAP_MM)
+        self.assertEqual(-3., lab.PLACE_GAP_MM)  # 5 mm lower than the former +2 mm
         self.assertEqual(13., space.FINGER_THICKNESS_MM)  # measured on the real fingers
         self.assertEqual(21., space.FINGER_LENGTH_MM)
 

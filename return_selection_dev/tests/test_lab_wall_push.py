@@ -328,6 +328,7 @@ class GlareRetryFlowTests(unittest.TestCase):
         motion.line, motion.robot = activity.line, activity.robot
         motion.robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)
         motion.pose_reachable = lambda pose: True
+        motion.place_gap_mm = 2.
         motion.save_observation, motion.save_occupancy_image = Mock(), Mock()
         motion.wall_push, motion.pushable_labels = False, ()
         motion.strict_depth = True  # only the strict mode treats a hole as blocked and therefore looks again
@@ -421,6 +422,60 @@ class PushResultReportTests(unittest.TestCase):
         printed.assert_not_called()
 
 
+class PlaceLowerTests(unittest.TestCase):
+    """A negative place gap lowers the target below the floor estimate; the force sensor stops it at the floor."""
+
+    def make(self, gap):
+        motion = object.__new__(lab.LabMotion)
+        self.activity = Mock()
+        motion.line, motion.guarded_line, motion.calibrate_force = self.activity.line, self.activity.guarded, self.activity.calibrate
+        motion.place_gap_mm = gap
+        return motion
+
+    TARGET = [100., 50., 70., 0., 180., 0.]
+
+    def test_the_default_target_is_5_mm_lower_than_before(self):
+        self.assertEqual(-3., lab.PLACE_GAP_MM)
+        self.assertEqual(-3., lab.LabMotion.place_gap_mm)
+
+    def test_a_non_negative_gap_is_the_plain_slow_descent(self):
+        motion = self.make(2.)
+        motion.lower_to_place(self.TARGET)
+        self.activity.line.assert_called_once_with(self.TARGET, speed=lab.PLACE_FINAL_SPEED_MM_S)
+        self.activity.guarded.assert_not_called()
+
+    def test_a_negative_gap_descends_under_force_watch_with_a_vertical_limit(self):
+        motion = self.make(-3.)
+        motion.lower_to_place(self.TARGET)
+        self.activity.line.assert_not_called()
+        call_ = self.activity.guarded.call_args
+        self.assertEqual(self.TARGET, call_.args[0])
+        self.assertEqual(lab.PLACE_FINAL_SPEED_MM_S, call_.kwargs["speed"])
+        self.assertAlmostEqual(lab.PLACE_CONTACT_FORCE_N, call_.kwargs["monitor"].limit_z)
+
+    def test_touching_the_floor_stops_the_descent_and_the_caller_goes_on_to_release(self):
+        from lab_push_force import PushForceExceeded
+        motion = self.make(-3.)
+        self.activity.guarded.side_effect = PushForceExceeded("외력 한계 초과")
+        with patch("builtins.print") as printed:
+            motion.lower_to_place(self.TARGET)  # must not raise
+        self.assertTrue(any("바닥에 닿아" in str(c) for c in printed.call_args_list))
+
+    def test_without_a_force_reading_a_negative_gap_is_cut_back_to_zero_not_pressed_into_the_floor(self):
+        motion = self.make(-3.)
+        self.activity.calibrate.side_effect = RuntimeError("외력 서비스에 연결하지 못했습니다")
+        motion.lower_to_place(self.TARGET)
+        self.activity.guarded.assert_not_called()
+        final = self.activity.line.call_args.args[0]
+        self.assertAlmostEqual(self.TARGET[2] + 3., final[2])  # target was 3 mm below the floor mark; back to 0
+
+    def test_other_errors_of_the_descent_are_not_swallowed(self):
+        motion = self.make(-3.)
+        self.activity.guarded.side_effect = RuntimeError("도착 확인 실패")
+        with self.assertRaises(RuntimeError):
+            motion.lower_to_place(self.TARGET)
+
+
 class PushExecutionTests(unittest.TestCase):
     def setUp(self):
         self.activity = Mock()
@@ -432,6 +487,7 @@ class PushExecutionTests(unittest.TestCase):
         motion.guarded_line, motion.calibrate_force = self.activity.guarded, self.activity.calibrate
         motion.push_force_n, motion.push_lower_mm, motion.soft_grip = lab.PUSH_FORCE_LIMIT_N, 0., False
         motion.pose_reachable = lambda pose: True
+        motion.place_gap_mm = 2.
         motion.save_observation = Mock()
         motion.save_occupancy_image = Mock()
         motion.robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)

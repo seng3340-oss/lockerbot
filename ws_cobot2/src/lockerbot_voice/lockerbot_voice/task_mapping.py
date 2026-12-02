@@ -16,6 +16,9 @@ only the parts that depend on what was *said*:
   ARRIVAL / UNKNOWN      -> ask again (attendance is unknown here)
 
 Stock checks, ownership and the badge rules that need DB state stay in task_manager_node.
+
+plan_goal() adds the goal conditions (lockerbot_voice.goals) to a TASK plan; dialogue_node sends them as
+ExecuteTask.goal_json so the task manager plans from goals (the old fields stay for compatibility).
 """
 from dataclasses import dataclass, field
 
@@ -51,6 +54,7 @@ class Plan:
     exclude: list = field(default_factory=list)
     return_access_card: bool = False
     pending: str = ""          # item key offered by PROPOSE; the next YES/NO answers it
+    goal: dict = None          # goal conditions for ExecuteTask.goal_json (TASK only)
 
     def item_ids(self, id_map):
         """include/exclude with catalog keys translated to DB item IDs (identity when unmapped)."""
@@ -153,3 +157,18 @@ def plan_turn(parsed, pending=""):
     if scope == "NONE" or not include:
         return task(task_type, notes, exclude=CATALOG, return_access_card=return_card)
     return task(task_type, notes, include=ordered(include), return_access_card=return_card)
+
+
+GOAL_TASK_TYPE = {"CHECK_IN": "CHECK_IN", "RESUME": "RETURN", "GO_OUT": "GO_OUT", "CHECK_OUT": "CHECK_OUT"}
+
+
+def plan_goal(goal, parsed, pending=""):
+    """Same dialogue moves as plan_turn (ask / propose / cancel / task), with the goal attached to tasks.
+    A Formalizer question (route ASK_USER) is spoken as is."""
+    if goal and goal.get("route") == "ASK_USER" and goal.get("question"):
+        return ask(goal["question"], pending)
+    plan = plan_turn(parsed, pending)
+    if plan.kind == "TASK" and goal and goal.get("route") == "TASK":
+        plan.goal = {k: goal.get(k) for k in ("route", "macro", "at_end", "always")}
+        plan.task_type = GOAL_TASK_TYPE.get(goal.get("macro"), plan.task_type)
+    return plan

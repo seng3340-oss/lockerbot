@@ -107,6 +107,22 @@ ros2 topic echo /dialogue_node/status
 | `NEED` → 제안 → `YES` | **`RETRIEVE_ITEMS`** | 온톨로지에서 용도에 맞는 물품 1개 |
 | `ARRIVAL`, `UNKNOWN`, 모순 요청 | 보내지 않음 | 다시 묻기(최대 `max_tries`회) |
 
+### 목표 조건 (ONTOPLAN, `interpreter: rules+formalizer`)
+
+해석 결과는 의도 라벨과 함께 **목표 조건**([goals.py](lockerbot_voice/goals.py))으로도 나오고, `ExecuteTask.goal_json`으로 보냅니다. 작업 관리자는 위 필드 대신 목표 조건으로 계획합니다(자세한 뜻은 `lockerbot_world/README.md`).
+
+```text
+규칙(확실한 문장, 0 토큰) ─▶ 매크로 → 목표
+   └ 불확실 ─▶ Explorer(world_state_node "explore": 이 사용자의 물품 ID + 힌트) ─▶ GPT Formalizer
+                {"route","macro","at_end":[{"pred":"onTray|stored","item":ID}],"always":[...],"question"}
+계획 실패 ─▶ Result.diagnosis_json ─▶ Formalizer 1회 수정(max_repairs) ─▶ 그래도 안 되면 이유를 말하고 되묻기
+```
+
+- GPT 물품 enum은 Explorer가 찾은 이 사용자의 물품 ID만(보통 1~3개) 넣습니다. world가 없으면 종류 키 5개.
+- 업무 규칙(출입증 등)은 프롬프트에 넣지 않습니다. TTL과 계획기가 검사합니다.
+- 평가: `ros2 run lockerbot_voice evaluate_nlu --pipelines rules+formalizer,rules+gpt,gpt-v1 --plan`
+  (목표 일치율 `goal_accuracy`, 제외 물품을 돌려주는 오류 `keep_violations`, 계획 성공률 `plan_success`, 단계별 토큰).
+
 `DialogueContext` 질문 처리:
 - **`YES_NO`:** 짧은 답("네", "아니요", "네 진행해 주세요" 등)은 정규식으로 판단하고, 애매하면 Laya에 실제 질문 문장과 함께 물어봅니다.
 - **`ITEM_SELECTION`:** 물품 이름·별칭으로 후보 중에서 고릅니다.

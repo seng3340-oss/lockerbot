@@ -10,11 +10,6 @@ import threading
 from pymodbus.client import ModbusTcpClient
 from onrobot_rg_control.onrobot_rg_communication.comBase import OnRobotCommunicationBase
 
-# A fully opened RG2 reports slightly more than its nominal stroke (observed 1106 = 110.6 mm vs
-# max_width 1100). Accept up to 2.0 mm over the nominal width; anything beyond is still treated as
-# a corrupt read. Commands are still clamped to max_width by OnRobotRGControllerServer.
-WIDTH_TOLERANCE_UNITS = 20  # 0.1 mm units
-
 class communication(OnRobotCommunicationBase):
     """ communication sends commands and receives the status of RG gripper.
 
@@ -98,22 +93,10 @@ class communication(OnRobotCommunicationBase):
         response = [0] * 18
         # Getting status from the device (address 258 ~ 275)
         with self.lock:
+            response = self.client.read_holding_registers(
+                address=258, count=18, slave=self.changer_addr).registers
+        # Output the result
 
-            response = self._request('read_holding_registers', address=258, count=18)
-            registers = response.registers
-            if (response.function_code != 3 or len(registers) != 18
-                    or any(type(v) is not int or not 0 <= v <= 65535 for v in registers)
-                    or registers[9] > self.base.max_width + WIDTH_TOLERANCE_UNITS
-                    or registers[17] > self.base.max_width + WIDTH_TOLERANCE_UNITS
-                    or registers[10] > 255):
-                self._faulted = True
-                self.client.close()
-                raise OSError('Invalid OnRobot status registers')
-        bits = registers[10]  # 268 is ONE packed bit field; 269..274 are reserved.
-        offset = registers[0] - 65536 if registers[0] >= 32768 else registers[0]
-        self.busy = bool(bits & 1)
-        self.joint_angle = self.base.widthToJointValue(registers[9] / 10000)
-        
         return {
             'offset': ((float)(response[0]))/10,
             'depth' : ((float)(response[5]))/10,

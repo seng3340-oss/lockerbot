@@ -16,6 +16,7 @@ read-only `robot.flange()` / `robot.tcp()` of the object passed in (a v5 Handove
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import importlib.util
 import math
@@ -513,19 +514,29 @@ class LabVision:
                     for face in self._face_backend.detect(image)]
         return self._face_test.analyze(self._face_backend, self._matcher, image)
 
+    FACE_WINDOW_SECONDS = 2.5  # frames older than this no longer count towards a decision
+
     def get_face(self, timeout=10.0, *, confirm_frames=3, min_det_score=0.6, min_face_px=60):
         """Name of the one person in view, or face_test.UNKNOWN ('Unknown').
 
-        Waits until exactly one genuine face (detector score and size) gives the same answer
-        for `confirm_frames` consecutive frames. No face / several faces until the deadline
-        raises LabVisionTimeout; that case is never turned into 'Unknown'.
+        Every frame is judged on its own (nothing carries over from a frame without a face). A decision needs
+        `confirm_frames` frames with exactly one genuine face (detector score and size) agreeing on the same name
+        inside the last FACE_WINDOW_SECONDS: a single flickering or blurred frame no longer restarts the count.
+        If two different registered people alternate in the window the decision waits. Nothing usable until the
+        deadline raises LabVisionTimeout (with a count of why frames were rejected); that case is never turned
+        into 'Unknown'.
         """
         with self._lock:
-            deadline = time.monotonic() + timeout
-            last_name, streak, reason = None, 0, "no face"
+            started = time.monotonic()
+            deadline = started + timeout
+            recent = []  # (time, name) of frames with exactly one genuine face
+            rejected, frames, best_seen = Counter(), 0, 0.
             while time.monotonic() < deadline:
                 image, _ = self._read()
+                frames += 1
                 seen = self._analyze_faces(image)
+                if seen:
+                    best_seen = max(best_seen, max(r["score"] for r in seen))
                 results = [
                     r for r in seen
                     if r["score"] >= min_det_score and r["bbox"][2] - r["bbox"][0] >= min_face_px
@@ -534,15 +545,27 @@ class LabVision:
                               boxes=[(r["bbox"], f"{r['name']} {r['score']:.2f}"
                                       + ("" if r in results else " (small/low)")) for r in seen])
                 if len(results) != 1:
-                    last_name, streak = None, 0
-                    reason = "no face" if not results else f"{len(results)} faces"
+                    if not seen:
+                        rejected["no face"] += 1
+                    elif not results:
+                        rejected["face too small or low score"] += 1
+                    else:
+                        rejected[f"{len(results)} faces"] += 1
                     continue
-                name = results[0]["name"]
-                streak = streak + 1 if name == last_name else 1
-                last_name = name
-                if streak >= confirm_frames:
-                    return name
-            raise LabVisionTimeout(f"stable single face not seen within {timeout:.1f}s ({reason})")
+                now = time.monotonic()
+                recent = [(t, n) for t, n in recent if now - t <= self.FACE_WINDOW_SECONDS]
+                recent.append((now, results[0]["name"]))
+                registered = {n for _, n in recent if n != self._face_test.UNKNOWN}
+                if len(registered) > 1:
+                    rejected["two registered names alternate"] += 1
+                    continue
+                for name in registered or {self._face_test.UNKNOWN}:
+                    if sum(1 for _, n in recent if n == name) >= confirm_frames:
+                        return name
+            average = (time.monotonic() - started) / max(frames, 1)
+            why = ", ".join(f"{reason} {count}" for reason, count in rejected.most_common()) or "-"
+            raise LabVisionTimeout(f"stable single face not seen within {timeout:.1f}s: {frames} frames "
+                                   f"({average:.2f} s each), rejected: {why}; best detector score {best_seen:.2f}")
 
     # ------------------------------------------------------------------ badge
     def get_badge(self, timeout=10.0, *, confirm_frames=3, conf=0.7):

@@ -214,6 +214,14 @@ class SpeakWhileMovingTests(unittest.TestCase):
             dialog.say_during("안녕", Mock(side_effect=RuntimeError("이동 실패")))
         self.assertEqual(["spoke"], done)
 
+    def test_the_face_phase_sentences_do_not_start_the_microphone_process_that_would_slow_recognition(self):
+        dialog = self.make(lambda args: None)
+        with patch.object(dialog, "_prewarm") as prewarm, patch("builtins.print"):
+            dialog.say_during("고개를 듭니다", lambda: None)
+            prewarm.assert_not_called()
+            dialog.say("안녕하세요, 지환님")  # after the face is known the microphone is prepared as before
+            prewarm.assert_called_once()
+
     def test_a_silent_run_still_performs_the_action(self):
         dialog = dialog_module.Dialog("x", speak=False, runner=lambda *a, **k: self.fail("must not speak"))
         with patch("builtins.print"):

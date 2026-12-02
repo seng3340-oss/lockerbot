@@ -141,20 +141,21 @@ class Dialog:
         return None
 
     # ------------------------------------------------------------------ talking
-    def say(self, text):
+    def say(self, text, *, prewarm=True):
         print(f"\n🤖 로키: {text}", flush=True)
         if not self.speak:
             return
-        self._prewarm()  # models load while the robot is talking
+        if prewarm:
+            self._prewarm()  # models load while the robot is talking
         try:
             self._runner(["speak", text], timeout=60)
         except (OSError, subprocess.SubprocessError):
             pass  # the text is already on the screen
 
-    def say_during(self, text, action):
+    def say_during(self, text, action, *, prewarm=False):
         """Speak `text` while `action()` runs (e.g. the head moves); returns action's result once BOTH are finished,
         so whatever follows (face recognition, listening) starts after the sentence and the move are done."""
-        speaker = threading.Thread(target=self.say, args=(text,), daemon=True)
+        speaker = threading.Thread(target=self.say, args=(text,), kwargs={"prewarm": prewarm}, daemon=True)
         speaker.start()
         try:
             return action()

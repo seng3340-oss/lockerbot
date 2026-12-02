@@ -18,7 +18,7 @@ from lockerbot_voice.resources import model_dir  # noqa: E402
 MAX_TEXT_LENGTH = 1000
 
 
-async def run(args, interpreters):
+async def run(args, interpreters, nlu=None):
     import json
     from http import HTTPStatus
 
@@ -37,13 +37,15 @@ async def run(args, interpreters):
         "/": ("text.html", "text/html; charset=utf-8"),
         "/text.js": ("text.js", "text/javascript; charset=utf-8"),
         "/pcm.js": ("pcm.js", "text/javascript; charset=utf-8"),
+        "/compare": ("compare.html", "text/html; charset=utf-8"),
+        "/compare.js": ("compare.js", "text/javascript; charset=utf-8"),
     }
 
     def route(connection, request):
         host = request.headers.get("Host", "")
         if tls is None and host not in {f"localhost:{args.port}", f"127.0.0.1:{args.port}"}:
             return connection.respond(HTTPStatus.FORBIDDEN, "Use localhost or HTTPS.")
-        if request.path == "/judge":
+        if request.path in ("/judge", "/nlu"):
             origin = ("https://" if tls else "http://") + host
             if request.headers.get("Origin") != origin:
                 return connection.respond(HTTPStatus.FORBIDDEN, "Unexpected origin.")
@@ -59,6 +61,10 @@ async def run(args, interpreters):
         }), body)
 
     async def handle(socket):
+        if nlu is not None and socket.request.path == "/nlu":
+            await handle_nlu(socket, nlu, model_lock)
+            return
+
         async def send(state, text, **values):
             await socket.send(json.dumps({"state": state, "text": text, **values}, ensure_ascii=False))
 
@@ -183,13 +189,91 @@ async def run(args, interpreters):
         await asyncio.Future()
 
 
+async def handle_nlu(socket, nlu, lock):
+    """/compare page: run NLU pipelines side by side on one sentence or on utterances.csv."""
+    import json
+    from websockets.exceptions import ConnectionClosed
+
+    from lockerbot_voice.nlu_eval import evaluate, load_rows
+    from lockerbot_voice.task_mapping import plan_turn
+
+    async def send(state, **values):
+        await socket.send(json.dumps({"state": state, **values}, ensure_ascii=False, default=str))
+
+    try:
+        async for frame in socket:
+            try:
+                data = json.loads(frame)
+                names = [n for n in data.get("pipelines", []) if n in nlu.names]
+                threshold = float(data.get("threshold", 0.6))
+                if data.get("type") == "meta":
+                    await send("meta", pipelines=list(nlu.names), rows=load_rows(), gpt_key=nlu.has_key())
+                elif data.get("type") == "compare":
+                    text = str(data.get("text", "")).strip()[:300]
+                    pending = data.get("pending") or None
+                    if not text:
+                        raise ValueError("문장을 입력해 주세요.")
+                    for name in names:
+                        async with lock:
+                            trace = await asyncio.to_thread(nlu.get(name, threshold), text, pending)
+                        plan = plan_turn(trace.parsed, pending or "")
+                        await send("compare_result", pipeline=name, text=text, trace=trace.as_dict(),
+                                   plan={"kind": plan.kind, "reply": plan.reply, "task_type": plan.task_type,
+                                         "include": plan.include, "exclude": plan.exclude,
+                                         "return_access_card": plan.return_access_card})
+                elif data.get("type") == "eval":
+                    rows = load_rows()
+                    for name in names:
+                        loop = asyncio.get_running_loop()
+
+                        def on_row(item, name=name):
+                            asyncio.run_coroutine_threadsafe(send("eval_row", pipeline=name, row=item), loop)
+                        async with lock:
+                            summary, _ = await asyncio.to_thread(evaluate, nlu.get(name, threshold), rows, on_row)
+                        await send("eval_summary", pipeline=name, summary=summary)
+                else:
+                    raise ValueError("알 수 없는 요청")
+            except (ValueError, json.JSONDecodeError) as error:
+                await send("error", text=str(error))
+    except ConnectionClosed:
+        pass
+
+
+class NluPipelines:
+    """Builds lockerbot_voice.nlu pipelines on demand (shared Laya router, lazy GPT client)."""
+
+    def __init__(self, router, env_file):
+        from lockerbot_voice.nlu import PIPELINES
+        self.router, self.env_file, self.names, self.cache = router, env_file, PIPELINES, {}
+
+    def has_key(self):
+        from dotenv import dotenv_values
+        return bool(os.environ.get("OPENAI_API_KEY") or (self.env_file and dotenv_values(self.env_file).get("OPENAI_API_KEY")))
+
+    def get(self, name, threshold=0.6):
+        from lockerbot_voice.nlu import build_pipeline
+        key = (name, threshold)
+        if key not in self.cache:
+            self.cache[key] = build_pipeline(name, self.router, self.env_file, None, threshold)
+        return self.cache[key]
+
+
+def find_env():
+    for candidate in (ROOT / ".env", ROOT.parents[1] / ".env"):
+        if candidate.is_file():
+            return candidate
+    return ROOT / ".env"
+
+
 def main():
     parser = argparse.ArgumentParser(description="ROKEY 텍스트 판단 테스트")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8765, type=int)
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
+    parser.add_argument("--env", type=Path, default=None, help="OPENAI_API_KEY 가 든 .env (기본: 이 폴더 또는 저장소 루트)")
     args = parser.parse_args()
+    env_file = args.env or find_env()
     if bool(args.cert) != bool(args.key):
         parser.error("--cert와 --key를 함께 지정하세요.")
     if args.cert is None and args.host not in {"localhost", "127.0.0.1"}:
@@ -197,6 +281,8 @@ def main():
     try:
         os.environ.setdefault("HF_HOME", str(model_dir() / "hf"))
         os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        if (model_dir() / "hf" / "hub").is_dir():
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
         import torch
         from laya import Router
         torch.set_num_threads(2)
@@ -212,11 +298,12 @@ def main():
     def interpret_with_gpt(context):
         nonlocal gpt
         if gpt is None:
-            gpt = openai_interpreter(ROOT / ".env")
+            gpt = openai_interpreter(env_file)
         return gpt(context)
 
     try:
-        asyncio.run(run(args, {"gpt": interpret_with_gpt, "laya": laya}))
+        print(f"파이프라인 비교 화면: http://{args.host}:{args.port}/compare  (.env: {env_file})", flush=True)
+        asyncio.run(run(args, {"gpt": interpret_with_gpt, "laya": laya}, NluPipelines(router, env_file)))
     except KeyboardInterrupt:
         pass
 

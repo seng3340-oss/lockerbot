@@ -13,6 +13,7 @@ setup(
         (f"share/{package_name}", ["package.xml", "requirements.txt"]),
         (f"share/{package_name}/config", glob("config/*")),
         (f"share/{package_name}/launch", glob("launch/*.py")),
+        (f"share/{package_name}/test/data", glob("test/data/*.csv")),
     ],
     install_requires=["setuptools"],
     extras_require={"test": ["pytest"]},
@@ -24,5 +25,6 @@ setup(
     entry_points={"console_scripts": [
         f"dialogue_node = {package_name}.dialogue_node:main",
         f"mock_task_manager = {package_name}.mock_task_manager:main",
+        f"evaluate_nlu = {package_name}.nlu_eval:main",
     ]},
 )

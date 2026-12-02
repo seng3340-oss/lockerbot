@@ -9,6 +9,11 @@ import threading
 from pymodbus.client import ModbusTcpClient
 from onrobot_rg_control.onrobot_rg_communication.comBase import OnRobotCommunicationBase
 
+# A fully opened RG2 reports slightly more than its nominal stroke (observed 1106 = 110.6 mm vs
+# max_width 1100). Accept up to 2.0 mm over the nominal width; anything beyond is still treated as
+# a corrupt read. Commands are still clamped to max_width by OnRobotRGControllerServer.
+WIDTH_TOLERANCE_UNITS = 20  # 0.1 mm units
+
 
 class communication(OnRobotCommunicationBase):
     def __init__(self, base):
@@ -78,7 +83,8 @@ class communication(OnRobotCommunicationBase):
             registers = response.registers
             if (response.function_code != 3 or len(registers) != 18
                     or any(type(v) is not int or not 0 <= v <= 65535 for v in registers)
-                    or registers[9] > self.base.max_width or registers[17] > self.base.max_width
+                    or registers[9] > self.base.max_width + WIDTH_TOLERANCE_UNITS
+                    or registers[17] > self.base.max_width + WIDTH_TOLERANCE_UNITS
                     or registers[10] > 255):
                 self._faulted = True
                 self.client.close()

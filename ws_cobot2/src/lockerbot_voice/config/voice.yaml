@@ -10,8 +10,14 @@ dialogue_node:
     audio_file: ""                  # audio_source=file: 16 kHz mono 16-bit WAV
     mic_device: ""                  # sounddevice index or name; "" = system default
 
-    interpreter: "laya"             # laya (offline, models/voice/hf) | openai (gpt-4o, needs .env) | keyword
-    openai_env_file: ""             # .env with OPENAI_API_KEY (interpreter=openai or TTS engine openai)
+    # 해석 방식 (tools/web_demo /compare 화면에서 비교 후 선택):
+    #   rules+gpt       규칙이 확실한 문장만 처리, 나머지는 짧은 GPT 프롬프트  (기본)
+    #   rules+laya+gpt  규칙 -> Laya(laya_threshold 이상일 때만) -> GPT
+    #   gpt-v1 / laya-v1 원래 v1 방식 (비교용), keyword / laya / openai 이전 단일 방식
+    interpreter: "rules+gpt"
+    gpt_model: "gpt-4o"
+    laya_threshold: 0.6
+    openai_env_file: ""             # "" = <lockerbot>/.env. OPENAI_API_KEY 없으면 GPT 단계는 건너뜀
 
     listen_timeout_sec: 12.0        # waiting for the first utterance after the wake word
     answer_timeout_sec: 15.0        # waiting for an answer to a DialogueContext question

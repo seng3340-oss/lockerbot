@@ -74,6 +74,11 @@ class DialogueNode(Node):
         self.mic_device = p("mic_device", "").value
         self.interpreter_name = p("interpreter", "laya").value
         self.openai_env = p("openai_env_file", "").value
+        if not self.openai_env:     # default: <lockerbot repo>/.env (same file the lab scripts use)
+            candidate = model_dir(self.models).parents[1] / ".env"
+            self.openai_env = str(candidate) if candidate.is_file() else ""
+        self.gpt_model = p("gpt_model", "gpt-4o").value
+        self.laya_threshold = p("laya_threshold", 0.6).value
         self.listen_timeout = p("listen_timeout_sec", 12.0).value
         self.answer_timeout = p("answer_timeout_sec", 15.0).value
         self.max_tries = p("max_tries", 3).value
@@ -124,6 +129,9 @@ class DialogueNode(Node):
     # ------------------------------------------------------------------ setup
     def load_interpreter(self):
         name = self.interpreter_name
+        from .nlu import PIPELINES
+        if name in PIPELINES:
+            return self.load_pipeline(name)
         if name == "laya":
             try:
                 return self.load_laya()
@@ -138,6 +146,34 @@ class DialogueNode(Node):
         from .keyword_intent import keyword_interpreter
         self.interpreter_name = "keyword"
         return keyword_interpreter
+
+    def load_pipeline(self, name):
+        """Cascaded NLU (rules -> [Laya] -> GPT). Logs which stage answered and the GPT tokens."""
+        from .nlu import build_pipeline
+        if "laya" in name:
+            try:
+                self.load_laya()
+            except Exception as error:  # noqa: BLE001
+                self.get_logger().error(f"Laya를 불러오지 못해 {name} 대신 rules+gpt 를 씁니다: {error}")
+                name = "rules+gpt"
+                self.interpreter_name = name
+        pipeline = build_pipeline(name, self.router, self.openai_env or None, self.gpt_model or None,
+                                  self.laya_threshold)
+        self.token_total = {"input": 0, "output": 0, "calls": 0}
+
+        def interpret(context):
+            trace = pipeline(context["transcript"], self.pending or None)
+            tokens = trace.tokens
+            if tokens["input"]:
+                self.token_total["input"] += tokens["input"]
+                self.token_total["output"] += tokens["output"]
+                self.token_total["calls"] += 1
+            errors = [s["error"] for s in trace.stages if "error" in s]
+            self.get_logger().info(f"해석 단계={trace.stage} GPT토큰={tokens['input']}+{tokens['output']} "
+                                   f"(누적 {self.token_total}) {trace.seconds}s" + (f" 오류={errors}" if errors else ""))
+            self.publish_status("nlu", stage=trace.stage, tokens=tokens, seconds=trace.seconds)
+            return trace.parsed
+        return interpret
 
     def load_laya(self):
         hf = model_dir(self.models) / "hf"

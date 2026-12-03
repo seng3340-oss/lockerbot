@@ -38,7 +38,7 @@ class VoiceSession:
             joiner=str(asr_model / "joiner-epoch-99-avg-1.int8.onnx"),
             sample_rate=16000, feature_dim=80, num_threads=num_threads, provider="cpu",
             enable_endpoint_detection=True, rule1_min_trailing_silence=10.0,
-            rule2_min_trailing_silence=0.6, rule3_min_utterance_length=float("inf"),
+            rule2_min_trailing_silence=1.0, rule3_min_utterance_length=float("inf"),
         )
         self.stream = None
         self.previous = ""

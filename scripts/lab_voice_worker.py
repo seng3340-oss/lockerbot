@@ -31,7 +31,7 @@ TTS_VOICE = os.environ.get("LOCKERBOT_TTS_VOICE", "coral")
 EDGE_VOICE = os.environ.get("LOCKERBOT_EDGE_VOICE", "ko-KR-SunHiNeural")
 TTS_SPEED = float(os.environ.get("LOCKERBOT_TTS_SPEED", "1.5"))  # playback speed (OpenAI path), 1.5 = 1.5x
 EDGE_RATE = os.environ.get("LOCKERBOT_EDGE_RATE", "+43%")  # edge-tts prosody rate: 0.95 (old) x 1.5 = about +43%
-END_SILENCE = float(os.environ.get("LOCKERBOT_STT_END_SILENCE", "0.6"))  # seconds of quiet that end a sentence
+END_SILENCE = float(os.environ.get("LOCKERBOT_STT_END_SILENCE", "1.0"))  # seconds of quiet that end a sentence
 TTS_CACHE = Path(os.environ.get("LOCKERBOT_TTS_CACHE", Path.home() / ".cache/lockerbot/tts"))
 TTS_STYLE = ("자연스럽고 따뜻한 한국어 존댓말로, 친절한 안내 로봇처럼 또박또박 말해 주세요. "
              "너무 빠르지 않게, 문장 끝은 부드럽게 마무리하세요.")

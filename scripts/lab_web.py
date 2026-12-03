@@ -7,6 +7,7 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import ssl
 from threading import Condition, Thread
@@ -376,6 +377,18 @@ def handler_for(panel):
     return Handler
 
 
+def tablet_host(bound_host):
+    if bound_host != "0.0.0.0":
+        return bound_host
+    try:
+        # A UDP connect selects the source IP for the default route without sending a packet.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect(("192.0.2.1", 9))
+            return route.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
 @contextmanager
 def serve(panel, host, port, cert=None, key=None):
     if bool(cert) != bool(key):
@@ -387,8 +400,18 @@ def serve(panel, host, port, cert=None, key=None):
             http.socket = tls.wrap_socket(http.socket, server_side=True)
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
-        print(f"[LockerBot UI] {'https' if cert else 'http'}://{host}:{http.server_port} | /admin", flush=True)
         try:
+            scheme = "https" if cert else "http"
+            bound_host, bound_port = http.server_address
+            tablet_url = f"{scheme}://{tablet_host(host or bound_host)}:{bound_port}/"
+            if bound_host in ("0.0.0.0", "127.0.0.1"):
+                admin_info = f"{scheme}://localhost:{bound_port}/admin  (실행 노트북에서 접속)"
+            else:
+                admin_info = "로컬 접속을 쓰려면 --ui-host 0.0.0.0 또는 127.0.0.1로 실행하세요."
+            print("\n=============== LockerBot UI ===============\n"
+                  f"태블릿       {tablet_url}\n"
+                  f"관리자 HMI   {admin_info}\n"
+                  "============================================\n", flush=True)
             yield http
         finally:
             http.shutdown()

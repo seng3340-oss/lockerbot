@@ -25,6 +25,8 @@ bash scripts/lockerbot.sh run --ui --ui-host 0.0.0.0 --ui-port 8765 \
 
 `--ui` 옵션은 기존 `lockerbot.sh` / `run_lockerbot_lab.sh` / `lab_entry.py` 진입점에 그대로 전달됩니다. `--ui-admin` 을 빼면 관리자 동작(서랍 열기·닫기)이 꺼집니다.
 
+서버가 시작되면 터미널의 `LockerBot UI` 구분선 사이에 태블릿과 관리자 HMI 주소가 표시됩니다. `--ui-host 0.0.0.0`에서는 노트북 기본 네트워크의 IP를 태블릿 주소에 사용합니다. 네트워크를 바꿨다면 새 IP가 인증서에도 들어 있어야 합니다.
+
 ### 공용 태블릿 `/`
 
 - Android 태블릿에서 `https://<노트북 주소>:8765/` 로 접속하고 `마이크 켜기`를 누릅니다. 태블릿 마이크 소리는 기존 호출어 모델과 한국어 STT 로 보내고, 로봇 안내는 태블릿 브라우저가 읽습니다(기존 `VoiceSession`, `lab_dialog` 경로).

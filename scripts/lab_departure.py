@@ -28,6 +28,9 @@ import numpy as np
 MAX_SLIDES_PER_ITEM = 2
 TRAY_CONFIRM_MM = 30.  # a scanned item this close to where it was placed confirms the placement
 CARD_TAUGHT_TOLERANCE_MM = 25.  # the vision grasp point must be this close (XY) to the taught card_pick pose
+DRAWER_FLOOR_OFFSET_MM = -10.  # the camera reads the drawer floor ~10 mm too high (check-in's placement drops from ~10 mm up):
+#                              picks and presses use "camera floor + this" as the real floor
+PROBE_FLOOR = False  # True: measure that offset by touching the floor once per drawer opening instead of the constant
 FLOOR_PROBE_FORCE_N = 3.  # the closed fingertips touch the drawer floor: vertical force change that means contact
 FLOOR_PROBE_DOWN_MM = 14.  # look this far below the camera's floor estimate; no contact by then -> stop
 FLOOR_PROBE_ABOVE_MM = 40.
@@ -268,7 +271,10 @@ class Departure:
                 index = find_object(occupancy, label)
                 obj = occupancy.objects[index]
                 if level not in self.floor_offset:
-                    self.probe_floor(level, occupancy)
+                    if PROBE_FLOOR:
+                        self.probe_floor(level, occupancy)
+                    else:
+                        self.floor_offset[level] = DRAWER_FLOOR_OFFSET_MM
                 plan = drawer_pick(floor, obj, m.teaching, self.correction, label=label,
                                    floor_offset=self.floor_offset[level])
                 reason = space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])

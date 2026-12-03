@@ -470,8 +470,9 @@ class ReturnItemTests(unittest.TestCase):
         sequence = iter(looks)
         vision.observe_drawer.side_effect = lambda robot, calibration, floor: next(sequence)
 
-        def scan(robot, calibration, *, finger_opening_mm):
+        def scan(robot, calibration, *, finger_opening_mm, max_base_z_mm):
             self.assertEqual(lab.RG2_IDLE_OPENING / 10., finger_opening_mm)
+            self.assertEqual(lab.tray_ceiling(TEACHING), max_base_z_mm)  # airborne detections are not tray items
             if "xy" not in placed:
                 return []
             return [ItemDetection(label, (*placed["xy"], 20.), 20., 0., ())]
@@ -701,7 +702,7 @@ class PressDescentTests(unittest.TestCase):
         from lab_push_force import ForceMonitor, MoveStoppedShort
         motion = object.__new__(lab.LabMotion)
         robot = Mock()
-        states = iter([2, 2, 1, 1])
+        states = iter([2, 2, 1, 1, 1, 1])
         robot.request.side_effect = lambda key, **f: (SimpleNamespace(tool_force=[0., 0., 0., 0., 0., 0.]) if key == "tool_force"
                                                       else SimpleNamespace(robot_state=next(states)) if key == "state"
                                                       else SimpleNamespace(success=True))
@@ -757,6 +758,80 @@ class ResetToolTests(unittest.TestCase):
         import lab_departure_reset as reset
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             reset.main(["--user", "jihwan", "--item", "car_key"])
+
+
+class GraspPlacementTests(unittest.TestCase):
+    def pick(self, outline_box, label="car_key", **kwargs):
+        occ = occupancy([outline_box], [label])
+        return dep.drawer_pick(record(), occ.objects[0], TEACHING, -10., label=label, **kwargs), occ
+
+    def test_the_fingers_are_centred_on_the_middle_of_the_extent_along_the_closing_axis(self):
+        # an asymmetric item: a 40 x 20 mm body with a 14 x 12 mm head on one end (a key)
+        body = np.array([[60., 40.], [100., 40.], [100., 60.], [60., 60.]])
+        head = np.array([[100., 44.], [114., 44.], [114., 56.], [100., 56.]])
+        outline = np.vstack([body, head])
+        occ = occupancy([box(60, 114, 40, 60)], ["car_key"])
+        obj = occ.objects[0]
+        obj.polygon = outline[[0, 1, 5, 6, 2, 3]] if False else np.array([[60., 40.], [100., 40.], [100., 44.], [114., 44.],
+                                                                          [114., 56.], [100., 56.], [100., 60.], [60., 60.]])
+        obj.center = obj.polygon.mean(axis=0)  # the area centre lies toward the body
+        plan = dep.drawer_pick(record(), obj, TEACHING, -10., label="car_key", closing_deg=0.)  # fingers close along X
+        extent_mid_x = (60. + 114.) / 2.
+        self.assertAlmostEqual(extent_mid_x, plan["center"][0], delta=0.6)
+        self.assertGreater(abs(obj.center[0] - extent_mid_x), 2.)  # so the old (area centre) pick was off by this much
+        left = plan["center"][0] - plan["width"] / 2. - 60.
+        right = 114. - (plan["center"][0] + plan["width"] / 2.)
+        self.assertAlmostEqual(left, right, delta=0.6)  # the same gap on both sides
+
+    def test_the_grip_width_is_the_real_extent_along_the_closing_axis(self):
+        plan, occ = self.pick(box(60, 100, 40, 60))
+        self.assertGreaterEqual(plan["width"], 19.)
+        self.assertAlmostEqual((plan["opening"] / 10. - plan["width"]) / 2., 11., delta=0.2)  # the margin is split evenly
+
+    def test_the_lateral_shift_constant_moves_the_pick_along_the_closing_direction(self):
+        base, _ = self.pick(box(60, 100, 40, 60))
+        with patch.object(dep, "GRASP_LATERAL_SHIFT_MM", 3.):
+            shifted, _ = self.pick(box(60, 100, 40, 60))
+        step = np.array(shifted["center"]) - np.array(base["center"])
+        self.assertAlmostEqual(3., float(np.hypot(*step)), delta=0.01)
+        radians = math.radians(base["closing"])
+        self.assertAlmostEqual(3., float(step @ [math.cos(radians), math.sin(radians)]), delta=0.01)
+
+    def test_a_square_ish_item_blocked_on_one_side_is_taken_across_the_other_axis_without_pressing(self):
+        # earphone case 46 x 56 mm, its short side (X) against the left wall, the long side (Y) has room on both sides
+        deep = np.array([[0., 0., 10.], [160., 0., 10.], [160., 200., 10.], [0., 200., 10.]])
+        floor = space.floor_record(1, deep, [[1, 1]] * 4, [0.] * 6, [1., 2., 3., 4., 5., 6.], [0.] * 6, (848, 480), "x")
+        floor["observe_joints"] = [1., 2., 3., 4., 5., 6.]
+        xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 205, 1.5))
+        points = np.vstack([np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.))), slab(8, 54, 70, 126, 25.)])
+        outline = box(8, 54, 70, 126)
+        occ = space.build_occupancy(floor, space.DrawerObservation(points, [outline], 0, 0, ["ear_phone_case"]), unknown_blocks=False)
+        motion = Mock()
+        motion.teaching = TEACHING
+        motion.pose_reachable = lambda pose: True
+        departure = dep.Departure(motion, Mock(), np.eye(4), {1: floor}, correction=-10.)
+        departure.floor_offset[1] = -10.
+        first = dep.drawer_pick(floor, occ.objects[0], TEACHING, -10., label="ear_phone_case", floor_offset=-10.)
+        self.assertIsNotNone(space.grasp_clearance(occ, 0, first["opening"] / 10., first["closing"], first["width"],
+                                                   center=first["center"]))  # blocked across the short side
+        alternate = departure.alternate_grasp(1, occ, 0, first["closing"], first["width"])
+        self.assertIsNotNone(alternate)
+        self.assertGreater(alternate["width"], first["width"])  # across the longer side instead
+        self.assertLessEqual(alternate["width"], first["width"] * dep.ALT_GRASP_WIDTH_FACTOR)
+        self.assertIsNone(space.grasp_clearance(occ, 0, alternate["opening"] / 10., alternate["closing"],
+                                                alternate["width"], center=alternate["center"]))
+
+    def test_a_long_thin_item_is_never_taken_across_its_length(self):
+        occ = occupancy([box(8, 80, 40, 60)], ["lip_balm"])  # 72 x 20 mm against the wall: only the short axis is sensible
+        motion = Mock()
+        motion.teaching = TEACHING
+        motion.pose_reachable = lambda pose: True
+        departure = dep.Departure(motion, Mock(), np.eye(4), {1: record()}, correction=-10.)
+        departure.floor_offset[1] = -10.
+        plan = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10., label="lip_balm", floor_offset=-10.)
+        alternate = departure.alternate_grasp(1, occ, 0, plan["closing"], plan["width"])
+        if alternate is not None:
+            self.assertLessEqual(alternate["width"], plan["width"] * dep.ALT_GRASP_WIDTH_FACTOR)
 
 
 if __name__ == "__main__":

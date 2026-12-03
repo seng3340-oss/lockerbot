@@ -17,7 +17,7 @@ import track_card
 
 
 class TrayScanTests(unittest.TestCase):
-    def scan(self, detections, depth):
+    def scan(self, detections, depth, **kwargs):
         camera = object.__new__(vision.LabVision)
         camera._lock = RLock()
         camera._source = SimpleNamespace(intr=SimpleNamespace(cx=160., cy=120., fx=225., fy=225.))
@@ -31,7 +31,7 @@ class TrayScanTests(unittest.TestCase):
         robot.flange.return_value = [0., 0., 500., 0., 180., 0.]
         robot.tcp.return_value = ([0., 0., 250., 0., 180., 0.], 0)
         with patch.object(vision, "_predict", return_value=detections):
-            return camera.scan_items(robot, np.eye(4), samples=2, finger_opening_mm=55.)
+            return camera.scan_items(robot, np.eye(4), samples=2, finger_opening_mm=55., **kwargs)
 
     @staticmethod
     def key(x):
@@ -55,3 +55,34 @@ class TrayScanTests(unittest.TestCase):
         depth = np.zeros((240, 320), np.uint16)
         with self.assertRaisesRegex(vision.LabVisionError, "depth is unusable"):
             self.scan([self.key(255)], depth)
+
+
+class TrayCeilingTests(TrayScanTests):
+    def thin_key_in_the_air(self, depth_mm=250):
+        key = self.key(255)
+        depth = np.zeros((240, 320), np.uint16)
+        depth[key["mask"] > 0] = depth_mm
+        return key, depth
+
+    def test_without_a_ceiling_the_airborne_detection_counts_as_an_item(self):
+        key, depth = self.thin_key_in_the_air()
+        self.assertEqual(["car_key"], [item.label for item in self.scan([key], depth)])
+
+    def test_with_a_ceiling_the_airborne_detection_is_dropped_and_reported(self):
+        key, depth = self.thin_key_in_the_air()
+        with patch("builtins.print") as printed:
+            self.assertEqual([], self.scan([key], depth, max_base_z_mm=100.))
+        self.assertTrue(any("공중" in str(call.args[0]) for call in printed.call_args_list))
+
+    def test_a_real_item_lying_on_the_table_survives_the_ceiling(self):
+        key = self.key(196)
+        depth = np.zeros((240, 320), np.uint16)
+        depth[key["mask"] > 0] = 450
+        items = self.scan([key], depth, max_base_z_mm=100.)
+        self.assertEqual(["car_key"], [item.label for item in items])
+
+    def test_the_ceiling_follows_the_taught_tray_height(self):
+        import lab_entry as lab
+        teaching = {"tray_corner_a": {"tcp": [0., 0., 12.]}, "tray_corner_b": {"tcp": [1., 1., 20.]}}
+        self.assertEqual(12. + lab.TRAY_ITEM_MAX_HEIGHT_MM, lab.tray_ceiling(teaching))
+

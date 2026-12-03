@@ -27,6 +27,8 @@ import numpy as np
 
 MAX_SLIDES_PER_ITEM = 2
 CANDY_GRASP_STEP_DEG = 5
+ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the item is at most this much wider across it
+GRASP_LATERAL_SHIFT_MM = 0.  # constant shift of the pick point along the closing direction (tool +X), for a measured offset
 DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
 TRAY_CONFIRM_MM = 30.  # a scanned item this close to where it was placed confirms the placement
 CARD_TAUGHT_TOLERANCE_MM = 25.  # the vision grasp point must be this close (XY) to the taught card_pick pose
@@ -117,22 +119,30 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.
         low, high = projected.min(), projected.max()
         width = high - low
         center = center + ((low + high) / 2.) * direction
+    angles = lab.item_grasp_angles(axis, teaching["tray_pick_axis"]["tcp"][3:], period)
+    x_axis = _tool_x(angles)
+    closing = math.degrees(math.atan2(x_axis[1], x_axis[0]))
+    u = np.array([x_axis[0], x_axis[1]]) / math.hypot(x_axis[0], x_axis[1])
+    # the fingers are symmetric about the middle of the item's extent ALONG the closing direction
+    projected = (outline - center) @ u
+    mid = (projected.max() + projected.min()) / 2.
+    centroid_to_mid = float(mid)
+    width = max(width, float(projected.max() - projected.min()))  # what the pads must really span along the closing axis
     if not math.isfinite(width) or not 0. < width <= lab.RG2_MAX_OPENING_MM - lab.ITEM_OPENING_MARGIN_MM:
         raise ItemMotionError(f"{obj.label}: 깊이 윤곽의 파지 폭 {width:.0f} mm 가 RG2 범위에 맞지 않습니다.", "FAILED_UNCHANGED")
+    center = center + (mid + GRASP_LATERAL_SHIFT_MM) * u
     a, b, c = space.floor_plane(floor)
     cx, cy = (float(v) for v in center)
     plane = a * cx + b * cy + c
     bottom = plane + floor_offset  # the real floor (the camera reads it too high)
     top = plane + float(obj.height_mm)  # the item's top as the depth camera measured it: contact tests agree within 2 mm
     opening = math.ceil((width + lab.ITEM_OPENING_MARGIN_MM) * 10.)
-    angles = lab.item_grasp_angles(axis, teaching["tray_pick_axis"]["tcp"][3:], period)
     depth = lab.item_grasp_depth(top, bottom, correction)
     pick = lab.tcp_for_contact([cx, cy, top], angles, -depth)
     lower_pick = lab.tcp_for_contact([cx, cy, top], angles, -depth - DRAWER_EXTRA_GRASP_DEPTH_MM)
-    x_axis = _tool_x(angles)
     return {"label": obj.label, "width": width, "opening": opening, "angles": angles, "pick": pick,
             "above": [pick[0], pick[1], top + 80., *pick[3:]], "top": top, "bottom": bottom, "depth": depth,
-            "hold_offset": pick[2] - bottom, "closing": math.degrees(math.atan2(x_axis[1], x_axis[0])),
+            "hold_offset": pick[2] - bottom, "closing": closing, "centroid_to_mid_mm": centroid_to_mid,
             "lower_pick": lower_pick, "center": (cx, cy), "outline": outline - center}
 
 
@@ -296,22 +306,29 @@ class Departure:
 
     def prepare_tray(self):
         """Tray occupancy from one scan (items already lying there are avoided); later placements are added to it."""
-        from lab_entry import RG2_IDLE_OPENING
+        from lab_entry import RG2_IDLE_OPENING, tray_ceiling
 
         if self.tray is None:
             self.motion.taught("tray_scan")
             detections = self.vision.scan_items(self.motion.robot, self.calibration,
-                                                finger_opening_mm=RG2_IDLE_OPENING / 10.)
+                                                finger_opening_mm=RG2_IDLE_OPENING / 10.,
+                                                max_base_z_mm=tray_ceiling(self.motion.teaching))
             self.tray = tray_occupancy(self.motion.teaching, detections)
             print(f"[반환 트레이] 이미 놓인 물품 {len(detections)}개를 피해 자리를 잡습니다.", flush=True)
         return self.tray
 
     # ------------------------------------------------------------------ belongings
-    def alternate_candy_grasp(self, level, occupancy, index, closing_deg):
-        """Find the closest clear, reachable closing axis for a candy can."""
+    def alternate_grasp(self, level, occupancy, index, closing_deg, width_mm):
+        """Find the closest clear, reachable closing axis for an item whose first choice has no room for the fingers.
+
+        A candy can (round) may close across any axis. Any other item only across axes where it is not much wider than
+        its first choice (an earphone case 46 x 56 mm may be taken across its 56 mm side when the wall is on the 46 mm
+        side; a 20 x 72 mm lip balm never across its length).
+        """
         import lab_drawer_space as space
 
         obj = occupancy.objects[index]
+        round_item = obj.label == "candy_can"
         axes = sorted(range(0, 180, CANDY_GRASP_STEP_DEG),
                       key=lambda axis: abs(math.remainder(axis - closing_deg, 180.)))
         for axis in axes:
@@ -320,6 +337,8 @@ class Departure:
                                    floor_offset=self.floor_offset[level], closing_deg=axis)
             except ItemMotionError:
                 continue  # projected width plus opening margin exceeds the gripper range
+            if not round_item and plan["width"] > width_mm * ALT_GRASP_WIDTH_FACTOR:
+                continue
             if space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"],
                                      plan["width"], center=plan["center"]) is None and all(
                     self.motion.pose_reachable(plan[key]) for key in ("pick", "lower_pick", "above")):
@@ -348,13 +367,13 @@ class Departure:
                 reason = space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
                 if reason is None:
                     break
-                if label == "candy_can":
-                    alternate = self.alternate_candy_grasp(level, occupancy, index, plan["closing"])
-                    if alternate is not None:
-                        print(f"[반환] {label}: {reason} → 집기 각도 {plan['closing'] % 180.:.1f}°에서 "
-                              f"{alternate['closing'] % 180.:.1f}°로 변경합니다.", flush=True)
-                        plan = alternate
-                        break
+                # try another closing axis before pressing anything
+                alternate = self.alternate_grasp(level, occupancy, index, plan["closing"], plan["width"])
+                if alternate is not None:
+                    print(f"[반환] {label}: {reason} → 집기 각도 {plan['closing'] % 180.:.1f}°(폭 {plan['width']:.0f} mm)에서 "
+                          f"{alternate['closing'] % 180.:.1f}°(폭 {alternate['width']:.0f} mm)로 바꿔 누르지 않고 집습니다.", flush=True)
+                    plan = alternate
+                    break
                 if attempt == MAX_SLIDES_PER_ITEM:
                     raise RuntimeError(f"{label}: {MAX_SLIDES_PER_ITEM}번 끌어도 손가락 자리가 없습니다: {reason}")
                 slide, why = space.plan_center_slide(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
@@ -387,6 +406,9 @@ class Departure:
             print(f"[반환 집기] {label} · 중심 ({plan['pick'][0]:.0f}, {plan['pick'][1]:.0f}) · 윗면 Z {plan['top']:.1f} mm · "
                   f"기존 목표 Z {plan['pick'][2]:.1f} mm → 목표 Z {plan['lower_pick'][2]:.1f} mm · "
                   f"파지 위치의 계산 바닥 Z {plan['bottom']:.1f} mm · 벌림 {plan['opening'] / 10.:.1f} mm", flush=True)
+            print(f"[반환 집기 위치] 닫힘 방향 {plan['closing'] % 180.:.1f}° · 폭 {plan['width']:.1f} mm · 윤곽 면적 중심에서 "
+                  f"양끝 중점까지 {plan['centroid_to_mid_mm']:+.1f} mm 옮겼고 고정 보정 {GRASP_LATERAL_SHIFT_MM:+.1f} mm "
+                  f"→ 손가락 양쪽 여유 {(plan['opening'] / 10. - plan['width']) / 2.:.1f} mm 씩", flush=True)
             # the plan comes from the observation just taken at the drawer observation pose: go straight down from there
             m.robot.move_camera_view(m.robot.tcp()[0], plan["above"])
             m.open_for_item(plan["opening"], label)
@@ -406,7 +428,8 @@ class Departure:
             m.line(hover)
             m.robot.gripper(str(lab.RG2_IDLE_OPENING))
             m.taught("tray_scan")
-            seen = [d for d in self.vision.scan_items(m.robot, self.calibration, finger_opening_mm=lab.RG2_IDLE_OPENING / 10.)
+            seen = [d for d in self.vision.scan_items(m.robot, self.calibration, finger_opening_mm=lab.RG2_IDLE_OPENING / 10.,
+                                           max_base_z_mm=lab.tray_ceiling(m.teaching))
                     if d.label == label and math.dist(d.xyz[:2], place[:2]) <= TRAY_CONFIRM_MM]
             if len(seen) != 1:
                 raise RuntimeError(f"{label}: 트레이에 놓은 물품을 다시 확인하지 못했습니다.")

@@ -964,7 +964,7 @@ class LabVision:
     # ------------------------------------------------------------------ items
     def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,
                    conf=0.6, labels=None, min_depth_mm=150.0, max_depth_mm=1000.0,
-                   merge_mm=30.0, finger_opening_mm=None):
+                   merge_mm=30.0, finger_opening_mm=None, max_base_z_mm=None):
         """Stable item detections in BASE mm, including a planar short axis when identifiable.
 
         `samples` frames are taken while the arm stands still (flange unchanged across each
@@ -986,7 +986,7 @@ class LabVision:
             intr = self._source.intr
             deadline = time.monotonic() + timeout
             clusters, depthless, taken = [], {}, 0
-            finger_regions, excluded = None, Counter()
+            finger_regions, excluded, high = None, Counter(), Counter()
             while taken < samples:
                 if time.monotonic() >= deadline:
                     raise LabVisionTimeout(
@@ -1032,6 +1032,11 @@ class LabVision:
                         continue
                     base = np.asarray(tracker.transform_points(camera_point, after, calibration),
                                       dtype=float)
+                    if max_base_z_mm is not None and base[2] > max_base_z_mm:
+                        # something in the air (the gripper's own fingers seen from the camera), not an item on the tray
+                        high[item["label"]] += 1
+                        shown.append((mask, f"{item['label']} {item['conf']:.2f} (Z {base[2]:.0f} mm: 공중, 제외)"))
+                        continue
                     footprint = self._mask_footprint(mask, intr, base, after, calibration)
                     grasp = None if footprint is None else self._grasp_from_footprint(footprint, item["label"])
                     if grasp is None:
@@ -1053,6 +1058,10 @@ class LabVision:
                     seen.add(id(match))
                 self._preview(image, ["ITEM SCAN", f"sample {taken}/{samples}, items {len(shown)}"], outlines=shown)
 
+            if high:
+                counts = ", ".join(f"{label} {count}건" for label, count in sorted(high.items()))
+                print(f"[트레이 스캔] 트레이 위 {max_base_z_mm:.0f} mm 보다 높은 곳의 검출은 물품이 아니라 공중(그리퍼 손가락 등)이라 제외: "
+                      f"{counts}", flush=True)
             if excluded:
                 counts = ", ".join(f"{label} {count}건" for label, count in sorted(excluded.items()))
                 print(f"[트레이 스캔] 그리퍼 손가락 위치의 오검출 제외: {counts}", flush=True)

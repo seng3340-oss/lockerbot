@@ -51,6 +51,7 @@ DRAWER_SLOT_OFFSETS = {
 }
 ITEM_OPENING_MARGIN_MM = 22.  # 물품 폭에 더하는 RG2 벌림 여유(좌우 합계)
 RG2_MAX_OPENING_MM = 110.
+TRAY_ITEM_MAX_HEIGHT_MM = 100.  # 트레이에 놓인 물품(가장 높은 사탕캔 약 40 mm)의 윗면은 테이블 위 이 높이를 넘지 않는다
 RG2_IDLE_OPENING = 550  # 0.1 mm units, for empty-gripper travel
 ITEM_GRASP_DEPTH_MIN_MM = 12.  # 윗면에서 내려가 잡는 깊이 범위(높이의 절반을 이 안으로 제한)
 ITEM_GRASP_DEPTH_MAX_MM = 30.
@@ -318,14 +319,19 @@ def require_vertical_teaching(teaching, names, *, level=None):
     return above, release
 
 
-def scan_with_retries(vision, robot, calibration, attempts=4):
+def tray_ceiling(teaching):
+    """BASE Z above which a tray scan detection cannot be an item lying on the tray."""
+    return min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b")) + TRAY_ITEM_MAX_HEIGHT_MM
+
+
+def scan_with_retries(vision, robot, calibration, attempts=4, *, max_z_mm=None):
     """이동 직후에는 깊이 영상이 불안정할 수 있어, 잠시 안정시킨 뒤 일시적 실패만 다시 시도한다."""
     from lab_entry_vision import LabVisionError, LabVisionTimeout
 
     time.sleep(1.5)  # 도착 직후 자동 노출·깊이 안정화
     for attempt in range(1, attempts + 1):
         try:
-            return vision.scan_items(robot, calibration, finger_opening_mm=RG2_IDLE_OPENING / 10.)
+            return vision.scan_items(robot, calibration, finger_opening_mm=RG2_IDLE_OPENING / 10., max_base_z_mm=max_z_mm)
         except (LabVisionError, LabVisionTimeout) as error:
             if attempt == attempts:
                 raise
@@ -1281,17 +1287,19 @@ class LabMotion:
         print(f"[MoveL] 외력 감시 이동 {speed:.0f} mm/s(한계 수평 {monitor.limit_xy:g} N · 수직 {monitor.limit_z:g} N).", flush=True)
         self.robot.request("move", timeout=5., pos=list(target), vel=[speed, ROTATION_SPEED], acc=list(ACCELERATION),
                            radius=0., ref=0, mode=0, blend_type=0, sync_type=1)
-        began, seen_moving = time.monotonic(), False
+        began, seen_moving, idle_reads, last_state = time.monotonic(), False, 0, None
         try:
             while True:
                 reason = monitor.update(self.tool_force())
                 if reason:
                     raise PushForceExceeded(reason)
-                state = self.robot.request("state", timeout=0.8).robot_state
+                state = last_state = self.robot.request("state", timeout=0.8).robot_state
                 if state == MOVING:
-                    seen_moving = True
-                elif seen_moving or time.monotonic() - began > 1.:
-                    break
+                    seen_moving, idle_reads = True, 0
+                else:
+                    idle_reads += 1
+                    if (seen_moving or time.monotonic() - began > 1.) and idle_reads >= 3:
+                        break  # three readings in a row: it really stopped (one odd reading is not a stop)
                 if time.monotonic() > limit:
                     raise RuntimeError("외력 감시 이동이 제시간에 끝나지 않아 정지했습니다.")
                 time.sleep(0.03)
@@ -1303,8 +1311,10 @@ class LabMotion:
         except RuntimeError as error:
             from lab_push_force import MoveStoppedShort
 
-            if seen_moving and math.dist(self.robot.tcp()[0][:3], target[:3]) > 2.:
-                raise MoveStoppedShort(str(error)) from error  # stopped on its own before the target
+            stopped_at = self.robot.tcp()[0]
+            if seen_moving and math.dist(stopped_at[:3], target[:3]) > 2.:
+                raise MoveStoppedShort(f"{error} (로봇 상태 {last_state}, 이동 시작 후 {time.monotonic() - began:.1f}초, "
+                                       f"수직 외력 최대 {monitor.peak_z:.1f} N)") from error  # stopped on its own
             raise
 
     def in_drawer_zone(self, floor, tcp):
@@ -1856,7 +1866,7 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
     tell(f"맡길 물품이 있다면 {surface}에 놓아 주세요.")
     operator(f"{surface}에 물품을 배치했고 작업 공간에서 손을 뺐습니다.")
     motion.taught("tray_scan")
-    detections = scan_with_retries(vision, robot, calibration)
+    detections = scan_with_retries(vision, robot, calibration, max_z_mm=tray_ceiling(teaching))
     print(f"[{surface} 스캔 · BASE mm] {detections}", flush=True)
     save = lambda label, kind, location: record_store(storage, user, label, kind, location)
     if panel and detections:

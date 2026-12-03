@@ -105,7 +105,7 @@ class GuardedLineTests(unittest.TestCase):
         return [c.args[0] for c in robot.request.call_args_list]
 
     def test_a_clean_move_is_started_async_watched_and_verified(self):
-        motion, robot, modules = self.make([[0.5, -0.2, 9.0]] * 6, [2, 2, 1])
+        motion, robot, modules = self.make([[0.5, -0.2, 9.0]] * 6, [2, 2, 1, 1, 1])
         with patch.dict(sys.modules, modules), patch.object(lab.time, "sleep"):
             motion.guarded_line([10., 0., 100., 0., 180., 0.], speed=8., monitor=monitor())
         move = next(c for c in robot.request.call_args_list if c.args[0] == "move")
@@ -114,14 +114,14 @@ class GuardedLineTests(unittest.TestCase):
         modules["track_card_v4"].verify_move_arrival.assert_called_once()
 
     def test_over_limit_force_stops_the_robot_and_raises(self):
-        motion, robot, modules = self.make([[0.5, -0.2, 9.0], [14., -0.2, 9.0], [14., -0.2, 9.0]], [2, 2, 1, 1])
+        motion, robot, modules = self.make([[0.5, -0.2, 9.0], [14., -0.2, 9.0], [14., -0.2, 9.0]], [2, 2, 1, 1, 1, 1])
         with patch.dict(sys.modules, modules), patch.object(lab.time, "sleep"), self.assertRaises(pf.PushForceExceeded):
             motion.guarded_line([10., 0., 100., 0., 180., 0.], speed=8., monitor=monitor())
         self.assertIn("move_stop", self.keys(robot))
         modules["track_card_v4"].verify_move_arrival.assert_not_called()
 
     def test_a_force_service_failure_during_the_move_also_stops_the_robot(self):
-        motion, robot, modules = self.make([[0.5, -0.2, 9.0]], [2, 2, 1, 1])
+        motion, robot, modules = self.make([[0.5, -0.2, 9.0]], [2, 2, 1, 1, 1, 1])
         # the second force read fails: the iterator ends -> StopIteration is turned into a RuntimeError by request()
         original = robot.request.side_effect
 

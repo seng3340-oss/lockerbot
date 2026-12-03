@@ -107,8 +107,9 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.
         raise ItemMotionError(f"{obj.label}: 깊이 윤곽의 파지 폭 {width:.0f} mm 가 RG2 범위에 맞지 않습니다.", "FAILED_UNCHANGED")
     a, b, c = space.floor_plane(floor)
     cx, cy = (float(v) for v in obj.center)
-    bottom = a * cx + b * cy + c + floor_offset
-    top = bottom + float(obj.height_mm)
+    plane = a * cx + b * cy + c
+    bottom = plane + floor_offset  # the real floor (the camera reads it too high)
+    top = plane + float(obj.height_mm)  # the item's top as the depth camera measured it: contact tests agree within 2 mm
     opening = math.ceil((width + lab.ITEM_OPENING_MARGIN_MM) * 10.)
     angles = lab.item_grasp_angles(axis, teaching["tray_pick_axis"]["tcp"][3:], period)
     depth = lab.item_grasp_depth(top, bottom, correction)
@@ -195,7 +196,7 @@ class Departure:
         import cv2
         import lab_drawer_space as space
         import lab_entry as lab
-        from lab_push_force import ForceMonitor, PushForceExceeded
+        from lab_push_force import ForceMonitor, MoveStoppedShort, PushForceExceeded
 
         m, floor = self.motion, self.floors[level]
         a, b, c = space.floor_plane(floor)
@@ -231,7 +232,7 @@ class Departure:
         try:
             m.guarded_line([*xy, z - FLOOR_PROBE_DOWN_MM, *angles], speed=lab.PRESS_SPEED_MM_S, monitor=monitor)
             touched = None
-        except PushForceExceeded:
+        except (PushForceExceeded, MoveStoppedShort):
             touched = float(m.robot.tcp()[0][2])
         current = m.robot.tcp()[0]
         m.line([*current[:2], z + FLOOR_PROBE_ABOVE_MM, *current[3:]], speed=30.)
@@ -286,9 +287,11 @@ class Departure:
                 if slide is None:
                     raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
                 print(f"[반환] {label}: {reason} → 위에서 눌러 가운데 쪽으로 {slide.distance_mm:.0f} mm 끕니다.", flush=True)
-                touched = True
                 vertical = [math.remainder(plan["closing"] - 180., 360.), 180., 0.]
-                m.press_slide(floor, slide, plan["top"], vertical, floor_offset=self.floor_offset[level])
+                try:
+                    m.press_slide(floor, slide, plan["top"], vertical, floor_offset=self.floor_offset[level])
+                finally:  # only a drag can have moved the item; stopping while still coming down leaves it as it was
+                    touched = touched or getattr(m, "press_dragging", False) is True
             tray, tray_z = self.prepare_tray()
             shape = space.ItemShape(label, plan["outline"], plan["opening"] / 10., plan["closing"], plan["width"])
 

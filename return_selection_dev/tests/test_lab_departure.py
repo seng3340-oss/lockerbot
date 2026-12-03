@@ -153,7 +153,7 @@ class PressSlideTests(unittest.TestCase):
             self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
         self.assertEqual(1, self.activity.guarded.call_count)  # only the descent
         calls = self.activity.mock_calls
-        lift = call.line([80., 13., 114., 0., 180., 0.], speed=lab.PRESS_SPEED_MM_S)
+        lift = call.line([80., 13., 114., 0., 180., 0.], speed=lab.PRESS_LIFT_SPEED_MM_S)
         safe = call.joint("서랍 Safe Point", lab.SAFE)
         reset = call.robot.gripper(str(lab.RG2_IDLE_OPENING))
         self.assertLess(calls.index(lift), calls.index(safe))
@@ -702,7 +702,7 @@ class PressDescentTests(unittest.TestCase):
         from lab_push_force import ForceMonitor, MoveStoppedShort
         motion = object.__new__(lab.LabMotion)
         robot = Mock()
-        states = iter([2, 2, 1, 1, 1, 1])
+        states = iter([2, 2] + [1] * 500)
         robot.request.side_effect = lambda key, **f: (SimpleNamespace(tool_force=[0., 0., 0., 0., 0., 0.]) if key == "tool_force"
                                                       else SimpleNamespace(robot_state=next(states)) if key == "state"
                                                       else SimpleNamespace(success=True))
@@ -715,7 +715,8 @@ class PressDescentTests(unittest.TestCase):
                                                 verify_move_arrival=Mock(side_effect=RuntimeError("도착 확인 실패")))}
         monitor = ForceMonitor(10.)
         monitor.calibrate([[0., 0., 0.]] * 4)
-        with patch.dict(sys.modules, mod), patch.object(lab.time, "sleep"), self.assertRaises(MoveStoppedShort):
+        with patch.dict(sys.modules, mod), patch.object(lab.time, "sleep"), \
+                patch.object(lab, "GUARDED_STALL_SECONDS", 0.05), self.assertRaises(MoveStoppedShort):
             motion.guarded_line([80., 13., -11., 0., 180., 0.], speed=5., monitor=monitor)
 
 

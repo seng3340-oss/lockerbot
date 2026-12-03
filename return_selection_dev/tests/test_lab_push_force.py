@@ -1,5 +1,6 @@
 """External-force guard for the wall push: baseline/limits (pure) and the watched move (fake robot)."""
 
+import itertools
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -86,13 +87,15 @@ class GuardedLineTests(unittest.TestCase):
         robot = Mock()
         robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)
         robot.check_segments.return_value = True
-        forces, states = iter(forces), iter(states)
+        forces, states = iter(forces), itertools.chain(states, itertools.repeat(1))
 
         def request(key, **fields):
             if key == "tool_force":
                 return SimpleNamespace(tool_force=next(forces) + [0., 0., 0.])
             if key == "state":
                 return SimpleNamespace(robot_state=next(states))
+            if key == "move":
+                robot.tcp.return_value = (list(fields["pos"]), 0)  # the fake robot arrives at once
             return SimpleNamespace(success=True)
         robot.request.side_effect = request
         robot.client = {"tool_force": (Mock(), Mock())}
@@ -142,6 +145,33 @@ class GuardedLineTests(unittest.TestCase):
         with patch.dict(sys.modules, modules), self.assertRaises(RuntimeError):
             motion.guarded_line([10., 0., 100., 0., 180., 0.], speed=8., monitor=monitor())
         self.assertNotIn("move", self.keys(robot))
+
+    def test_a_state_flag_that_never_says_moving_does_not_end_the_watch_while_the_robot_is_still_coming(self):
+        motion, robot, modules = self.make([[0.5, -0.2, 9.0]] * 200, [1] * 200)  # the flag stays "standby" the whole time
+        positions = iter([100., 99., 98., 97., 96., 95., 94., 93., 92., 91., 90.])
+        robot.request.side_effect = lambda key, **f: (
+            SimpleNamespace(tool_force=[0.5, -0.2, 9.0, 0., 0., 0.]) if key == "tool_force"
+            else SimpleNamespace(robot_state=1) if key == "state" else SimpleNamespace(success=True))
+        robot.tcp.side_effect = lambda: ([0., 0., next(positions, 90.), 0., 180., 0.], 0)
+        with patch.dict(sys.modules, modules), patch.object(lab.time, "sleep"):
+            motion.guarded_line([0., 0., 90., 0., 180., 0.], speed=5., monitor=monitor())
+        self.assertNotIn("move_stop", self.keys(robot))
+        forces_read = self.keys(robot).count("tool_force")
+        self.assertGreaterEqual(forces_read, 8)  # the force stayed watched until the tool really arrived
+        modules["track_card_v4"].verify_move_arrival.assert_called_once()
+
+    def test_a_robot_that_stopped_short_is_stopped_and_reported(self):
+        from lab_push_force import MoveStoppedShort
+        motion, robot, modules = self.make([[0.5, -0.2, 9.0]] * 500, [2, 2])
+        robot.request.side_effect = lambda key, **f: (
+            SimpleNamespace(tool_force=[0.5, -0.2, 9.0, 0., 0., 0.]) if key == "tool_force"
+            else SimpleNamespace(robot_state=1) if key == "state" else SimpleNamespace(success=True))
+        robot.tcp.return_value = ([0., 0., 95., 0., 180., 0.], 0)  # frozen 5 mm short of a 90 mm target
+        modules["track_card_v4"].verify_move_arrival.side_effect = RuntimeError("도착 확인 실패")
+        with patch.dict(sys.modules, modules), patch.object(lab.time, "sleep"), \
+                patch.object(lab, "GUARDED_STALL_SECONDS", 0.05), self.assertRaises(MoveStoppedShort):
+            motion.guarded_line([0., 0., 90., 0., 180., 0.], speed=5., monitor=monitor())
+        self.assertIn("move_stop", self.keys(robot))
 
 
 class ToolForceReadingTests(unittest.TestCase):

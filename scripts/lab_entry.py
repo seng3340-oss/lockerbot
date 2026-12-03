@@ -103,6 +103,9 @@ PRESS_FORCE_N = 3.  # 벽쪽 물품을 위에서 누를 때: 수직 외력이 �
 PRESS_EXTRA_MM = 4.  # 측정한 윗면보다 이만큼 아래까지만 내려가 본다(닿지 않으면 허공이므로 끌지 않음)
 PRESS_FLOOR_GUARD_MM = 3.  # 누르는 손끝은 서랍 바닥 위 이 높이 아래로 내려가지 않는다
 PRESS_SPEED_MM_S = 5.
+GUARDED_STALL_SECONDS = 1.5  # a watched move whose position has not changed for this long has stopped
+GUARDED_ARRIVE_MM = 1.5
+PRESS_LIFT_SPEED_MM_S = 30.  # straight up after a press stage went wrong (the slow 5 mm/s is only for coming down onto the item)
 SLIDE_SPEED_MM_S = 8.
 SLIDE_STROKE_MM = 10.  # 끌기를 이 거리씩 끊어 외력을 확인한다
 SLIDE_EXTRA_DOWN_N = 5.  # 끄는 동안 누르는 힘이 처음보다 이만큼 더 커지면 멈춘다
@@ -1288,19 +1291,27 @@ class LabMotion:
         self.robot.request("move", timeout=5., pos=list(target), vel=[speed, ROTATION_SPEED], acc=list(ACCELERATION),
                            radius=0., ref=0, mode=0, blend_type=0, sync_type=1)
         began, seen_moving, idle_reads, last_state = time.monotonic(), False, 0, None
+        history = []  # (time, tcp xyz): the robot's own position, not just its state flag, says whether it is still moving
         try:
             while True:
                 reason = monitor.update(self.tool_force())
                 if reason:
                     raise PushForceExceeded(reason)
                 state = last_state = self.robot.request("state", timeout=0.8).robot_state
+                now = time.monotonic()
+                tcp = self.robot.tcp()[0]
+                history = [(t, p) for t, p in history if now - t <= GUARDED_STALL_SECONDS] + [(now, tcp[:3])]
                 if state == MOVING:
                     seen_moving, idle_reads = True, 0
                 else:
                     idle_reads += 1
-                    if (seen_moving or time.monotonic() - began > 1.) and idle_reads >= 3:
-                        break  # three readings in a row: it really stopped (one odd reading is not a stop)
-                if time.monotonic() > limit:
+                if math.dist(tcp[:3], target[:3]) <= GUARDED_ARRIVE_MM and idle_reads >= 2:
+                    break  # arrived
+                stalled = (now - began > GUARDED_STALL_SECONDS and now - history[0][0] >= GUARDED_STALL_SECONDS * 0.9
+                           and math.dist(history[0][1], tcp[:3]) < 0.3)
+                if idle_reads >= 3 and stalled:
+                    break  # no longer moving and not at the target: stopped short
+                if now > limit:
                     raise RuntimeError("외력 감시 이동이 제시간에 끝나지 않아 정지했습니다.")
                 time.sleep(0.03)
         except BaseException:
@@ -1311,9 +1322,12 @@ class LabMotion:
         except RuntimeError as error:
             from lab_push_force import MoveStoppedShort
 
+            self.stop_motion()  # never leave a half-finished move running without the force watch
             stopped_at = self.robot.tcp()[0]
-            if seen_moving and math.dist(stopped_at[:3], target[:3]) > 2.:
+            if math.dist(stopped_at[:3], target[:3]) > 2.:
                 raise MoveStoppedShort(f"{error} (로봇 상태 {last_state}, 이동 시작 후 {time.monotonic() - began:.1f}초, "
+                                       f"수직 외력 최대 {monitor.peak_z:.1f} N)") from error  # stopped on its own
+            raise MoveStoppedShort(f"{error} (로봇 상태 {last_state}, 이동 시작 후 {time.monotonic() - began:.1f}초, "
                                        f"수직 외력 최대 {monitor.peak_z:.1f} N)") from error  # stopped on its own
             raise
 
@@ -1485,7 +1499,7 @@ class LabMotion:
             raise RuntimeError("끌기 경로 안에서 정지한 자세를 확인할 수 없습니다.")
         clear_z = max(current[2], top_z + 80., floor["observe_tcp"][2])
         if clear_z > current[2]:
-            self.line([*current[:2], clear_z, *current[3:]], speed=PRESS_SPEED_MM_S)
+            self.line([*current[:2], clear_z, *current[3:]], speed=PRESS_LIFT_SPEED_MM_S)
         self.joint("서랍 Safe Point", SAFE)
         self.robot.gripper(str(RG2_IDLE_OPENING))
         time.sleep(1.)

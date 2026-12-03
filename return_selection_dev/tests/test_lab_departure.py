@@ -924,3 +924,17 @@ class WallMergeTests(unittest.TestCase):
         slide, why = space.plan_center_slide(occ, 0, width + 22., axis, width)
         self.assertIsNotNone(slide, why)
         self.assertLess(slide.direction[1], 0.)  # away from the wall
+
+
+class PerUserItemTests(unittest.TestCase):
+    def test_two_members_can_each_store_a_car_key(self):
+        from lockerbot_storage import Storage
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "lab.sqlite3"
+            for user in ("jihwan", "soeun"):
+                storage = lab.open_storage(db, user, user)
+                lab.record_store(storage, user, "car_key", "BELONGING", "drawer:main:level:1")
+            storage = Storage(db)
+            for user in ("jihwan", "soeun"):
+                (row,) = storage.list_items(user)
+                self.assertEqual((f"{user}_car_key", "car_key", "STORED"), (row["item_id"], row["name"], row["status"]))

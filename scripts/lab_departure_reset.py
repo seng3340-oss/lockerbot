@@ -39,6 +39,8 @@ def main(argv=None):
     storage.initialize_departure()
     if not args.clear_only:
         rows = {row["item_id"]: row for row in storage.list_items(args.user)}
+        if args.item not in rows and f"{args.user}_{args.item}" in rows:
+            args.item = f"{args.user}_{args.item}"  # car_key -> jihwan_car_key (belongings are per user)
         if args.item not in rows:
             parser.error(f"{args.user} 의 물품에 {args.item} 이 없습니다: {sorted(rows)}")
         if args.location == "badge-slot":

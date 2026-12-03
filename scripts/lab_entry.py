@@ -1731,10 +1731,13 @@ def open_storage(path, user_id, display_name):
     return storage
 
 
-def record_store(storage, user_id, item_id, kind, location):
+def record_store(storage, user_id, label, kind, location):
+    """STORE result for one of this user's items. A belonging's item_id is per user (jihwan_car_key): every member can
+    own a car key; its name stays the vision class (car_key). A card's class is already per user (soeun_card)."""
+    item_id = label if kind == "ACCESS_CARD" else f"{user_id}_{label}"
     rows = {row["item_id"]: row for row in storage.list_items(user_id)}
     if item_id not in rows:
-        storage.register_item(item_id, user_id, item_id, kind)
+        storage.register_item(item_id, user_id, label, kind)
         rows = {row["item_id"]: row for row in storage.list_items(user_id)}
     storage.record_item_result(user_id, item_id, "STORE", outcome="SUCCESS",
                                target_location=location, event_id=str(uuid4()),

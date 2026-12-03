@@ -125,8 +125,8 @@ class InventoryTest(RecordsCase):
 
     def test_unknown_item_is_flagged_on_its_last_confirmed_floor(self):
         db = Storage(self.db)
-        row = {r["item_id"]: r for r in db.list_items("hojin")}["lip_balm"]
-        db.record_item_result("hojin", "lip_balm", "RETURN", outcome="UNKNOWN", target_location="tray:1",
+        row = {r["item_id"]: r for r in db.list_items("hojin")}["hojin_lip_balm"]
+        db.record_item_result("hojin", "hojin_lip_balm", "RETURN", outcome="UNKNOWN", target_location="tray:1",
                               event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc),
                               expected_updated_at=row["updated_at"], reason="not seen on the tray")
         items = lab_web.Panel(self.db).inventory(2)["items"]
@@ -134,8 +134,8 @@ class InventoryTest(RecordsCase):
 
     def test_items_back_with_their_owner_are_not_listed(self):
         db = Storage(self.db)
-        row = {r["item_id"]: r for r in db.list_items("jihwan")}["car_key"]
-        db.record_item_result("jihwan", "car_key", "RETURN", outcome="SUCCESS", target_location="tray:1",
+        row = {r["item_id"]: r for r in db.list_items("jihwan")}["jihwan_car_key"]
+        db.record_item_result("jihwan", "jihwan_car_key", "RETURN", outcome="SUCCESS", target_location="tray:1",
                               event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc),
                               expected_updated_at=row["updated_at"])
         self.assertEqual([i["item"] for i in lab_web.Panel(self.db).inventory(1)["items"]], ["이어폰 케이스"])

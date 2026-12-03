@@ -64,6 +64,11 @@ class UnexpectedStartPose(RuntimeError):
     """경로 검사에서 시작할 자세와 실제 TCP 자세가 일치하지 않는다."""
 
 
+# 그리퍼가 busy로 거절하면 이 간격으로 이 시간까지 다시 보낸다.
+GRIPPER_BUSY_REASON = "Gripper busy"
+GRIPPER_BUSY_RETRY_INTERVAL = 0.1  # s
+GRIPPER_BUSY_RETRY_SECONDS = 3.0  # s
+
 class ApproachRobot(Robot):
     def __init__(self, prefix):
         from dsr_msgs2.srv import GetCurrentTcp, GetRobotState, SetCurrentTcp, SetRobotMode
@@ -101,12 +106,24 @@ class ApproachRobot(Robot):
 
     def gripper(self, command):
         # o는 열기, c는 닫기다. 서비스 응답은 명령 전달을 뜻한다.
-        try:
-            response = self.request("gripper", timeout=2, command=command)
-        except RuntimeError as error:
-            print(f"[그리퍼] 명령 {command!r} 실패: {error}", flush=True)
-            raise
-        print(f"[그리퍼] 명령 {command!r} 수락: {response.message or '-'}", flush=True)
+        # 드라이버는 직전 명령을 처리하는 동안(busy) 새 명령을 거절한다. busy 거절만 잠시 뒤 다시 보내고,
+        # safety 등 다른 거절은 그대로 멈춘다.
+        deadline = time.monotonic() + GRIPPER_BUSY_RETRY_SECONDS
+        retries = 0
+        while True:
+            try:
+                response = self.request("gripper", timeout=2, command=command)
+                break
+            except RuntimeError as error:
+                if GRIPPER_BUSY_REASON in str(error) and time.monotonic() < deadline:
+                    retries += 1
+                    time.sleep(GRIPPER_BUSY_RETRY_INTERVAL)
+                    continue
+                print(f"[그리퍼] 명령 {command!r} 실패" + (f"(busy 재시도 {retries}회 후)" if retries else "")
+                      + f": {error}", flush=True)
+                raise
+        print(f"[그리퍼] 명령 {command!r} 수락" + (f"(busy 재시도 {retries}회)" if retries else "")
+              + f": {response.message or '-'}", flush=True)
         return response
 
     def check_path(self, expected_start, destination, deadline):

@@ -1,4 +1,4 @@
-name: LockerBot 100-utterance live benchmark
+name: LockerBot v1 v7 v8 v9 live benchmark
 on:
   push:
     branches:
@@ -25,7 +25,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lockerbot-live"
           cd "$RUNNER_TEMP/lockerbot-live"
           repo=https://github.com/seng3340-oss/lockerbot.git
-          curl -fsSL --retry 3 -o benchmark_live.py https://raw.githubusercontent.com/seng3340-oss/lockerbot/1f0fd9ec03ca272d7dbfc35e6c707658d89bd271/scripts/lockerbot_voice_live_benchmark.py
+          curl -fsSL --retry 3 -o benchmark_live.py https://raw.githubusercontent.com/seng3340-oss/lockerbot/79dfa4eee88e55cd761988e94371f4ad50e9234f/scripts/lockerbot_voice_live_benchmark.py
 
           fetch_pinned() {
             local name="$1" sha="$2"
@@ -41,7 +41,6 @@ jobs:
             test "$(git -C "$name" rev-parse HEAD)" = "$sha"
           }
           fetch_pinned original 04ecc088f9678818c2c6bbbcdf5a94eb72ebb5db scripts
-          fetch_pinned v3 4ce71d1c49908ea29ee49f47f08bc78964d8867a ws_cobot2/src/lockerbot_voice
           fetch_pinned v8 7ac6e9a4f54d4b31b005a50e87c04199ce6fd213 ws_cobot2/src/lockerbot_voice
           fetch_pinned v9 27a58843c4cfaab48b831a7f674abdd06a7a4dd8 \
             ws_cobot2/src/lockerbot_voice ws_cobot2/src/lockerbot_world ws_cobot2/src/lockerbot_storage
@@ -59,7 +58,7 @@ jobs:
             -r v9/ws_cobot2/src/lockerbot_world/requirements.txt
           .venv/bin/python -m py_compile benchmark_live.py
 
-      - name: Run the same 100 WAVs through all nine versions
+      - name: Run the same 100 WAVs through v1 v7 v8 and v9
         shell: bash
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -72,7 +71,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: lockerbot-voice-live-results
+          name: lockerbot-voice-live-v1-v7-v8-v9
           path: ${{ runner.temp }}/lockerbot-live/LockerBot_Voice_Live_API_Results/
           if-no-files-found: ignore
           retention-days: 30

@@ -57,7 +57,7 @@ const hm = date => String(date.getHours()).padStart(2, "0") + ":" + String(date.
 let model = null;          // last /api/state
 let online = false;
 let demo = null;           // demo.js controller (server demo mode only)
-let mic = null, micBusy = false, micError = "", audioSending = false;
+let mic = null, micBusy = false, micError = "";
 let spokenNotice = null;
 const sigs = {};           // per-view render signatures: rebuild the DOM only when the data changed
 const changed = {};        // person id -> expiry time of the "just changed" outline
@@ -496,12 +496,34 @@ $("microphone").onclick = async () => {
     if (context.sampleRate !== 16000) throw new Error("이 브라우저에서 16 kHz 마이크 처리를 시작할 수 없어요.");
     await context.audioWorklet.addModule("/mic.js");
     const node = new AudioWorkletNode(context, "locker-mic");
+    const pendingAudio = [];
+    const maxPendingFrames = 4;
+    let audioSending = false;
+    let queuedTurn = null;
+    const listeningTurn = () => online && model?.listening && !window.speechSynthesis?.speaking
+      ? `${model.listening}:${model.notice}` : null;
     node.port.onmessage = async ({data}) => {
-      if (!model?.listening || audioSending || !online || window.speechSynthesis?.speaking) return;
+      const turn = listeningTurn();
+      if (turn !== queuedTurn) {
+        pendingAudio.length = 0;
+        queuedTurn = turn;
+      }
+      if (!turn) return;
+      // Keep up to 640 ms while a request is in flight. The server accepts up to four worklet chunks per upload.
+      if (pendingAudio.length === maxPendingFrames) pendingAudio.shift();
+      pendingAudio.push(data);
+      if (audioSending) return;
       audioSending = true;
-      try { await fetch("/api/audio", {method: "POST", body: data, signal: AbortSignal.timeout(1000)}); }
-      catch { /* 다음 프레임이 다시 보낸다 */ }
-      finally { audioSending = false; }
+      try {
+        while (pendingAudio.length && queuedTurn === listeningTurn()) {
+          const batch = new Blob(pendingAudio.splice(0));
+          try { await fetch("/api/audio", {method: "POST", body: batch, signal: AbortSignal.timeout(1000)}); }
+          catch { /* 연결이 돌아오면 다음 묶음부터 보낸다. */ }
+        }
+      } finally {
+        if (queuedTurn !== listeningTurn()) pendingAudio.length = 0;
+        audioSending = false;
+      }
     };
     const mute = context.createGain();
     mute.gain.value = 0;

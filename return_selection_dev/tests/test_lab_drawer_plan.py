@@ -456,6 +456,41 @@ class ObserveDrawerTests(unittest.TestCase):
             observation = vision.observe_drawer(Mock(), np.eye(4), {"corners_base_mm": [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0]]})
         self.assertEqual(1, observation.unprojected)
 
+    floor = {"corners_base_mm": [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0]]}
+
+    def test_a_detection_far_outside_the_drawer_square_is_ignored(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        mask = np.zeros((480, 848), np.uint8)
+        mask[200:260, 780:840] = 255   # a foot beside the drawer (the stub puts it 400 mm away)
+        vision, predict = self.make(depth, mask, np.array([[400., 400.], [420., 400.], [420., 420.]], np.float32))
+        vision._tracker.transform_points = lambda p, f, c: np.array([400., 400., 5.])  # 300 mm away from the drawer
+        with predict, patch("builtins.print") as printed:
+            observation = vision.observe_drawer(Mock(), np.eye(4), self.floor)
+        self.assertEqual(0, len(observation.item_polygons))
+        self.assertEqual(0, observation.unprojected)
+        self.assertTrue(any("밖이라 무시" in str(call) for call in printed.call_args_list))
+
+    def test_an_unlocatable_foot_outside_the_square_does_not_make_the_level_untrusted(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        mask = np.zeros((480, 848), np.uint8)
+        mask[200:260, 780:840] = 255
+        depth[mask > 0] = 0  # no depth: located only by projecting the silhouette on the floor
+        vision, predict = self.make(depth, mask, np.array([[400., 400.], [420., 400.], [420., 420.]], np.float32))
+        with predict:
+            observation = vision.observe_drawer(Mock(), np.eye(4), self.floor)
+        self.assertEqual(0, observation.unprojected)
+        self.assertEqual(0, len(observation.item_polygons))
+
+    def test_an_item_inside_or_against_the_drawer_wall_is_kept(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        mask = np.zeros((480, 848), np.uint8)
+        mask[200:260, 380:460] = 255
+        vision, predict = self.make(depth, mask, np.array([[1., 1.], [30., 1.], [30., 20.], [1., 20.]], np.float32))
+        with predict:
+            observation = vision.observe_drawer(Mock(), np.eye(4), self.floor)  # centre ~ (0, 0): on the corner, within the margin
+        self.assertEqual(1, len(observation.item_polygons))
+
+
 
 class ModelAnchorTests(unittest.TestCase):
     def test_card_and_table_model_stays_anchored_to_the_upper_handle_whatever_the_item_priority(self):

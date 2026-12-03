@@ -39,6 +39,7 @@ CAMERA_SIZE = (848, 480)  # same size as the v5 close-range camera (CLOSE_CAMERA
 MAX_MISSING_FRAMES = 30
 STATIONARY_MM = 0.5  # same stop tolerances as track_card_v3.read_card
 STATIONARY_DEG = 0.25
+DRAWER_DETECT_MARGIN_MM = 15.  # a detection whose centre is farther than this outside the drawer's taught floor is not in the drawer
 TRAY_FINGER_MARGIN_MM = 6.
 TRAY_FINGER_REACH_BEHIND_TCP_MM = 60.
 TRAY_FINGER_DEPTH_MARGIN_MM = 20.
@@ -924,13 +925,29 @@ class LabVision:
                     & (base[:, 1] >= low[1]) & (base[:, 1] <= high[1]))
             base = base[keep]
             polygons, labels, unprojected, shown = [], [], 0, []
+            floor_z = float(np.mean(corners[:, 2]))
+            contour = corners[:, :2].astype(np.float32).reshape(-1, 1, 2)
             for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz, device=self._device):
                 mask = item["mask"]
+                point = self._mask_point(mask, depth, intr, 100., 1000.)
+                center = None if point is None else np.asarray(transform(point, flange, calibration), dtype=float)
+                # Where is it? Only what is inside the drawer's floor square matters: a person's foot or anything else
+                # the camera sees around the drawer is ignored (it used to make the whole level untrusted and stop the run).
+                place = None if center is None else center[:2]
+                if place is None:
+                    seen_on_floor = self._mask_footprint(mask, intr, np.array([0., 0., floor_z]), flange, calibration)
+                    if seen_on_floor is not None and len(seen_on_floor) >= 3:
+                        place = np.asarray(seen_on_floor, dtype=float)[:, :2].mean(axis=0)
+                if place is not None:
+                    outside = -float(cv2.pointPolygonTest(contour, (float(place[0]), float(place[1])), True))
+                    if outside > DRAWER_DETECT_MARGIN_MM:
+                        shown.append((mask, f"{item['label']} {item['conf']:.2f} (서랍 밖, 무시)"))
+                        print(f"[서랍 관측] {item['label']} {item['conf']:.2f}: 중심 ({place[0]:.0f}, {place[1]:.0f}) 이 서랍 바닥 "
+                              f"네모에서 {outside:.0f} mm 밖이라 무시합니다.", flush=True)
+                        continue
                 shown.append((mask, f"{item['label']} {item['conf']:.2f}"))
                 footprint = None
-                point = self._mask_point(mask, depth, intr, 100., 1000.)
-                if point is not None:
-                    center = np.asarray(transform(point, flange, calibration), dtype=float)
+                if center is not None:
                     footprint = self._mask_footprint(mask, intr, center, flange, calibration)
                 if footprint is not None and len(footprint) >= 3:
                     polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))
@@ -950,7 +967,6 @@ class LabVision:
                 else:
                     # 깊이가 거의 없는 물품(반짝이는 케이스·형광등 반사): 실루엣을 서랍 바닥 높이에 투영한다.
                     # 바닥 높이에 투영한 실루엣은 물품 전체(윗면·옆면)를 덮으므로 실제보다 크게(안전하게) 막힌다.
-                    floor_z = float(np.mean(corners[:, 2]))
                     footprint = self._mask_footprint(mask, intr, np.array([0., 0., floor_z]), flange, calibration)
                     if footprint is not None and len(footprint) >= 3:
                         polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))

@@ -4,7 +4,6 @@
 # ==================== Python Imports ==================== #
 # ======================================================== #
 import numpy as np
-import threading
 
 
 # ======================================================== #
@@ -27,7 +26,7 @@ from control_msgs.action import GripperCommand
 from sensor_msgs.msg import JointState
 from onrobot_rg_msgs.srv import GripperPose
 
-from onrobot_rg_msgs.msg import OnRobotRGInput, OnRobotRGOutput
+from onrobot_rg_msgs.msg import OnRobotRGOutput
 from onrobot_rg_msgs.srv import SetCommand
 
 class OnRobotRGNode(Node):
@@ -48,8 +47,6 @@ class OnRobotRGNode(Node):
         super().__init__(nodeName)
         
         self.reentrant = ReentrantCallbackGroup()
-        self._command_lock = threading.RLock()
-        self._status_faulted = False
         
         self.initParams()
         
@@ -88,8 +85,7 @@ class OnRobotRGNode(Node):
             case 'isaac':
                 self.initIsaacSim()
                 
-        self.command.rgwd = round(min(self.max_width, self.gripper.getStatus()['width'] * 10))
-        self.status_pub = self.create_publisher(OnRobotRGInput, '/onrobot/status', 1)
+        self.command.rgwd = (int)(min(self.max_width, self.gripper.getStatus()['width']))
         
 
     def __del__(self):
@@ -214,28 +210,14 @@ class OnRobotRGNode(Node):
         return res
     
     def getStatus(self):
-        with self._command_lock:
-            if self._status_faulted:
-                return  # Do not republish cached feedback after a failed read.
-            try:
-                self.status = self.gripper.getStatus()
-                msg = JointState()
-                msg.header.stamp = self.get_clock().now().to_msg()
-                msg.name = self.joint_names
-                joint_angle = self.status['joint_angle']
-                msg.position = [float(joint_angle * ratio) for ratio in self.mimic_ratios]
-                msg.effort = ([float(self.command.rgfr)/10 for _ in self.mimic_ratios]) if self.status['busy'] else ([0.0 for _ in self.mimic_ratios])
-                self.joint_states_pub.publish(msg)
-                if self.control == 'modbus':
-                    status = OnRobotRGInput()
-                    status.gfof = self.status['offset_units']
-                    status.ggwd = self.status['raw_width_units']
-                    status.gsta = self.status['status_bits']
-                    status.gwdf = self.status['width_units']
-                    self.status_pub.publish(status)
-            except Exception as exc:
-                self._status_faulted = True
-                self.get_logger().error(f'OnRobot feedback unavailable: {exc}; check physical state before restart')
+        self.status = self.gripper.getStatus()
+        msg = JointState()
+        msg.header.stamp = self.time.to_msg()
+        msg.name = self.joint_names
+        joint_angle = self.status['joint_angle']
+        msg.position = [joint_angle * ratio for ratio in self.mimic_ratios]
+        msg.effort = ([((float)(self.command.rgfr))/10 for _ in self.mimic_ratios]) if self.status['busy'] else ([0.0 for _ in self.mimic_ratios])
+        self.joint_states_pub.publish(msg)
         
     """
         Convert gripper width to joint value
@@ -304,26 +286,12 @@ class OnRobotRGNode(Node):
     def sendCommandCallback(self, req, res):
         """ Handles sending commands via socket connection. """
         
-        with self._command_lock:
-            try:
-                command = req.command
-                if (command not in ('c', 'o', 'i', 'd') and not (
-                        command.isdecimal() and str(int(command)) == command
-                        and 0 <= int(command) <= self.max_width)):
-                    raise ValueError('Expected c/o/i/d or width in 0.1mm')
-                if self._status_faulted:
-                    raise RuntimeError('Previous feedback failed; check physical state')
-                actual = self.gripper.getStatus()
-                if actual['busy'] or actual.get('status_bits', 0) & ~3:
-                    raise RuntimeError('Gripper busy or safety state active')
-                self.genCommand(command)
-                self.gripper.sendCommand(float(self.command.rgfr)/10,
-                    self.widthToJointValue(float(self.command.rgwd)/10000), self.command.rctr)
-                res.success = True  # Write acknowledged; NOT proof of grip or release.
-                res.message = 'Accepted; confirm /onrobot/status for completion'
-            except Exception as exc:
-                res.success = False
-                res.message = str(exc)
+        self.genCommand(str(req.command))
+        
+        self.gripper.sendCommand(((float)(self.command.rgfr))/10, 
+            self.widthToJointValue(((float)(self.command.rgwd))/10000), self.command.rctr)
+        res.success = True
+        res.message = ""
         return res
 
     """

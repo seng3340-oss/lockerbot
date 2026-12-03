@@ -223,6 +223,20 @@ def actual_request(client,gate,payload):
             return {"response":None,"attempts":tries,"error":f"HTTP {http}" if http else type(ex).__name__}
     raise AssertionError("Request attempt limit reached without a result")
 
+def save_receipt(path,key,record):
+    response=record.get("response")
+    usage=getattr(response,"usage",None)
+    detail=getattr(usage,"input_tokens_details",None)
+    snapshot=None if response is None else {
+        "status":response.status,"model":response.model,"output_text":response.output_text,
+        "usage":None if usage is None else {"input_tokens":usage.input_tokens,
+          "output_tokens":usage.output_tokens,"cached_tokens":getattr(detail,"cached_tokens",None)},
+    }
+    with path.open("a",encoding="utf-8") as f:
+        f.write(json.dumps({"version":key[0],"id":key[1],"response":snapshot,
+                            "attempts":record["attempts"],"error":record["error"]},ensure_ascii=False)+"\n")
+
+
 def run_requests(prepared):
     client=OpenAI(api_key=os.environ["OPENAI_API_KEY"],timeout=22.0,max_retries=0)
     gate=RateGate()
@@ -230,8 +244,11 @@ def run_requests(prepared):
     if not paired:
         return {}
     results={}
+    checkpoint=out/"api_responses_checkpoint.jsonl"
+    checkpoint.write_text("")
     first,payload=paired.pop(0)
     results[first]=actual_request(client,gate,payload)
+    save_receipt(checkpoint,first,results[first])
     print("API_PREFLIGHT",json.dumps({"job":first,"success":results[first]["response"] is not None,
                                      "status":results[first]["error"],"rpm_budget":gate.requests,
                                      "tpm_budget":gate.tokens,"scheduled":len(prepared)}),flush=True)
@@ -240,7 +257,9 @@ def run_requests(prepared):
     with ThreadPoolExecutor(max_workers=9) as workers:
         tasks={workers.submit(actual_request,client,gate,request):key for key,request in paired}
         for task in as_completed(tasks):
-            results[tasks[task]]=task.result()
+            key=tasks[task]
+            results[key]=task.result()
+            save_receipt(checkpoint,key,results[key])
             if len(results)%25==0 or len(results)==len(prepared):
                 print("API_PROGRESS",len(results),len(prepared),flush=True)
     return results
@@ -327,7 +346,7 @@ def grade_all(world,decoded,prepared,receipts):
                  gpt_actual_input=sum(r["gpt_input_tokens_actual"] or 0 for r in details),
                  gpt_actual_output=sum(r["gpt_output_tokens_actual"] or 0 for r in details),
                  gpt_actual_response_mean_s=round(shared["statistics"].mean(times),3) if times else None,
-                 gpt_actual_response_p95_s=round(shared["percentile"](times,95),3) if times else None,
+                 gpt_actual_response_p95_s=round(float(shared["np"].percentile(times,95)),3) if times else None,
                  plan_generated=sum(r["status"]=="planned" for r in plans),plan_correct=sum(r["correct"] for r in plans),
                  plan_excluded_errors=sum(r["exclude_violation"] for r in plans))
         overall[v]=s

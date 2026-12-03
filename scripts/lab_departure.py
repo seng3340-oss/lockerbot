@@ -27,6 +27,9 @@ import numpy as np
 
 MAX_SLIDES_PER_ITEM = 2
 CANDY_GRASP_STEP_DEG = 5
+REFINE_DISTANCES_MM = (200., 180., 220., 160., 240.)  # camera-to-item distance of the close look straight above the item
+REFINE_MATCH_MM = 25.  # the close look must find the item within this of the drawer-wide estimate
+REFINE_MAX_SHIFT_MM = 15.  # a larger correction than this means something is wrong: stop instead of picking
 ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the item is at most this much wider across it
 GRASP_LATERAL_SHIFT_MM = 0.  # constant shift of the pick point along the closing direction (tool +X), for a measured offset
 DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
@@ -412,7 +415,9 @@ class Departure:
             print(f"[반환 집기 위치] 닫힘 방향 {plan['closing'] % 180.:.1f}° · 폭 {plan['width']:.1f} mm · 윤곽 면적 중심에서 "
                   f"양끝 중점까지 {plan['centroid_to_mid_mm']:+.1f} mm 옮겼고 고정 보정 {GRASP_LATERAL_SHIFT_MM:+.1f} mm "
                   f"→ 손가락 양쪽 여유 {(plan['opening'] / 10. - plan['width']) / 2.:.1f} mm 씩", flush=True)
-            # the plan comes from the observation just taken at the drawer observation pose: go straight down from there
+            plan = self.refine_pick(level, occupancy, index, plan)
+            if not all(m.pose_reachable(plan[key]) for key in ("pick", "lower_pick", "above")):
+                raise RuntimeError(f"{label}: 다시 본 위치의 집기 자세에 도달할 수 없습니다.")
             m.robot.move_camera_view(m.robot.tcp()[0], plan["above"])
             m.open_for_item(plan["opening"], label)
             time.sleep(1.)
@@ -444,6 +449,56 @@ class Departure:
             raise
         except Exception as error:
             raise ItemMotionError(str(error), "UNKNOWN" if touched else "FAILED_UNCHANGED") from error
+
+    def refine_pick(self, level, occupancy, index, plan):
+        """Close look straight above the item with the check-in item scan (scan_items), then re-plan from it.
+
+        The drawer-wide observation finds which item to take and whether the fingers have room; the exact centre comes
+        from the same precise function check-in uses on the tray (mask centre + median depth, footprint on its top).
+        """
+        import lab_drawer_space as space
+        import lab_entry as lab
+        from lab_model_layout import camera_centered_pose
+
+        m, floor, obj = self.motion, self.floors[level], occupancy.objects[index]
+        robot = m.robot
+        current, solution = robot.tcp()
+        joints, flange = robot.request("joints").pos, robot.flange()
+        view = [*current[:3], *floor["observe_tcp"][3:]]  # looking down like the drawer observation pose
+        target = [*plan["center"], plan["top"]]
+        pose = None
+        for distance in REFINE_DISTANCES_MM:
+            try:
+                candidate = camera_centered_pose(target, view, current, flange, self.calibration, distance)
+                robot.camera_target_joints(candidate, joints, solution)
+            except (ValueError, RuntimeError):
+                continue
+            if m.pose_reachable(candidate):
+                pose = candidate
+                break
+        if pose is None:
+            raise ItemMotionError(f"{obj.label}: 물품 바로 위에서 다시 볼 자세가 없습니다.", "FAILED_UNCHANGED")
+        robot.move_camera_view(current, pose)
+        seen = [d for d in lab.scan_with_retries(self.vision, robot, self.calibration)
+                if d.label == obj.label and math.dist(d.xyz[:2], plan["center"]) <= REFINE_MATCH_MM and len(d.footprint) >= 3]
+        if len(seen) != 1:
+            raise ItemMotionError(f"{obj.label}: 바로 위에서 다시 봤지만 물품을 {len(seen)}개 찾았습니다(1개여야 함).",
+                                  "FAILED_UNCHANGED")
+        found = seen[0]
+        center = np.asarray(found.xyz[:2], dtype=float)
+        close = space.DrawerObject(obj.label, np.asarray(found.footprint, dtype=float) + center, obj.height_mm, None, center)
+        refined = drawer_pick(floor, close, m.teaching, self.correction, label=obj.label,
+                              floor_offset=self.floor_offset[level], closing_deg=plan["closing"])
+        shift = np.subtract(refined["center"], plan["center"])
+        print(f"[반환 정밀 위치] {obj.label}: 바로 위({math.dist(pose[:3], target):.0f} mm)에서 다시 봄 → 중심 "
+              f"({shift[0]:+.1f}, {shift[1]:+.1f}) mm 보정, 폭 {plan['width']:.1f} → {refined['width']:.1f} mm", flush=True)
+        if float(np.linalg.norm(shift)) > REFINE_MAX_SHIFT_MM:
+            raise ItemMotionError(f"{obj.label}: 다시 본 위치가 {np.linalg.norm(shift):.0f} mm 달라 집지 않습니다.", "FAILED_UNCHANGED")
+        reason = space.grasp_clearance(occupancy, index, refined["opening"] / 10., refined["closing"], refined["width"],
+                                       center=refined["center"])
+        if reason is not None:
+            raise ItemMotionError(f"{obj.label}: 다시 본 위치에서는 손가락 자리가 없습니다: {reason}", "FAILED_UNCHANGED")
+        return refined
 
     def lower_for_grasp(self, plan):
         from lab_entry import PRESS_SPEED_MM_S

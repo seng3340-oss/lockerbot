@@ -458,11 +458,23 @@ def touch_floor(motion, below_mm, floor_z=10.):
 
 
 # ----------------------------------------------------------------------------- one item, end to end (fake robot)
+class NoRefine:
+    """The close re-look has its own tests (RefinePickTests); flow tests keep the drawer-wide plan."""
+    def setUp(self):
+        super().setUp()
+        refine = patch.object(dep.Departure, "refine_pick", lambda self, level, occupancy, index, plan: plan)
+        refine.start()
+        self.addCleanup(refine.stop)
+
+
 class ReturnItemTests(unittest.TestCase):
     def setUp(self):
         patcher = patch.object(dep, "PROBE_FLOOR", True)  # these tests drive the touch-the-floor measurement
         patcher.start()
         self.addCleanup(patcher.stop)
+        refine = patch.object(dep.Departure, "refine_pick", lambda self, level, occupancy, index, plan: plan)
+        refine.start()  # the close re-look has its own tests (RefinePickTests)
+        self.addCleanup(refine.stop)
 
     def run_item(self, looks, label="car_key", *, slide_error=None):
         motion = Mock()
@@ -555,7 +567,7 @@ class ReturnItemTests(unittest.TestCase):
         self.assertEqual("UNKNOWN", caught.exception.outcome)
 
 
-class FloorProbeTests(unittest.TestCase):
+class FloorProbeTests(NoRefine, unittest.TestCase):
     def departure(self, below_mm=5., *, no_contact=False, busy=False):
         motion = Mock()
         motion.teaching = TEACHING
@@ -650,7 +662,7 @@ class FloorProbeTests(unittest.TestCase):
         self.assertAlmostEqual(plain["pick"][2] - 6., first[2], delta=0.6)
 
 
-class FloorOffsetDefaultTests(unittest.TestCase):
+class FloorOffsetDefaultTests(NoRefine, unittest.TestCase):
     def test_by_default_the_pick_is_10_mm_lower_without_touching_the_floor(self):
         self.assertEqual(-10., dep.DRAWER_FLOOR_OFFSET_MM)
         self.assertFalse(dep.PROBE_FLOOR)
@@ -846,3 +858,46 @@ class GraspPlacementTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefinePickTests(unittest.TestCase):
+    def departure(self, detections):
+        motion = Mock()
+        motion.teaching = TEACHING
+        motion.pose_reachable = lambda pose: True
+        motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
+        motion.robot.flange.return_value = [80., 50., 300., 0., 180., 0.]
+        motion.robot.request.return_value = SimpleNamespace(pos=[0.] * 6)
+        vision = Mock()
+        vision.scan_items.return_value = detections
+        floor = {**record(), "observe_tcp": [80., 50., 200., 0., 180., 0.]}
+        departure = dep.Departure(motion, vision, np.eye(4), {1: floor}, correction=-10.)
+        departure.floor_offset[1] = -10.
+        occ = occupancy([box(60, 100, 40, 60)], ["car_key"])
+        plan = dep.drawer_pick(floor, occ.objects[0], TEACHING, -10., label="car_key", floor_offset=-10.)
+        return departure, occ, plan
+
+    def footprint(self, x0, x1, y0, y1, cx, cy):
+        return tuple(map(tuple, box(x0, x1, y0, y1) - [cx, cy]))
+
+    def run_refine(self, detections):
+        departure, occ, plan = self.departure(detections)
+        with patch("builtins.print"), patch.object(dep.time, "sleep"), patch.object(lab.time, "sleep"), \
+                patch("lab_model_layout.camera_centered_pose", lambda c, v, cur, fl, cal, d: [c[0], c[1], c[2] + d, *v[3:]]):
+            return departure.refine_pick(1, occ, 0, plan), plan, departure
+
+    def test_the_close_look_moves_the_pick_to_where_the_item_scan_sees_it(self):
+        seen = ItemDetection("car_key", (77., 50., 20.), 20., 90., self.footprint(57, 97, 40, 60, 77., 50.))
+        refined, plan, departure = self.run_refine([seen])
+        self.assertAlmostEqual(77., refined["center"][0], delta=1.)
+        self.assertAlmostEqual(plan["closing"], refined["closing"], delta=1e-6)  # the grasp axis is kept
+        departure.motion.robot.move_camera_view.assert_called_once()
+        departure.vision.scan_items.assert_called()
+
+    def test_a_far_or_missing_item_is_not_picked(self):
+        far = ItemDetection("car_key", (60., 50., 20.), 20., 90., self.footprint(40, 80, 40, 60, 60., 50.))
+        with self.assertRaises(dep.ItemMotionError) as caught:
+            self.run_refine([far])  # 20 mm from the drawer-wide estimate
+        self.assertEqual("FAILED_UNCHANGED", caught.exception.outcome)
+        with self.assertRaises(dep.ItemMotionError):
+            self.run_refine([])

@@ -17,6 +17,7 @@ read-only `robot.flange()` / `robot.tcp()` of the object passed in (a v5 Handove
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
 import math
@@ -210,8 +211,10 @@ class _YoloCardFinder:
         owner = self.owner
         vision = owner._vision
         detections = []
-        for item in _predict(owner._card_model, image, conf=self.conf,
-                             imgsz=owner._imgsz, device=owner._device):
+        found = _predict(owner._card_model, image, conf=self.conf, imgsz=owner._imgsz, device=owner._device)
+        if getattr(owner, "_tablet", None):
+            owner._tablet.publish(image, cards=found)
+        for item in found:
             detection = vision.detection_from_mask(image.shape, item["mask"],
                                                    extra={"score": item["conf"], "box_xyxy": item["box"]})
             if detection is None:
@@ -616,6 +619,8 @@ class LabVision:
                 image, _ = self._read()
                 found = _one_per_card(_predict(self._card_model, image, conf=conf, imgsz=self._imgsz,
                                                device=self._device))
+                if getattr(self, "_tablet", None):
+                    self._tablet.publish(image, cards=found)
                 if self._preview_enabled:
                     self._preview(image, [f"CARD ID: cards={len(found)} (need exactly 1)"],
                                   boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
@@ -645,6 +650,8 @@ class LabVision:
                 image, _ = self._read()
                 found = _predict(self._card_model, image, conf=ANY_CARD_CONF, imgsz=self._imgsz,
                                  device=self._device)
+                if getattr(self, "_tablet", None):
+                    self._tablet.publish(image, cards=found)
                 self._preview(image, [f"CARD ID (any card): cards={len(found)}"],
                               boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
                               outlines=[(f["mask"], "") for f in found])
@@ -704,7 +711,8 @@ class LabVision:
         import track_card_v3
         from unittest.mock import patch
 
-        with self._lock, patch.object(track_card_v3, "depth_status", _relaxed_depth_status):
+        tablet = getattr(self, "_tablet", None)
+        with (tablet.card_search() if tablet else nullcontext()), self._lock, patch.object(track_card_v3, "depth_status", _relaxed_depth_status):
             self._require_open()
             deadline = time.monotonic() + timeout
             previous, streak, status = None, 0, "NO FRAME"

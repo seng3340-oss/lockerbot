@@ -395,6 +395,30 @@ class FaceBoxTest(unittest.TestCase):
         self.assertEqual(panel.snapshot()["boxes"], [], "boxes disappear after the face check while the camera stays on")
         self.assertTrue(panel.snapshot()["camera"])
 
+    def test_card_boxes_and_retry_use_the_camera_then_restore_badge_progress(self):
+        panel = lab_web.Panel()
+        frame = np.zeros((360, 640, 3), np.uint8)
+        card = {"box": (64, 36, 320, 288), "label": "jihwan_card"}
+        panel.update(phase="card")
+        panel.publish(frame, cards=[card])
+        panel.publish(frame)
+        self.assertEqual(panel.snapshot()["boxes"], [
+            {"name": "유지환 출입증", "known": True, "xyxy": [.1, .1, .5, .8]},
+        ])
+        panel.update(phase="consent")
+        self.assertEqual(panel.snapshot()["boxes"], [])
+        panel.update(phase="working", step="badge")
+        with panel.card_search():
+            self.assertEqual(panel.snapshot()["phase"], "card_retry")
+            panel.publish(frame, cards=[card])
+            self.assertTrue(panel.snapshot()["camera"])
+            self.assertEqual(panel.snapshot()["boxes"][0]["name"], "유지환 출입증")
+            panel.publish(frame, cards=[])
+            self.assertEqual(panel.snapshot()["boxes"], [])
+        self.assertEqual(panel.snapshot()["phase"], "working")
+        self.assertEqual(panel.snapshot()["step"], "badge")
+        self.assertFalse(panel.snapshot()["camera"])
+
 
 class TabletDialogTest(unittest.TestCase):
     def test_voice_paths_go_through_the_panel(self):

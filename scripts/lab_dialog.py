@@ -224,3 +224,26 @@ class Dialog:
                     return False
             self.say("'네' 또는 '아니요'로 대답해 주시겠어요?")
         return None
+
+    ITEM_NAMES = {"candy_can": "사탕 통", "car_key": "차 키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
+
+    def ask_return_items(self, records, employee):
+        """Going out: ask per stored belonging whether to take it, then confirm. [] = nothing, None = unclear."""
+        candidates = [row for row in records if row["kind"] == "BELONGING" and row["status"] == "STORED"]
+        if not candidates:
+            self.say("보관 중인 소지품이 없어요.")
+            return []
+        selected = []
+        for row in candidates:
+            name = self.ITEM_NAMES.get(row["name"], row["name"])
+            answer = self.ask_yes_no(f"{name}을 가져가실까요?", employee)
+            if answer is None:
+                return None
+            if answer:
+                selected.append(row["item_id"])
+        if not selected:
+            return []
+        chosen = ", ".join(self.ITEM_NAMES.get(row["name"], row["name"]) for row in candidates if row["item_id"] in selected)
+        if self.ask_yes_no(f"{chosen}을 꺼내 드릴게요. 맞나요?", employee) is not True:
+            return None
+        return selected

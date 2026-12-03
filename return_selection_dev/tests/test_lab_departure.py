@@ -1,0 +1,420 @@
+"""Going out / leaving work: drawer pick planning, press-and-drag, card to tray, task flow and records. No robot."""
+
+from datetime import datetime, timedelta, timezone
+import math
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "ws_cobot2/src/lockerbot_storage"))
+sys.path.insert(0, str(ROOT / "return_selection_dev"))
+sys.path.insert(0, str(ROOT / "scripts/card_tracker"))
+import lab_departure as dep
+import lab_drawer_space as space
+import lab_entry as lab
+from lab_entry_vision import ItemDetection
+from lab_push_force import PushForceExceeded
+
+QUAD = np.array([[0., 0., 10.], [160., 0., 10.], [160., 100., 10.], [0., 100., 10.]])
+
+
+def record():
+    floor = space.floor_record(1, QUAD, [[1, 1]] * 4, [0.] * 6, [1., 2., 3., 4., 5., 6.], [0.] * 6, (848, 480), "x")
+    floor["observe_joints"] = [1., 2., 3., 4., 5., 6.]
+    return floor
+
+
+def floor_points(extra=()):
+    xs, ys = np.meshgrid(np.arange(-5, 165, 1.5), np.arange(-5, 105, 1.5))
+    points = np.column_stack((xs.ravel(), ys.ravel(), np.full(xs.size, 10.)))
+    return np.vstack((points, *extra)) if extra else points
+
+
+def slab(x0, x1, y0, y1, height=24.):
+    return np.array([[x, y, 10. + height] for x in np.arange(x0, x1, 1.5) for y in np.arange(y0, y1, 1.5)])
+
+
+def box(x0, x1, y0, y1):
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)
+
+
+def observation(boxes, labels, silhouettes=None):
+    points = floor_points(extra=[slab(b[0][0], b[1][0], b[0][1], b[2][1]) for b in boxes])
+    return space.DrawerObservation(points, list(silhouettes or boxes), 0, 0, list(labels))
+
+
+def occupancy(boxes, labels, silhouettes=None):
+    return space.build_occupancy(record(), observation(boxes, labels, silhouettes), unknown_blocks=False)
+
+
+TEACHING = {"tray_corner_a": {"tcp": [200., -100., 0.]}, "tray_corner_b": {"tcp": [500., 100., 0.]},
+            "tray_pick_axis": {"tcp": [0., 0., 0., 0., 180., 0.]}}
+
+
+# ----------------------------------------------------------------------------- planning
+class GraspRoomTests(unittest.TestCase):
+    def test_an_item_in_the_open_has_room_for_the_fingers(self):
+        occ = occupancy([box(60, 100, 40, 60)], ["car_key"])  # 40 x 20 mm, closes across Y
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        self.assertIsNone(space.grasp_clearance(occ, 0, width + 22., axis, width))
+
+    def test_an_item_against_the_wall_leaves_no_room_for_the_outer_finger(self):
+        occ = occupancy([box(60, 100, 3, 23)], ["car_key"])  # 3 mm from the y = 0 wall
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        self.assertIn("벽", space.grasp_clearance(occ, 0, width + 22., axis, width))
+
+    def test_the_drag_goes_toward_the_middle_and_just_far_enough(self):
+        occ = occupancy([box(60, 100, 3, 23)], ["car_key"])
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        slide, why = space.plan_center_slide(occ, 0, width + 22., axis, width)
+        self.assertIsNotNone(slide, why)
+        self.assertGreater(slide.direction[1], 0.)  # away from the y = 0 wall, toward the middle (y = 50)
+        self.assertLessEqual(slide.distance_mm, space.SLIDE_MAX_MM)
+        moved = occ.moved(0, np.asarray(slide.direction) * slide.distance_mm)
+        self.assertIsNone(space.grasp_clearance(moved, 0, width + 22., axis, width))
+        shorter = occ.moved(0, np.asarray(slide.direction) * (slide.distance_mm - space.SLIDE_STEP_MM))
+        self.assertIsNotNone(space.grasp_clearance(shorter, 0, width + 22., axis, width))  # not farther than needed
+
+    def test_a_drag_that_would_hit_a_neighbour_is_not_planned(self):
+        occ = occupancy([box(60, 100, 3, 23), box(50, 110, 30, 97)], ["car_key", "ear_phone_case"])
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        slide, why = space.plan_center_slide(occ, 0, width + 22., axis, width)
+        self.assertIsNone(slide)
+        self.assertTrue(why)
+
+    def test_the_pick_uses_the_depth_outline_centre_not_the_camera_silhouette(self):
+        silhouette = [box(60, 100, 40, 72)]  # the camera silhouette sticks out 12 mm on +y (side face)
+        occ = occupancy([box(60, 100, 40, 60)], ["car_key"], silhouette)
+        plan = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10.)
+        self.assertAlmostEqual(50., plan["pick"][1], delta=2.)  # middle of the real footprint (40..60)
+        self.assertAlmostEqual(80., plan["pick"][0], delta=2.)
+
+    def test_the_pick_depth_matches_the_check_in_grasp_with_the_same_correction(self):
+        occ = occupancy([box(60, 100, 40, 60)], ["car_key"])
+        obj = occ.objects[0]
+        plan = dep.drawer_pick(record(), obj, TEACHING, -10.)
+        top = 10. + obj.height_mm
+        self.assertAlmostEqual(lab.item_grasp_depth(top, 10., -10.), plan["depth"])
+        self.assertAlmostEqual(top - plan["depth"], plan["pick"][2], delta=0.5)  # tool straight down
+        self.assertGreaterEqual(plan["pick"][2], 10. + lab.ITEM_TABLE_CLEARANCE_MM - 1e-6)
+
+    def test_two_items_of_the_same_class_cannot_be_told_apart(self):
+        occ = occupancy([box(20, 50, 40, 60), box(100, 130, 40, 60)], ["car_key", "car_key"])
+        with self.assertRaises(dep.ItemMotionError) as caught:
+            dep.find_object(occ, "car_key")
+        self.assertEqual("FAILED_UNCHANGED", caught.exception.outcome)
+
+
+# ----------------------------------------------------------------------------- press and drag
+class PressSlideTests(unittest.TestCase):
+    def setUp(self):
+        self.activity = Mock()
+        motion = object.__new__(lab.LabMotion)
+        motion.robot = self.activity.robot
+        motion.robot.tcp.return_value = ([80., 13., 150., 0., 180., 0.], 0)
+        motion.line, motion.joint = self.activity.line, self.activity.joint
+        motion.guarded_line, motion.calibrate_force = self.activity.guarded, self.activity.calibrate
+        motion.pose_reachable = lambda pose: True
+        motion.soft_grip = False
+        self.motion = motion
+        self.slide = space.Slide(0, "car_key", (0., 1.), 20., (80., 13.), (80., 33.))
+
+    def test_without_contact_nothing_is_dragged(self):
+        dragged = self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
+        self.assertFalse(dragged)
+        self.assertEqual(1, self.activity.guarded.call_count)  # only the descent
+        descent = self.activity.guarded.call_args
+        self.assertAlmostEqual(34. - lab.PRESS_EXTRA_MM, descent.args[0][2])
+        self.assertAlmostEqual(lab.PRESS_FORCE_N, descent.kwargs["monitor"].limit_z)
+
+    def test_on_contact_it_drags_in_strokes_at_the_contact_height(self):
+        contact = [80., 13., 32.5, 0., 180., 0.]
+        self.activity.guarded.side_effect = [PushForceExceeded("닿음"), None, None]
+        self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0), ([80., 33., 32.5, 0., 180., 0.], 0)]
+        with patch("builtins.print"):
+            self.assertTrue(self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.]))
+        strokes = [c.args[0] for c in self.activity.guarded.call_args_list[1:]]
+        self.assertEqual(2, len(strokes))  # 20 mm in 10 mm strokes
+        self.assertTrue(all(abs(p[2] - 32.5) < 1e-9 for p in strokes))
+        self.assertAlmostEqual(33., strokes[-1][1])
+        self.assertEqual("o", self.activity.robot.gripper.call_args.args[0])  # fingers opened at the end
+
+    def test_it_never_presses_below_the_floor_guard(self):
+        self.motion.press_slide(record(), self.slide, 14., [0., 180., 0.])  # a 4 mm flat item on a z = 10 floor
+        lowest = self.activity.guarded.call_args.args[0][2]
+        self.assertGreaterEqual(lowest, 10. + lab.PRESS_FLOOR_GUARD_MM - 1e-9)
+
+
+# ----------------------------------------------------------------------------- card
+class CardTests(unittest.TestCase):
+    def holder(self, pick_xy=(100., -420.)):
+        slot = SimpleNamespace(name="유지환", pick=SimpleNamespace(posx=[*pick_xy, 160., 0., 180., 0.]))
+        return SimpleNamespace(slot=lambda user: slot, view=SimpleNamespace(posj=[0.] * 6))
+
+    def departure(self, edge_xy):
+        motion = Mock()
+        motion.teaching = TEACHING
+        motion.robot.tcp.return_value = ([0., 0., 300., 0., 180., 0.], 0)
+        vision = Mock()
+        vision.card_target.return_value = SimpleNamespace(edge=[*edge_xy, 230.], inward=[0., 0., -1.])
+        vision.scan_items.return_value = []
+        return dep.Departure(motion, vision, np.eye(4), {}, correction=-10., holder=self.holder()), motion
+
+    def test_a_card_far_from_the_taught_slot_is_not_grabbed(self):
+        departure, motion = self.departure((140., -420.))  # 40 mm off
+        with patch("builtins.print"), self.assertRaises(dep.ItemMotionError) as caught:
+            departure.return_card("jihwan", "jihwan_card")
+        self.assertEqual("FAILED_UNCHANGED", caught.exception.outcome)
+        motion.grab_card.assert_not_called()
+
+    def test_the_card_is_pulled_out_along_the_card_and_laid_on_the_tray(self):
+        departure, motion = self.departure((103., -418.))
+        with patch("builtins.print"):
+            departure.return_card("jihwan", "jihwan_card")
+        self.assertEqual(lab.CARD_PULL_MM, motion.grab_card.call_args.kwargs["lift_mm"])
+        motion.card_to_tray.assert_called_once()
+        xy = motion.card_to_tray.call_args.args[0]
+        self.assertTrue(200. <= xy[0] <= 500. and -100. <= xy[1] <= 100.)
+
+    def test_card_to_tray_stops_on_contact_and_opens_only_partly(self):
+        activity = Mock()
+        motion = object.__new__(lab.LabMotion)
+        motion.robot, motion.line, motion.taught = activity.robot, activity.line, activity.taught
+        motion.guarded_line, motion.calibrate_force = activity.guarded, activity.calibrate
+        motion.pose_reachable = lambda pose: True
+        motion.card_reach_mm = 25.
+        motion.robot.tcp.return_value = ([300., 0., 200., 0., 170., 0.], 0)
+        activity.guarded.side_effect = PushForceExceeded("닿음")
+        with patch("builtins.print"), patch.object(lab.time, "sleep"):
+            angles = motion.card_to_tray((300., 0.), 0., 0.)
+        self.assertEqual(180., angles[1])  # straight down
+        lowest = activity.guarded.call_args.args[0]
+        from lab_card_geometry import CARD_LONG_MM
+        from track_card_v3 import BITE_MM
+        self.assertAlmostEqual(CARD_LONG_MM - BITE_MM - 25. - 8., lowest[2])
+        self.assertEqual(str(lab.CARD_RELEASE_OPENING), activity.robot.gripper.call_args.args[0])
+
+
+# ----------------------------------------------------------------------------- task flow
+class FakeStorage:
+    def __init__(self, rows):
+        self.rows = {r["item_id"]: dict(r) for r in rows}
+        self.results, self.attendance, self.pending = [], [], {}
+
+    def initialize_departure(self):
+        pass
+
+    def require_no_pending_departure(self):
+        if self.pending:
+            raise RuntimeError("pending")
+
+    def list_items(self, user_id, *, stored_only=False):
+        return [dict(r) for r in self.rows.values()]
+
+    def set_departure_pending(self, task_id, user_id, detail):
+        self.pending[task_id] = detail
+
+    def clear_departure_pending(self, task_id):
+        self.pending.pop(task_id, None)
+
+    def record_item_result(self, user_id, item_id, action, **kwargs):
+        self.results.append((item_id, action, kwargs["outcome"], kwargs["target_location"]))
+
+    def record_attendance(self, user_id, event_type, **kwargs):
+        self.attendance.append(event_type)
+
+
+def row(item_id, kind="BELONGING", location="drawer:main:level:1"):
+    return dict(item_id=item_id, owner_id="jihwan", name=item_id, kind=kind, status="STORED", location=location,
+                updated_at="2026-12-01T00:00:00+00:00", last_confirmed_status="STORED",
+                last_confirmed_location=location, last_confirmed_at="2026-12-01T00:00:00+00:00")
+
+
+class FlowTests(unittest.TestCase):
+    def run_flow(self, intent, rows, *, selected=None, item_error=None, card_error=None):
+        from lockerbot_return_selection.selection import AuthenticatedSession
+
+        storage = FakeStorage(rows)
+        session = AuthenticatedSession("s", "jihwan", datetime.now(timezone.utc) + timedelta(minutes=5), True)
+        dialog = Mock()
+        dialog.ask_return_items.return_value = selected
+        motion = Mock()
+        returned = []
+
+        class FakeDeparture:
+            def __init__(self, *a, **k):
+                pass
+
+            def prepare_tray(self):
+                returned.append("tray")
+
+            def return_item(self, level, label):
+                if item_error and label == item_error[0]:
+                    raise dep.ItemMotionError("x", item_error[1])
+                returned.append((level, label))
+
+            def return_card(self, user, label):
+                if card_error:
+                    raise dep.ItemMotionError("x", card_error)
+                returned.append(("card", label))
+
+        with patch.object(dep, "Departure", FakeDeparture), patch("builtins.print"):
+            try:
+                dep.run_departure(storage, session, intent, dialog, motion, Mock(), np.eye(4), {1: {}, 2: {}},
+                                  correction=-10., holder=Mock())
+                error = None
+            except RuntimeError as caught:
+                error = caught
+        return storage, motion, returned, error
+
+    ROWS = [row("car_key"), row("lip_balm", location="drawer:main:level:2"), row("jihwan_card", "ACCESS_CARD", "badge-slot:jihwan")]
+
+    def test_going_out_returns_only_the_chosen_items_and_keeps_the_card(self):
+        storage, motion, returned, error = self.run_flow("GO_OUT", self.ROWS, selected=["lip_balm"])
+        self.assertIsNone(error)
+        self.assertEqual(["tray", (2, "lip_balm")], returned)
+        self.assertEqual([("lip_balm", "RETURN", "SUCCESS", "tray:1")], storage.results)
+        self.assertEqual(["GO_OUT"], storage.attendance)
+        self.assertEqual({}, storage.pending)
+        self.assertEqual([call(2, True), call(2, False, chain_next=False)], motion.drawer.call_args_list)
+
+    def test_going_out_with_nothing_chosen_does_not_move(self):
+        storage, motion, returned, error = self.run_flow("GO_OUT", self.ROWS, selected=[])
+        self.assertEqual([], returned)
+        motion.drawer.assert_not_called()
+
+    def test_leaving_returns_every_belonging_level_by_level_then_the_card(self):
+        storage, motion, returned, error = self.run_flow("CHECK_OUT", self.ROWS)
+        self.assertIsNone(error)
+        self.assertEqual(["tray", (1, "car_key"), (2, "lip_balm"), ("card", "jihwan_card")], returned)
+        self.assertEqual([call(1, True), call(1, False, chain_next=True), call(2, True), call(2, False, chain_next=False)],
+                         motion.drawer.call_args_list)  # straight from one drawer to the other
+        self.assertEqual(["CHECK_OUT"], storage.attendance)
+        self.assertEqual(3, len([r for r in storage.results if r[2] == "SUCCESS"]))
+
+    def test_an_untouched_failure_is_recorded_and_the_rest_continues_but_the_task_is_not_complete(self):
+        storage, motion, returned, error = self.run_flow("CHECK_OUT", self.ROWS, item_error=("car_key", "FAILED_UNCHANGED"))
+        self.assertIsNotNone(error)
+        self.assertIn(("car_key", "RETURN", "FAILED_UNCHANGED", "tray:1"), storage.results)
+        self.assertIn((2, "lip_balm"), returned)
+        self.assertEqual([], storage.attendance)
+
+    def test_an_unknown_outcome_stops_everything_and_leaves_the_run_marked_unfinished(self):
+        storage, motion, returned, error = self.run_flow("CHECK_OUT", self.ROWS, item_error=("car_key", "UNKNOWN"))
+        self.assertIsNotNone(error)
+        self.assertNotIn((2, "lip_balm"), returned)
+        self.assertTrue(storage.pending)  # a person must check before the next run
+        self.assertNotIn(call(1, False, chain_next=True), motion.drawer.call_args_list)  # drawer left as is
+
+    def test_a_previous_unfinished_run_blocks_a_new_one(self):
+        storage = FakeStorage(self.ROWS)
+        storage.pending["old"] = "x"
+        from lockerbot_return_selection.selection import AuthenticatedSession
+        session = AuthenticatedSession("s", "jihwan", datetime.now(timezone.utc) + timedelta(minutes=5), True)
+        with self.assertRaises(RuntimeError):
+            dep.run_departure(storage, session, "CHECK_OUT", Mock(), Mock(), Mock(), np.eye(4), {1: {}}, correction=-10.)
+
+
+class StoragePendingTests(unittest.TestCase):
+    def test_pending_marker_blocks_until_cleared(self):
+        from lockerbot_storage import Storage, StorageError
+        with tempfile.TemporaryDirectory() as folder:
+            storage = Storage(Path(folder) / "lab.sqlite3")
+            storage.initialize()
+            storage.register_user("jihwan", "유지환")
+            storage.require_no_pending_departure()  # an old database without the table is fine
+            storage.initialize_departure()
+            storage.set_departure_pending("t1", "jihwan", "진행 중")
+            with self.assertRaises(StorageError):
+                storage.require_no_pending_departure()
+            with self.assertRaises(StorageError):
+                storage.set_departure_pending("t2", "jihwan", "다른 작업")
+            storage.clear_departure_pending("t1")
+            storage.require_no_pending_departure()
+
+
+class DialogChoiceTests(unittest.TestCase):
+    def dialog(self, answers):
+        import lab_dialog
+        dialog = lab_dialog.Dialog("x", speak=False, typed=True)
+        dialog.ask_yes_no = Mock(side_effect=answers)
+        return dialog
+
+    def test_chosen_items_are_confirmed(self):
+        rows = [row("car_key"), row("lip_balm")]
+        self.assertEqual(["lip_balm"], self.dialog([False, True, True]).ask_return_items(rows, "지환"))
+
+    def test_an_unclear_answer_cancels(self):
+        self.assertIsNone(self.dialog([None]).ask_return_items([row("car_key")], "지환"))
+
+    def test_nothing_chosen_is_an_empty_list(self):
+        self.assertEqual([], self.dialog([False]).ask_return_items([row("car_key")], "지환"))
+
+
+# ----------------------------------------------------------------------------- one item, end to end (fake robot)
+class ReturnItemTests(unittest.TestCase):
+    def run_item(self, looks):
+        motion = Mock()
+        motion.teaching, motion.place_gap_mm = TEACHING, -3.
+        motion.pose_reachable = lambda pose: True
+        motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
+        placed = {}
+        motion.lower_to_place.side_effect = lambda target: placed.update(xy=target[:2])
+        vision = Mock()
+        sequence = iter(looks)
+        vision.observe_drawer.side_effect = lambda robot, calibration, floor: next(sequence)
+
+        def scan(robot, calibration):
+            if "xy" not in placed:
+                return []
+            return [ItemDetection("car_key", (*placed["xy"], 20.), 20., 0., ())]
+        vision.scan_items.side_effect = scan
+        departure = dep.Departure(motion, vision, np.eye(4), {1: record()}, correction=-10.)
+        with patch("builtins.print"), patch.object(dep.time, "sleep"):
+            departure.return_item(1, "car_key")
+        return motion, vision, placed
+
+    def test_an_item_with_room_is_picked_at_its_depth_centre_and_placed_on_the_tray(self):
+        motion, vision, placed = self.run_item([observation([box(60, 100, 40, 60)], ["car_key"])])
+        motion.press_slide.assert_not_called()
+        pick = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
+        self.assertAlmostEqual(80., pick[0], delta=2.)
+        self.assertAlmostEqual(50., pick[1], delta=2.)
+        self.assertTrue(200. <= placed["xy"][0] <= 500. and -100. <= placed["xy"][1] <= 100.)
+        calls = [c[0] for c in motion.mock_calls]
+        self.assertLess(calls.index("grip_item"), calls.index("lower_to_place"))
+
+    def test_an_item_against_the_wall_is_pressed_toward_the_middle_then_looked_at_again(self):
+        looks = [observation([box(60, 100, 3, 23)], ["car_key"]), observation([box(60, 100, 25, 45)], ["car_key"])]
+        motion, vision, placed = self.run_item(looks)
+        motion.press_slide.assert_called_once()
+        slide = motion.press_slide.call_args.args[1]
+        self.assertGreater(slide.direction[1], 0.)
+        self.assertEqual(180., motion.press_slide.call_args.args[3][1])  # pressed with the tool straight down
+        self.assertEqual(2, vision.observe_drawer.call_count)  # looked again before picking
+        pick = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
+        self.assertAlmostEqual(35., pick[1], delta=2.)  # picked where it is after the drag
+
+    def test_an_item_not_seen_on_the_tray_afterwards_is_an_unknown_outcome(self):
+        motion = Mock()
+        motion.teaching, motion.place_gap_mm = TEACHING, -3.
+        motion.pose_reachable = lambda pose: True
+        motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
+        vision = Mock()
+        vision.observe_drawer.return_value = observation([box(60, 100, 40, 60)], ["car_key"])
+        vision.scan_items.return_value = []
+        departure = dep.Departure(motion, vision, np.eye(4), {1: record()}, correction=-10.)
+        with patch("builtins.print"), patch.object(dep.time, "sleep"), self.assertRaises(dep.ItemMotionError) as caught:
+            departure.return_item(1, "car_key")
+        self.assertEqual("UNKNOWN", caught.exception.outcome)
+
+
+if __name__ == "__main__":
+    unittest.main()

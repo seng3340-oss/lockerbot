@@ -78,6 +78,10 @@ def items_for_need(need):
 def plan_turn(parsed, pending=""):
     """parsed: interpreter output. pending: item key from a previous PROPOSE, else ""."""
     intent = parsed.get("intent", "UNKNOWN")
+    if intent == "QUERY":
+        return Plan("QUERY", "조회 요청으로 이해했어요.", include=ordered(parsed.get("include") or []))
+    if intent == "CANCEL":
+        return Plan("CANCEL", "알겠어요. 이번 요청은 취소할게요.")
     if intent == "YES" and pending:
         return task("RETRIEVE_ITEMS", include=[pending])
     if intent == "NO" and pending:

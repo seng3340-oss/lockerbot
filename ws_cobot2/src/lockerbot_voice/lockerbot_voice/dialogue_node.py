@@ -167,8 +167,7 @@ class DialogueNode(Node):
         self.token_total = {"input": 0, "output": 0, "calls": 0}
 
         def interpret(context):
-            items = self.user_item_kinds()
-            trace = pipeline(context["transcript"], self.pending or None, items)
+            trace = pipeline(context["transcript"], self.pending or None, self.user_item_kinds)
             tokens = trace.tokens
             if tokens["input"]:
                 self.token_total["input"] += tokens["input"]
@@ -409,13 +408,17 @@ class DialogueNode(Node):
         self.publish_status("session_started")
         return True
 
-    def world_query(self, name, **params):
+    def world_query(self, name, *, timeout=None, **params):
         """Named SPARQL query on world_state_node; None when it is not running."""
         from lockerbot_interfaces.srv import QueryWorld
-        if not self.world_client.wait_for_service(timeout_sec=0.5):
+        if timeout is not None:
+            if not self.world_client.service_is_ready():
+                return None
+        elif not self.world_client.wait_for_service(timeout_sec=0.5):
             return None
         response = wait_future(self.world_client.call_async(
-            QueryWorld.Request(query=name, params_json=json.dumps(params, ensure_ascii=False))), self.service_timeout)
+            QueryWorld.Request(query=name, params_json=json.dumps(params, ensure_ascii=False))),
+            self.service_timeout if timeout is None else min(timeout, self.service_timeout))
         if response is None or not response.status.success:
             return None
         return json.loads(response.result_json)
@@ -424,7 +427,7 @@ class DialogueNode(Node):
         """Item kinds the identified user has stored (GPT enum), or None for the whole catalog."""
         if not self.world_user:
             return None
-        rows = self.world_query("stored_items", user=self.world_user)
+        rows = self.world_query("stored_items", user=self.world_user, timeout=0.4)
         kinds = sorted({r["kind"] for r in rows or [] if r.get("kind") in ITEMS})
         return kinds or None
 
@@ -447,7 +450,10 @@ class DialogueNode(Node):
         self.get_logger().info(f"의도 {parsed} -> {plan.kind} {plan.task_type} "
                                f"({time.perf_counter() - started:.2f}s)")
         self.publish_status("plan", parsed=parsed, plan=plan.__dict__)
-        if plan.kind == "TASK":
+        if plan.kind == "QUERY":
+            self.say(self.answer_query(plan.include))
+            self.end_turn()
+        elif plan.kind == "TASK":
             self.say(plan.reply)
             self.send_task(plan, text)
         elif plan.kind in ("ASK", "PROPOSE"):
@@ -462,6 +468,18 @@ class DialogueNode(Node):
         else:
             self.say(plan.reply)
             self.end_turn()
+
+    def answer_query(self, item_kinds):
+        if not self.world_user or len(item_kinds) != 1:
+            return "현재 요청하신 상태를 확인할 수 없어요."
+        rows = self.world_query("stored_items", user=self.world_user, timeout=0.4)
+        if rows is None:
+            return "지금은 보관 기록을 조회할 수 없어요."
+        kind = item_kinds[0]
+        name = ITEMS[kind]
+        if any(row.get("kind") == kind for row in rows):
+            return f"보관 기록에 {name}이 있어요."
+        return f"현재 보관 기록에서 {name}을 찾지 못했어요."
 
     def send_task(self, plan: Plan, utterance):
         if not self.task_client.wait_for_server(timeout_sec=self.service_timeout):

@@ -1,6 +1,6 @@
 # lockerbot_voice (dialogue_node)
 
-호출어 "헬로 로키" → 한국어 STT → 의도 해석(Laya / GPT‑4o) → `ExecuteTask` 까지 이어 주는 ROS 2 Jazzy 패키지입니다.
+호출어 "헬로 로키" → 한국어 STT → 의도 해석(로컬 규칙 / GPT‑4o) → `ExecuteTask` 까지 이어 주는 ROS 2 Jazzy 패키지입니다.
 `WakeupWord_STT_LLM_v1`(zip)의 음성 코드를 옮기고, [docs/ros_interfaces.md](../../../docs/ros_interfaces.md)의 `dialogue_node` 역할을 구현했습니다.
 
 ```text
@@ -17,81 +17,80 @@
 
 마이크는 우선 **PC 로컬 입력**만 씁니다(`/lockerbot/audio` 태블릿 오디오 구독은 아직 없음).
 
-## 설치
+## v8 설치 및 실행
 
-음성 패키지는 pip 전용이라 저장소 루트에 가상환경을 따로 둡니다. ROS 패키지(rclpy 등)는 그대로 보이게 `--system-site-packages`로 만듭니다.
+Ubuntu 24.04의 **ROS 2 Jazzy와 시스템 Python 3.12**를 사용합니다. 전사 모델은 CPU에서 실행하고, 마이크 입력은 16 kHz 모노입니다. v8의 발화 종료 대기는 0.6초입니다. ROS가 없는 PC는 먼저 Jazzy를 설치하세요. [ROS 2 Jazzy Ubuntu 설치](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html)
+
+### 1. 브랜치 받기와 Python 환경 준비
+
+처음 받는 팀원은 아래 명령으로 v8 브랜치를 받습니다. 기존 저장소를 쓰는 경우에는 `feat/voice-v8`을 가져온 뒤 해당 작업 폴더의 루트에서 같은 설치 명령을 실행합니다.
 
 ```bash
-cd ~/lockerbot
+sudo apt install git curl python3-venv python3-colcon-common-extensions python3-rosdep libportaudio2 alsa-utils
+git clone --branch feat/voice-v8 https://github.com/seng3340-oss/lockerbot.git lockerbot-voice-v8
+cd lockerbot-voice-v8
+```
+
+```bash
 python3 -m venv --system-site-packages .venv
-export PYTHONNOUSERSITE=1            # ~/.local 의 numpy 2.x 등이 섞이지 않게
-.venv/bin/pip install -r ws_cobot2/src/lockerbot_voice/requirements.txt \
-    --extra-index-url https://download.pytorch.org/whl/cpu
-.venv/bin/pip install --no-deps openwakeword==0.6.0
+export PYTHONNOUSERSITE=1
+.venv/bin/python -m pip install -r ws_cobot2/src/lockerbot_voice/requirements.txt \
+  --extra-index-url https://download.pytorch.org/whl/cpu
+.venv/bin/python -m pip install --no-deps openwakeword==0.6.0
+.venv/bin/python -m pip install onnx ai-edge-litert
 ```
 
-- 고정 버전: `numpy<2`, `scipy<1.14`, `scikit-learn<1.6`. Ubuntu 24.04의 apt numpy 1.26 / scipy 1.11이 그대로 쓰입니다.
-- openwakeword 0.6.0은 Linux에서 `tflite-runtime`을 필수로 요구하지만 Python 3.12용 배포본이 없어서 `--no-deps`로 따로 설치합니다. ONNX만 쓰므로 문제없습니다.
-- `PYTHONNOUSERSITE=1`이 없으면 venv가 `~/.local`의 패키지를 먼저 읽습니다(이 PC에서는 numpy 2.5.5). launch 파일은 이 값을 자동으로 넣습니다.
+`--system-site-packages`로 ROS Python 패키지를 사용합니다. openWakeWord는 ONNX 백엔드로 실행하며, 마지막 줄의 패키지는 저장소의 호출어 모델을 ONNX로 변환할 때 사용합니다.
 
-### 모델 파일 (`models/voice/`, Git 제외)
+### 2. 한국어 STT와 호출어 가중치 준비
 
-약 140MB(+ Laya 캐시 약 650MB)라 Git에 올리지 않습니다(`/models/*`가 `.gitignore`에 있음). 팀 공유본을 아래 구조로 복사하세요.
+저장소 루트에서 한 번 실행합니다.
 
-```text
-models/voice/
-├── wakeword/
-│   ├── hello_rokey_8332_32.onnx      # tflite 에서 변환 (아래 참고)
-│   ├── melspectrogram.onnx           # openwakeword 0.6.0 패키지 resources/models 와 같은 파일
-│   └── embedding_model.onnx
-├── sherpa-onnx-streaming-zipformer-korean-2024-06-16/   # zip 그대로
-└── hf/                                # Laya(convaiinnovations/laya) Hugging Face 캐시. 없으면 첫 실행 때 다운로드
+```bash
+bash scripts/setup_voice_models.sh
 ```
 
-`hello_rokey_8332_32`는 zip에 tflite만 있어서 ONNX로 변환했습니다. `tflite2onnx`는 이 그래프를 변환하지 못해서 [tools/convert_wakeword_tflite_to_onnx.py](../../../tools/convert_wakeword_tflite_to_onnx.py)로 가중치를 꺼내 같은 구조(전결합 3층 + LayerNorm 2개 + ReLU + sigmoid)로 다시 만들었습니다.
-- **모델만 비교:** 무작위 입력 200개에서 tflite와의 최대 차이가 2.5e‑6입니다.
-- **전체 파이프라인 비교:** 실제 음성 8개 파일로 원본 tflite 파이프라인과 비교했을 때 호출어 점수가 소수 넷째 자리까지 같았습니다.
+| 역할 | 모델과 설치 경로 |
+| --- | --- |
+| 한국어 STT | Sherpa-ONNX Streaming Zipformer Korean (2024-06-16). `models/voice/sherpa-onnx-streaming-zipformer-korean-2024-06-16/`에 `encoder-epoch-99-avg-1.int8.onnx`, `decoder-epoch-99-avg-1.onnx`, `joiner-epoch-99-avg-1.int8.onnx`, `tokens.txt`를 설치합니다. |
+| 호출어 입력 처리 | openWakeWord v0.5.1의 `embedding_model.onnx`와 `melspectrogram.onnx`를 `models/voice/wakeword/`에 설치합니다. |
+| “헬로 로키” 분류기 | 저장소의 `scripts/voice/hello_rokey_8332_32.tflite`를 변환하고 원본 대비 출력을 검증합니다. 결과는 `models/voice/wakeword/hello_rokey_8332_32.onnx`입니다. |
 
-다른 위치에 두려면 `model_dir` 파라미터나 `LOCKERBOT_VOICE_MODELS` 환경 변수를 쓰세요.
+한국어 모델 최초 다운로드는 약 399 MiB입니다. 스크립트는 다운로드의 SHA-256을 확인하고 필요한 파일만 설치합니다. 이미 설치된 파일은 재사용합니다. 모델 경로를 별도로 관리하는 팀원은 설치와 실행 전에 `export LOCKERBOT_VOICE_MODELS="$HOME/경로/models/voice"`로 실제 경로를 지정하세요. [한국어 STT 원본 파일](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-korean-2024-06-16.tar.bz2) · [openWakeWord 전처리 모델 릴리스](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1)
 
-## 빌드·테스트
+### 3. 빌드하고 마이크로 시험
+
+새 PC에서는 저장소 루트에서 두 패키지의 ROS 의존성을 설치합니다. `rosdep` 초기화가 이미 끝난 PC에서는 `sudo rosdep init`을 건너뜁니다. [ROS 2 rosdep 안내](https://docs.ros.org/en/jazzy/Tutorials/Intermediate/Rosdep.html)
+
+```bash
+sudo rosdep init
+rosdep update
+rosdep install --from-paths ws_cobot2/src/lockerbot_interfaces ws_cobot2/src/lockerbot_voice \
+  --ignore-src --rosdistro jazzy -y
+```
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-cd ~/lockerbot/ws_cobot2
-colcon build --packages-select lockerbot_interfaces lockerbot_voice
+cd ws_cobot2
+colcon build --base-paths src/lockerbot_interfaces src/lockerbot_voice \
+  --packages-select lockerbot_interfaces lockerbot_voice
 source install/setup.bash
-colcon test --packages-select lockerbot_voice && colcon test-result --verbose
+ros2 launch lockerbot_voice voice.launch.py \
+  mock_task_manager:=true audio_source:=mic interpreter:=rules+gpt \
+  python:="$PWD/../.venv/bin/python"
 ```
 
-`ExecuteTask.action`에 `RETRIEVE_ITEMS`를 추가했으므로 **`lockerbot_interfaces`도 다시 빌드**해야 합니다.
+준비 완료가 표시되면 “헬로 로키”라고 부른 다음 명령을 말합니다. `rules+gpt`에서 GPT 경로를 시험하려면 본인의 `OPENAI_API_KEY`를 실행 환경에 설정하세요. 기본 모델 경로를 사용하면 저장소 루트의 `.env`도 읽습니다. 키 없이 로컬 규칙 흐름을 시험하려면 `interpreter:=rules`를 지정합니다.
 
-## 실행
+다른 터미널에서 전사와 해석 상태를 확인합니다. 아래 명령은 홈 폴더에 `lockerbot-voice-v8`로 받은 경우입니다.
 
 ```bash
-source /opt/ros/jazzy/setup.bash && source ~/lockerbot/ws_cobot2/install/setup.bash
-
-# 로봇 없이 전체 흐름 확인: 가짜 작업 관리자 + 마이크 + Laya
-ros2 launch lockerbot_voice voice.launch.py mock_task_manager:=true
-
-# 실제 작업 관리자(task_manager_node)와 연결
-ros2 launch lockerbot_voice voice.launch.py
-
-# 다른 해석기 / 입력
-ros2 launch lockerbot_voice voice.launch.py interpreter:=openai      # .env 의 OPENAI_API_KEY 필요 (openai_env_file)
-ros2 launch lockerbot_voice voice.launch.py interpreter:=keyword     # 모델 없이 키워드로 빠르게 확인
-ros2 launch lockerbot_voice voice.launch.py audio_source:=file audio_file:=test.wav   # 16 kHz mono WAV
-ros2 launch lockerbot_voice voice.launch.py audio_source:=none       # 텍스트 입력만
-
-# 말하지 않고 문장 넣기 (세션이 없으면 새로 시작)
-ros2 topic pub --once /dialogue_node/text_input std_msgs/msg/String "{data: '퇴근할게 립밤은 빼 줘'}"
+source /opt/ros/jazzy/setup.bash
+source "$HOME/lockerbot-voice-v8/ws_cobot2/install/setup.bash"
 ros2 topic echo /dialogue_node/status
 ```
 
-- launch는 `dialogue_node`를 저장소의 `.venv/bin/python`으로 실행합니다. 다른 python을 쓰려면 `python:=/path/to/python`을 주거나 `LOCKERBOT_VOICE_PYTHON`을 설정하세요.
-- `ros2 run`으로 직접 실행할 때는 venv를 활성화하고 `PYTHONNOUSERSITE=1`을 설정하세요. 스크립트 shebang이 `/usr/bin/env python3`입니다.
-- 파라미터는 [config/voice.yaml](config/voice.yaml)에 있습니다. 호출어 임계값, 대기 시간, TTS 엔진 순서, 물품 ID 매핑 등을 바꿀 수 있어요.
-- TTS는 edge‑tts(인터넷) → OpenAI TTS(키 필요) → spd‑say 순서로 시도합니다. 말하는 동안에는 마이크 입력을 버려서 로봇이 자기 목소리를 듣지 않게 했습니다.
+`heard`는 전사, `plan`은 해석된 명령, `nlu`는 해석 단계·소요 시간·GPT 토큰을 표시합니다. 빌드 폴더에서 코드 테스트는 `colcon test --packages-select lockerbot_voice && colcon test-result --verbose`로 확인합니다.
 
 ## 의도 → ExecuteTask 매핑
 

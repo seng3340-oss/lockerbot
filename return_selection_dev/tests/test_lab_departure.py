@@ -241,6 +241,12 @@ class CardTests(unittest.TestCase):
         motion.card_to_tray.assert_called_once()
         xy = motion.card_to_tray.call_args.args[0]
         self.assertTrue(200. <= xy[0] <= 500. and -100. <= xy[1] <= 100.)
+        raised, vertical = (c.args[0] for c in motion.line.call_args_list[:2])
+        self.assertAlmostEqual(300. + dep.CARD_RAISE_MM, raised[2])  # straight up first
+        self.assertEqual(raised[:3], vertical[:3])
+        self.assertEqual(180., vertical[4])  # then the tool turned straight down
+        self.assertFalse(motion.card_to_tray.call_args.kwargs["via_tray_scan"])  # carried vertical to the tray
+        self.assertEqual(1, motion.joint.call_count)  # only the holder view before looking; none after the grab
 
     def test_card_to_tray_stops_on_contact_and_opens_only_partly(self):
         activity = Mock()

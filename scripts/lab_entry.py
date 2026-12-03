@@ -398,8 +398,7 @@ def open_robot(args):
     robot = HandoverRobot(args.prefix)
     try:
         robot.require_standby()
-        if robot.request("tcp_name").info != "grip":
-            raise RuntimeError("활성 TCP를 펜던트에서 grip으로 지정해 주세요.")
+        robot.select_grip_tcp()  # grip 이 아니면 grip 으로 지정하고 확인한다(드라이버를 새로 켜면 풀린다)
         current, _ = robot.tcp()
         if angular_error(robot.flange(), current) > 2.:
             raise RuntimeError("활성 grip TCP의 회전축이 저장된 v5 조건과 다릅니다.")
@@ -1506,7 +1505,7 @@ class LabMotion:
         self.robot.require_standby()
         print("[누르고 끌기 복구] 안전 자세에서 그리퍼를 기본 폭으로 열었습니다.", flush=True)
 
-    def card_to_tray(self, slot_xy, rotation_deg, tray_z):
+    def card_to_tray(self, slot_xy, rotation_deg, tray_z, *, via_tray_scan=True):
         """Lower the hanging card (gripped by its top edge) onto the tray and let it go; the card tips over flat.
 
         Called right after grab_card (the card hangs below the fingertips along the tool Z). The tool is turned straight
@@ -1529,7 +1528,8 @@ class LabMotion:
         if not all(self.pose_reachable(p) for p in (hover, lowest)):
             raise RuntimeError("트레이 위 카드 놓기 자세에 도달할 수 없습니다.")
         print(f"[카드] 트레이 ({slot_xy[0]:.0f}, {slot_xy[1]:.0f}) 에 내려놓습니다(카드 아래 끝 = 손끝 아래 {hang:.0f} mm).", flush=True)
-        self.taught("tray_scan")
+        if via_tray_scan:
+            self.taught("tray_scan")
         self.robot.move_camera_view(self.robot.tcp()[0], hover)
         monitor = ForceMonitor(PLACE_CONTACT_FORCE_N / 0.7)
         try:
@@ -1929,8 +1929,7 @@ def run(args):
     try:
         robot = HandoverRobot(args.prefix)
         robot.require_standby()
-        if robot.request("tcp_name").info != "grip":
-            raise RuntimeError("활성 TCP를 펜던트에서 grip으로 지정해 주세요.")
+        robot.select_grip_tcp()  # grip 이 아니면 grip 으로 지정하고 확인한다(드라이버를 새로 켜면 풀린다)
         current, _ = robot.tcp()
         if angular_error(robot.flange(), current) > 2.:
             raise RuntimeError("활성 grip TCP의 회전축이 저장된 v5 조건과 다릅니다.")

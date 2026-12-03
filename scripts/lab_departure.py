@@ -42,6 +42,7 @@ FLOOR_PROBE_DOWN_MM = 14.  # look this far below the camera's floor estimate; no
 FLOOR_PROBE_ABOVE_MM = 40.
 FLOOR_PROBE_FREE_RADIUS_MM = 24.  # the probe spot must have this much free floor around it
 FLOOR_OFFSET_RANGE_MM = (-14., 4.)  # a believable difference between the touched floor and the camera estimate
+CARD_RAISE_MM = 60.  # after pulling the card out: straight up this much before turning the tool vertical
 CARD_FALL_MM = 90.  # a released card tips over: keep this much tray room on both sides of the release point
 
 
@@ -480,6 +481,26 @@ class Departure:
             raise ItemMotionError(f"{obj.label}: 다시 본 위치에서는 손가락 자리가 없습니다: {reason}", "FAILED_UNCHANGED")
         return refined
 
+    def hang_card_vertical(self):
+        """Card pulled out along its own axis -> raise it -> turn the tool straight down (card hanging under the fingers).
+
+        Carried like this to the tray the card stays inside the gripper's footprint and cannot swing into the cards
+        still in the holder. The closing direction (tool X) is kept, so the card does not twist.
+        """
+        from scipy.spatial.transform import Rotation
+
+        m = self.motion
+        current, _ = m.robot.tcp()
+        raised = [*current[:2], current[2] + CARD_RAISE_MM, *current[3:]]
+        x_axis = Rotation.from_euler("ZYZ", current[3:], degrees=True).apply([1., 0., 0.])
+        closing = math.degrees(math.atan2(x_axis[1], x_axis[0]))
+        vertical = [*raised[:3], math.remainder(closing - 180., 360.), 180., 0.]
+        if not all(m.pose_reachable(p) for p in (raised, vertical)):
+            raise RuntimeError("카드를 든 채 위로 올리거나 손끝을 수직으로 세울 자세에 도달할 수 없습니다.")
+        print(f"[카드 회수] 카드를 {CARD_RAISE_MM:g} mm 올린 뒤 그리퍼를 수직으로 세워 들고 갑니다.", flush=True)
+        m.line(raised, speed=30.)
+        m.line(vertical, speed=20.)
+
     def lower_for_grasp(self, plan):
         from lab_entry import PRESS_SPEED_MM_S
         from lab_push_force import ForceMonitor, MoveStoppedShort, PushForceExceeded
@@ -527,8 +548,8 @@ class Departure:
             view, _ = m.robot.tcp()
             touched = True
             m.grab_card(m.robot, view, target, lift_mm=lab.CARD_PULL_MM)
-            m.joint("카드 꽂이 관측 자세", list(self.holder.view.posj))
-            m.card_to_tray(placement.xy, placement.rotation_deg, tray_z)
+            self.hang_card_vertical()
+            m.card_to_tray(placement.xy, placement.rotation_deg, tray_z, via_tray_scan=False)
             tray.add_item(placement.polygon, "access_card", 2.)
             print(f"[카드 회수] {slot.name} 출입증을 트레이에 놓았습니다.", flush=True)
         except Exception as error:

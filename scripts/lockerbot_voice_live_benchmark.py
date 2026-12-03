@@ -34,15 +34,15 @@ versions=load(source/"versions.jsonl")
 assert len(gold)==len(manifest)==100 and len(existing)==900
 assert [r["id"] for r in gold]==[r["id"] for r in manifest]==list(range(1,101))
 assert len({x["sha256"] for x in manifest})==100
-labels=["original","v2","v3","v4","v5","v6","v7","v8","v9"]
+labels=["original","v7","v8","v9"]
 by_version={m["version"]:m for m in versions}
-assert set(by_version)==set(labels)
+assert set(labels)<=set(by_version)
 for v in labels:
     assert [r["id"] for r in existing if r["version"]==v]==list(range(1,101))
 setting={v:(by_version[v]["endpoint_s"],by_version[v]["source"],by_version[v]["direction"]) for v in labels}
 shared["settings"]=setting
 package_paths={}
-for v in ("v3","v4","v5","v6","v7","v8","v9"):
+for v in ("v7","v8","v9"):
     if v in {"v4","v5","v6","v7"}:
         p=work/"reconstructed"/v
         shutil.copytree(work/"v8"/pkgdir,p,dirs_exist_ok=True,ignore=shutil.ignore_patterns("__pycache__"))
@@ -371,13 +371,13 @@ def run():
         prepared=make_requests(world,decoded)
         receipts=run_requests(prepared)
         overall,full=grade_all(world,decoded,prepared,receipts)
-    assert len(full)==900 and len({(r["version"],r["id"]) for r in full})==900
+    assert len(full)==400 and len({(r["version"],r["id"]) for r in full})==400
     write(out/"per_utterance_results.jsonl",full)
     (out/"version_summary.json").write_text(json.dumps(overall,ensure_ascii=False,indent=2)+"\n")
     for filename in ("targets.jsonl","audio_manifest.jsonl","versions.jsonl"):
         shutil.copyfile(source/filename,out/filename)
     lines=["# LockerBot 100-utterance live API comparison","",
-           "9 versions, 100 identical WAVs per version. Commands are graded on intent plus required slots.",
+           "v1 (Git main), v7, v8 and v9 use the same 100 WAVs. Commands are graded on intent plus required slots.",
            "Grounding uses a shared synthetic SQLite inventory. API response latency is the successful HTTP request duration, excluding queue wait.",
            "A failed or incomplete API response can fall back to local interpretation. Reported API counts include retry attempts.","",
            "| Version | Correct / 100 | STT mean | API complete / attempted | API incomplete or failed | Input tokens | Output tokens | API mean / p95 | Item plans correct / 10 | Excluded-item errors |",

@@ -1,4 +1,4 @@
-"""Tablet / admin HMI backend: SQLite reads (scope, floors, empty vs unreadable), demo separation, drawer rules, HTTP limits.
+"""Tablet / admin HMI backend: SQLite reads (scope, floors, empty vs unreadable), drawer rules, HTTP limits.
 
 No robot, camera or microphone: frames are synthetic and the lab thread is a fake."""
 
@@ -189,24 +189,17 @@ class AccessScopeTest(RecordsCase):
                     conn.execute(statement).fetchall()
 
 
-class DemoSeparationTest(RecordsCase):
-    def test_real_panel_never_carries_demo_data(self):
+class RuntimeContentTest(RecordsCase):
+    def test_missing_records_do_not_populate_the_screen(self):
         real = lab_web.Panel(self.dir / "none.sqlite3", admin=True)
         snap = real.snapshot()
-        self.assertFalse(snap["demo"])
         self.assertEqual(snap["log"], [])
         self.assertEqual({p["status"] for p in snap["people"]}, {"unknown"})
         self.assertEqual(real.inventory(1)["state"], "unavailable")
-        demo = lab_web.Panel(demo=True).snapshot()
-        self.assertTrue(demo["demo"])
-        self.assertEqual(demo["log"][0]["name"], "이소은")
-        self.assertEqual(lab_web.Panel(demo=True).inventory(1)["items"][0]["item"], "차키")
 
-    def test_demo_script_is_served_only_in_demo_mode(self):
+    def test_demo_script_is_not_served(self):
         with lab_web.serve(lab_web.Panel(self.db), "127.0.0.1", 0) as server:
             self.assertEqual(request(server, "GET", "/demo.js").status, 404)
-        with lab_web.serve(lab_web.Panel(demo=True), "127.0.0.1", 0) as server:
-            self.assertEqual(request(server, "GET", "/demo.js").status, 200)
 
     def test_static_files_carry_no_embedded_photos(self):
         for path in (ROOT / "scripts/lab_web/static").iterdir():

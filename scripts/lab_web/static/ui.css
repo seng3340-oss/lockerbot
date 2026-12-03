@@ -165,7 +165,6 @@ svg.mk{width:16px;height:16px;flex:none}
 .act:active:not(:disabled){transform:scale(.99)}
 .act:disabled{opacity:.45;cursor:not-allowed}
 .act.cur{background:transparent;border-style:dashed}
-.side #cancel{align-self:flex-start;margin-top:auto}
 
 /* ---------- id badge (the one bright object) ---------- */
 .badge{position:relative;background:var(--paper);color:var(--paper-ink);border-radius:var(--r-card);padding:20px 8px 0;display:flex;flex-direction:column;box-shadow:0 1px 0 rgba(255,255,255,.5) inset,0 6px 16px rgba(0,0,0,.35);overflow:hidden}
@@ -279,13 +278,6 @@ svg.mk{width:16px;height:16px;flex:none}
 .lock-log li{display:flex;gap:12px}
 .lock-log time{color:var(--t3)}
 
-/* ---------- demo tray ---------- */
-.tray{height:56px;flex:none;display:flex;align-items:center;gap:8px;padding:0 12px;border-radius:var(--r-card);background:var(--g1);border:1px solid var(--hair);overflow:hidden}
-.tray .tag{font-size:14px;color:var(--t3);padding:0 8px 0 4px;white-space:nowrap}
-.tray .hint{font-size:14px;color:var(--t3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tray .btn{height:44px;font-size:15px;padding:0 14px}
-.tray .btn.primary{padding:0 16px}
-
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }
@@ -306,16 +298,6 @@ svg.mk{width:16px;height:16px;flex:none}
 .drawer-camera figcaption{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:14px;font-weight:700}
 .drawer-camera figcaption span{font-size:12px;font-weight:500;color:var(--t3);white-space:nowrap}
 .drawer-preview{position:relative;display:grid;place-items:center;overflow:hidden;min-height:124px;background:#283746;color:#fff;border-radius:10px}
-.drawer-interior{position:absolute;inset:13% 12% 17%;background:#aeb7ba;border:10px solid #dbe2e3;border-bottom-width:14px;box-shadow:inset 0 4px 9px #45545a,0 8px 18px #1c2a36;border-radius:3px}
-.drawer-interior .sample{position:absolute;display:block;box-shadow:1px 4px 5px #1d2a3e52}
-.drawer-interior .badge-sample{height:43%;width:24%;top:19%;left:12%;border-radius:4px;background:#f5f0e5;border:1px solid #9ca4a4;transform:rotate(-9deg)}
-.badge-sample::before,.badge-sample::after{content:"";position:absolute;left:15%;height:2px;background:#8e9aa0;width:57%;bottom:21%}
-.badge-sample::after{bottom:34%;width:44%}
-.drawer-interior .key-sample{width:12%;height:36%;left:48%;top:34%;border-radius:10px;background:#38424a;transform:rotate(20deg)}
-.key-sample::after{content:"";width:36%;height:30%;border:2px solid #d7d9d7;border-radius:50%;position:absolute;left:30%;bottom:-23%}
-.drawer-interior .case-sample{width:19%;height:36%;right:11%;top:20%;border-radius:11px;background:#edf1ee}
-.case-sample::after{content:"";position:absolute;top:43%;width:100%;border-top:1px solid #b9c1c2}
-.drawer-interior .balm-sample{width:11%;height:48%;right:27%;top:23%;border-radius:4px;background:#8e4c72;transform:rotate(16deg);border-top:7px solid #d7aec5}
 .drawer-detail .inventory{padding:16px 14px}.drawer-detail .inventory h2{font-size:15px}
 .drawer-detail .inventory-row{grid-template-columns:minmax(0,.8fr) minmax(0,1.15fr) auto;gap:6px;font-size:13px}
 .drawer-detail .inventory-state{font-size:11px;white-space:nowrap}
@@ -351,8 +333,6 @@ svg.mk{width:16px;height:16px;flex:none}
 .badge.mini .ph .init{font-size:18px}
 .badge .band.na{background:var(--c)}
 .roster .foot.bad{color:var(--bad)}
-.roster .foot.demo{color:var(--out)}
-.w-log .cap.demo{color:var(--out)}
 .hero-chip{display:inline-flex;align-items:center;gap:8px;font-size:14px;color:var(--t2)}
 
 /* locker / HMI */
@@ -367,12 +347,9 @@ svg.mk{width:16px;height:16px;flex:none}
 .inventory-note{font-size:13px;color:var(--t3);padding-top:8px}
 .inventory-bad{color:var(--bad);padding-top:8px;font-size:14px}
 .inventory-bad small{display:block;color:var(--t2);margin-top:4px;font-size:13px}
-.inventory .demo-tag{font-size:12px;color:var(--out);font-weight:500;margin-left:6px}
 .st3 .note.bad{color:var(--bad)}
 .fl2 .btn:disabled{opacity:.45}
 .lock-log li{line-height:1.4}
-.tray .btn[disabled]{opacity:.4}
-.tray .grow{flex:1}
 #faceHost{position:absolute;inset:0;pointer-events:none}
 
 #v-feed{grid-template-rows:minmax(0,1fr)}

@@ -1,5 +1,5 @@
 "use strict";
-/* LockerBot 출입 단말(/)과 관리자 HMI(/admin). 모든 값은 /api/state 로 받은 실제 상태이며, 시연 데이터는 demo.js 가 서버 시연 모드에서만 덧씌운다. */
+/* LockerBot 출입 단말(/)과 관리자 HMI(/admin). 화면 상태는 /api/state에서 읽는다. */
 const $ = id => document.getElementById(id);
 const IS_ADMIN = location.pathname === "/admin";
 const SUFFIX = IS_ADMIN ? "?admin=1" : "";
@@ -57,7 +57,6 @@ const hm = date => String(date.getHours()).padStart(2, "0") + ":" + String(date.
 /* ---------------- runtime state ---------------- */
 let model = null;          // last /api/state
 let online = false;
-let demo = null;           // demo.js controller (server demo mode only)
 let mic = null, micBusy = false, micError = "";
 let spokenNotice = null;
 const sigs = {};           // per-view render signatures: rebuild the DOM only when the data changed
@@ -105,16 +104,15 @@ function renderRoster(m) {
   }
   lastPeople = people;
   const marked = people.filter(p => changed[p.id] > now).map(p => p.id);
-  if (!same("roster", [people, marked, m.records, m.demo])) {
+  if (!same("roster", [people, marked, m.records])) {
     $("roster").replaceChildren(...people.map(p => h("li", {}, badge(p, {changed: marked.includes(p.id)}))));
     const count = {in: 0, out: 0, off: 0, na: 0};
     people.forEach(p => count[STATUS[p.status] || "na"]++);
     $("counts").replaceChildren(...["in", "out", "off", "na"].filter(k => k !== "na" || count.na)
       .map(k => h("span", {"data-s": k}, mk(k), `${LABEL[k]} ${count[k]}`)));
     const foot = $("roster-foot");
-    foot.className = "foot" + (m.demo ? " demo" : m.records === "error" ? " bad" : "");
-    foot.textContent = m.demo ? "시연용 데이터이며 실물과 연결되어 있지 않습니다"
-      : m.records === "ok" ? "출입 기록(SQLite) 기준 · 기록이 없는 사람은 ‘기록 없음’"
+    foot.className = "foot" + (m.records === "error" ? " bad" : "");
+    foot.textContent = m.records === "ok" ? "출입 기록(SQLite) 기준 · 기록이 없는 사람은 ‘기록 없음’"
       : m.records === "none" ? "출입 기록 파일이 아직 없어요" : "출입 기록을 읽지 못했어요. 상태를 확인할 수 없어요";
   }
   if (marked.length) setTimeout(() => render(), 4100);
@@ -130,7 +128,6 @@ function renderHeader(m) {
   if (m.level && ["opening", "viewing", "closing"].includes(drawer)) chips.push(h("span", {class: "chip warn"}, ic("unlock"), `보관함 ${m.level}층 ${drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림"}`));
   if (!same("stat", chips.map(c => c.textContent))) $("stat").replaceChildren(...chips);
   $("warnDot").classList.toggle("on", Boolean(m.level) && ["opening", "viewing", "closing"].includes(drawer));
-  $("demo-tag").hidden = !m.demo;
 }
 
 /* ---------------- wait ---------------- */
@@ -140,15 +137,14 @@ function renderWait(m) {
   const phase = m.phase;
   $("bars").classList.toggle("idle", !listening);
   const status = !online ? "실행 노트북과의 연결을 확인해 주세요."
-    : m.demo ? "시연 화면입니다. 아래 버튼으로 호출 이후 화면을 볼 수 있어요."
     : phase === "error" ? "운영 프로그램을 다시 시작해 주세요."
     : phase === "starting" ? (mic ? "로봇이 준비 중이에요. 준비되면 호출을 들어요." : "로봇이 준비 중이에요.")
     : mic ? "호출어를 듣는 중" : micError || "마이크를 켜면 호출을 기다려요.";
   const text = $("mic-status");
   text.textContent = status;
-  text.className = !online || (!mic && !m.demo) ? "warn" : "";
+  text.className = !online || !mic ? "warn" : "";
   const button = $("microphone");
-  button.hidden = m.demo || Boolean(mic);
+  button.hidden = Boolean(mic);
   button.disabled = micBusy || !online || phase === "error";
 
   const rows = [["마이크", ic("mic"), mic ? "켜짐" : "꺼짐", !mic],
@@ -163,8 +159,7 @@ function renderWait(m) {
     $("devs").replaceChildren(...rows.map(([name, icon, value, warn]) => h("div", {}, h("dt", {}, name), h("dd", {class: warn ? "warn" : ""}, icon, value))));
   }
   const cap = $("log-cap");
-  cap.className = "cap" + (m.demo ? " demo" : "");
-  cap.textContent = m.demo ? "시연 데이터" : m.records === "ok" ? "출입 기록 기준" : "";
+  cap.textContent = m.records === "ok" ? "출입 기록 기준" : "";
   if (!same("log", [m.log, m.records])) {
     const note = text => h("tr", {class: "none"}, h("td", {colspan: 3}, text));
     $("logt").replaceChildren(...((m.log || []).length ? m.log.map(r => h("tr", {}, h("td", {}, r.t), h("td", {}, r.name), h("td", {}, tone(STATUS[r.status] || "na"))))
@@ -221,7 +216,7 @@ function renderFeed(m) {
   const drawBoxes = BOX_PHASES.includes(phase);
   cam.dataset.boxKind = phase === "face" ? "face" : "card";
   const key = m.camera ? String(m.frame) : null;
-  const url = m.demoFrame || "/api/frame?frame=" + key;
+  const url = "/api/frame?frame=" + key;
   showFrame("tablet", key, url, "shot", "faceHost", drawBoxes ? m.boxes : [], (ok, img) => {
     cam.dataset.has = String(ok);
     $("camLive").hidden = !ok;
@@ -263,10 +258,10 @@ function renderFeed(m) {
   const talk = $("talk");
   const listening = m.listening === "reply";
   talk.hidden = !listening;
-  talk.className = "talk" + (listening && !mic && !m.demo ? " warn" : "");
-  if (!same("talk", [listening, Boolean(mic), m.demo])) {
+  talk.className = "talk" + (listening && !mic ? " warn" : "");
+  if (!same("talk", [listening, Boolean(mic)])) {
     talk.replaceChildren(...(listening ? [h("span", {class: "bars", "aria-hidden": "true"}, ...Array.from({length: 14}, (_, i) => h("i", {style: `--d:${(-(i * .41) % 1.8).toFixed(2)}s`}))),
-      h("span", {}, mic || m.demo ? "말씀을 듣는 중" : "마이크를 켜야 대답을 들을 수 있어요 (처음 화면의 ‘마이크 켜기’)")] : []));
+      h("span", {}, mic ? "말씀을 듣는 중" : "마이크를 켜야 대답을 들을 수 있어요 (처음 화면의 ‘마이크 켜기’)")] : []));
   }
   const say = $("say");
   say.hidden = !m.message || phase === "intent";
@@ -279,7 +274,6 @@ function renderFeed(m) {
     $("acts").replaceChildren(...["in", "out", "off"].map(a => h("div", {class: "act static" + (current === a ? " cur" : ""), "data-s": a}, mk(a), h("b", {}, LABEL[a]),
       h("small", {}, current === a && person && person.time ? `현재 상태 ${person.time}` : info[a]))));
   } else if (phase !== "intent") { $("acts").replaceChildren(); sigs.acts = null; }
-  $("cancel").hidden = !m.demo;
 }
 
 /* ---------------- task ---------------- */
@@ -352,7 +346,6 @@ function renderNote(m) {
 }
 
 /* ---------------- locker (관리자 HMI) ---------------- */
-const SAMPLES = {1: ["badge", "key", "case"], 2: ["badge", "balm"]};
 function drawerReason(m) {
   if (!online) return "실행 노트북과의 연결을 확인해 주세요.";
   if (m.drawer === "fault") return "작업이 멈췄어요. 실제 서랍과 로봇 상태를 확인해 주세요.";
@@ -362,7 +355,7 @@ function drawerReason(m) {
 }
 function inventoryView(m, level) {
   const inv = m.inventory;
-  const title = h("h2", {}, `${level}층 보관 물품`, m.demo ? h("span", {class: "demo-tag"}, "시연 데이터") : null);
+  const title = h("h2", {}, `${level}층 보관 물품`);
   if (!inv) return h("div", {class: "inventory"}, title, h("p", {class: "inventory-empty"}, "보관 기록을 불러오는 중이에요."));
   if (inv.state !== "ok") return h("div", {class: "inventory"}, title, h("p", {class: "inventory-bad"}, "보관 기록을 확인할 수 없어요",
     h("small", {}, inv.reason === "none" ? "기록 파일이 아직 없어요. 빈 서랍이라는 뜻이 아니에요." : "기록을 읽는 중 오류가 났어요. 빈 서랍이라는 뜻이 아니에요.")));
@@ -372,13 +365,11 @@ function inventoryView(m, level) {
       : h("p", {class: "inventory-empty"}, "기록상 보관 중인 물품이 없어요."),
     inv.other ? h("p", {class: "inventory-note"}, `층을 알 수 없는 보관 기록 ${inv.other}건은 이 목록에 넣지 않았어요.`) : null);
 }
-function cameraView(m, level) {
-  const body = m.demo
-    ? h("div", {class: "drawer-preview", "aria-hidden": "true"}, h("div", {class: "drawer-interior"}, ...SAMPLES[level].map(k => h("i", {class: `sample ${k}-sample`}))))
-    : h("div", {class: "drawer-preview"}, h("img", {class: "live-img", id: "drawer-video", alt: `${level}층 서랍 내부 실시간 영상`, hidden: true}),
-      h("p", {class: "live-note", id: "drawer-note"}, "카메라 영상 연결 중"));
+function cameraView(level) {
+  const body = h("div", {class: "drawer-preview"}, h("img", {class: "live-img", id: "drawer-video", alt: `${level}층 서랍 내부 실시간 영상`, hidden: true}),
+    h("p", {class: "live-note", id: "drawer-note"}, "카메라 영상 연결 중"));
   return h("figure", {class: "drawer-camera"}, h("figcaption", {}, `${level}층 내부 카메라`,
-    m.demo ? h("span", {}, "예시 영상") : h("span", {class: "live", id: "drawer-live", hidden: true}, h("i"), "실시간")), body);
+    h("span", {class: "live", id: "drawer-live", hidden: true}, h("i"), "실시간")), body);
 }
 function renderLocker(m) {
   const drawer = m.drawer, level = m.level, active = ["opening", "viewing", "closing"].includes(drawer);
@@ -400,13 +391,13 @@ function renderLocker(m) {
   const lstep = active ? 2 : local.closed ? 3 : floor ? 1 : 0;
   steps(["층 선택", "열고 내부 확인", "닫기"], lstep);
 
-  const structure = [drawer, level, floor, online, local.closed, m.demo, m.phase];
+  const structure = [drawer, level, floor, online, local.closed, m.phase];
   const inv = m.inventory;
   if (!same("locker", [structure, inv, local.log])) {
     const bays = [2, 1].map(f => {
       if (drawer === "viewing" && level === f) {
         return h("div", {class: "bay sel open"}, h("div", {class: "plate"}, h("b", {}, f + "층"), h("span", {}, "열림")),
-          h("div", {class: "slots"}, h("div", {class: "drawer-detail"}, cameraView(m, f), inventoryView(m, f))));
+          h("div", {class: "slots"}, h("div", {class: "drawer-detail"}, cameraView(f), inventoryView(m, f))));
       }
       const moving = active && level === f;
       const status = moving ? (drawer === "opening" ? "여는 중" : "닫는 중") : "닫힘";
@@ -436,15 +427,12 @@ function renderLocker(m) {
         h("p", {class: "note"}, closeNote))),
       h("ul", {class: "lock-log", "aria-label": "보관함 기록"}, ...local.log.slice(0, 3).map(r => h("li", {}, h("time", {}, r.t), r.text))));
   }
-  // live robot camera of the opened floor, drawn where the approved mock shows the drawer picture
-  if (!m.demo) {
-    const viewing = drawer === "viewing" && m.camera;
-    showFrame("drawer", viewing ? String(m.frame) : null, "/api/frame?admin=1&frame=" + m.frame, "drawer-video", null, [], ok => {
-      const note = $("drawer-note"), live = $("drawer-live");
-      if (note) note.hidden = ok;
-      if (live) live.hidden = !ok;
-    });
-  } else frames.drawer = null;
+  const viewing = drawer === "viewing" && m.camera;
+  showFrame("drawer", viewing ? String(m.frame) : null, "/api/frame?admin=1&frame=" + m.frame, "drawer-video", null, [], ok => {
+    const note = $("drawer-note"), live = $("drawer-live");
+    if (note) note.hidden = ok;
+    if (live) live.hidden = !ok;
+  });
 }
 
 async function drawerAction(action, level) {
@@ -470,7 +458,7 @@ for (const button of document.querySelectorAll("[data-go]")) button.onclick = ()
 
 /* ---------------- speech (tablet only) ---------------- */
 function speak(m) {
-  if (IS_ADMIN || m.demo || spokenNotice === m.notice) return;
+  if (IS_ADMIN || spokenNotice === m.notice) return;
   spokenNotice = m.notice;
   if (!m.speech) return;
   const acknowledge = () => fetch("/api/spoken", {method: "POST", body: String(m.notice)}).catch(() => {});
@@ -559,17 +547,12 @@ function view(m) {
 }
 function render() {
   if (!model) return;
-  const m = demo && model.demo && !IS_ADMIN ? demo.apply(model) : model;
+  const m = model;
   const which = view(m);
   $("stage").dataset.view = which;
   $("stage").dataset.phase = m.phase;
   $("term").dataset.mode = IS_ADMIN ? "locker" : "flow";
   $("seg").hidden = !IS_ADMIN;
-  if (IS_ADMIN && m.demo && !sigs.tray) {
-    sigs.tray = "demo";
-    $("tray").replaceChildren(h("span", {class: "tag"}, "데모 조작"), h("span", {class: "hint"}, "로봇에 연결되지 않은 시연입니다. 보관함은 화면 안에서만 열고 닫습니다."));
-  }
-  $("tray").hidden = !(m.demo && (demo || IS_ADMIN));
   if (!(CAMERA_PHASES.includes(m.phase) || !online)) sessionFrom = ["working", "done"].includes(m.phase) ? sessionFrom : null;
   renderHeader(m);
   if (!IS_ADMIN) renderRoster(m);
@@ -587,9 +570,6 @@ async function poll() {
     model = await response.json();
     online = true;
     speak(model);
-    if (model.demo && !IS_ADMIN && !demo) {
-      demo = (await import("/demo.js")).createDemo({h, ic, mk, render, poll: () => {}, tray: $("tray")});
-    }
   } catch {
     online = false;
   }

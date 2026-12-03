@@ -1,4 +1,4 @@
-"""Local browser UI for the lab demo. Hardware work stays on the lab thread."""
+"""Local tablet and administrator web UI. Hardware work stays on the lab thread."""
 from collections import deque
 from contextlib import contextmanager, closing
 from datetime import datetime
@@ -29,16 +29,6 @@ DRAWER_LEVEL = re.compile(r"drawer:[A-Za-z0-9_-]+:level:([12])")
 PUBLIC = {"/": ("index.html", "text/html"), "/admin": ("index.html", "text/html"),
           "/ui.css": ("ui.css", "text/css"), "/ui.js": ("ui.js", "text/javascript"),
           "/mic.js": ("mic.js", "text/javascript")}
-DEMO_ONLY = {"/demo.js": ("demo.js", "text/javascript")}
-
-# ---- 시연용 데이터: Panel(demo=True) 에서만 쓰인다. 실제 실행(--ui)에는 절대 섞이지 않는다. ----
-DEMO_PEOPLE = {"jihwan": ("present", "08:47"), "seungmuk": ("away", "11:20"),
-               "soeun": ("off", "17:30"), "hojin": ("present", "09:05")}
-DEMO_LOG = [("17:30", "soeun", "off"), ("11:20", "seungmuk", "away"), ("09:05", "hojin", "present"),
-            ("08:52", "seungmuk", "present"), ("08:47", "jihwan", "present"), ("08:31", "soeun", "present")]
-DEMO_INVENTORY = {1: [("유지환", "차키"), ("강승묵", "이어폰 케이스")], 2: [("소호진", "립밤")]}
-
-
 # What the screens may read from the records. Everything else (item_events, other columns, any write) is refused.
 READ_SCOPE = {"users": {"user_id", "name"},
               "attendance_events": {"user_id", "event_type", "occurred_at"},
@@ -54,13 +44,12 @@ def read_scope(action, table, column, *_):
 
 
 class Panel:
-    def __init__(self, db=None, *, demo=False, admin=False):
+    def __init__(self, db=None, *, admin=False):
         self.db = db
-        self.demo = demo
-        self.admin = demo or admin
+        self.admin = admin
         self.condition = Condition()
-        self.state = dict(phase="idle" if demo else "starting", message="", user=None, task=None,
-                          drawer="idle" if demo else "unavailable", level=None, active_level=None,
+        self.state = dict(phase="starting", message="", user=None, task=None,
+                          drawer="unavailable", level=None, active_level=None,
                           listening=None, notice=0, speech="", step=None)
         self.frames = deque(maxlen=25)
         self.command = None
@@ -129,9 +118,6 @@ class Panel:
 
     def attendance(self):
         """Latest attendance per person and today's events. state: ok | none (no records file) | error."""
-        if self.demo:
-            return dict(state="ok", people={uid: dict(status=s, time=t) for uid, (s, t) in DEMO_PEOPLE.items()},
-                        log=[dict(t=t, name=NAMES[uid], status=s) for t, uid, s in DEMO_LOG[:LOG_ROWS]])
         return self.cached("attendance", self.load_attendance)
 
     def load_attendance(self):
@@ -159,8 +145,6 @@ class Panel:
 
     def inventory(self, level):
         """What the records say is stored on one floor. unavailable (cannot be read) is not the same as empty."""
-        if self.demo:
-            return dict(state="ok", level=level, items=[dict(owner=o, item=i, status="stored") for o, i in DEMO_INVENTORY[level]], other=0)
         return self.cached(("inventory", level), lambda: self.load_inventory(level))
 
     def load_inventory(self, level):
@@ -193,7 +177,6 @@ class Panel:
         data["camera"] = relevant and image is not None and time.monotonic() - image[3] < 2
         data["boxes"] = image[1] if data["camera"] and not admin and image[4] == data["phase"] else []
         data["frame"] = image[2] if data["camera"] else None
-        data["demo"] = self.demo
         if admin:
             if data["drawer"] == "viewing" and data["level"] in (1, 2):
                 data["inventory"] = self.inventory(data["level"])
@@ -352,8 +335,8 @@ def handler_for(panel):
                 if permitted and image and image[2] == key and time.monotonic() - image[3] < 2:
                     return self.send(200, image[0], "image/jpeg")
                 return self.send(404)
-            if route in PUBLIC or (panel.demo and route in DEMO_ONLY):
-                item, mime = (PUBLIC | DEMO_ONLY)[route]
+            if route in PUBLIC:
+                item, mime = PUBLIC[route]
                 return self.send(200, (ROOT / "static" / item).read_bytes(), mime + "; charset=utf-8")
             if route.startswith("/portraits/"):
                 uid = route.removeprefix("/portraits/").removesuffix(".jpg")
@@ -395,9 +378,6 @@ def handler_for(panel):
                 return self.send(400)
             if not panel.enqueue(level, action):
                 return self.reply(409, {"error": "현재 상태에서는 서랍을 조작할 수 없어요."})
-            if panel.demo:
-                panel.command = None
-                panel.update(drawer="viewing" if action == "open" else "idle", level=level if action == "open" else None)
             self.send(204)
 
     return Handler
@@ -442,18 +422,3 @@ def serve(panel, host, port, cert=None, key=None):
         finally:
             http.shutdown()
             thread.join()
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="장비 없이 LockerBot 화면 미리보기")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
-    args = parser.parse_args()
-    with serve(Panel(demo=True), args.host, args.port):
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass

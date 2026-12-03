@@ -65,6 +65,7 @@ class Dialog:
         self._prewarm_ok = runner is None  # a test double has no real microphone process to warm up
         self._runner = runner or self._subprocess
         self._mic_failed = False
+        self.last_task = None
         self._listener = None
         atexit.register(self.close)
 
@@ -206,6 +207,7 @@ class Dialog:
                 self.say("출근하시는 건가요, 아니면 외출하고 돌아오신 건가요?")
                 continue
             if intent in TASK_INTENTS:
+                self.last_task = {"text": text, "parsed": parsed}  # 외출·퇴근에서 함께 말한 물품 조건
                 return intent
             self.say("죄송해요, 잘 이해하지 못했어요. 출근, 외출, 복귀, 퇴근 중에 어떤 일이신지 말씀해 주세요.")
         return None
@@ -224,26 +226,3 @@ class Dialog:
                     return False
             self.say("'네' 또는 '아니요'로 대답해 주시겠어요?")
         return None
-
-    ITEM_NAMES = {"candy_can": "사탕 통", "car_key": "차 키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
-
-    def ask_return_items(self, records, employee):
-        """Going out: ask per stored belonging whether to take it, then confirm. [] = nothing, None = unclear."""
-        candidates = [row for row in records if row["kind"] == "BELONGING" and row["status"] == "STORED"]
-        if not candidates:
-            self.say("보관 중인 소지품이 없어요.")
-            return []
-        selected = []
-        for row in candidates:
-            name = self.ITEM_NAMES.get(row["name"], row["name"])
-            answer = self.ask_yes_no(f"{name}을 가져가실까요?", employee)
-            if answer is None:
-                return None
-            if answer:
-                selected.append(row["item_id"])
-        if not selected:
-            return []
-        chosen = ", ".join(self.ITEM_NAMES.get(row["name"], row["name"]) for row in candidates if row["item_id"] in selected)
-        if self.ask_yes_no(f"{chosen}을 꺼내 드릴게요. 맞나요?", employee) is not True:
-            return None
-        return selected

@@ -238,13 +238,13 @@ def row(item_id, kind="BELONGING", location="drawer:main:level:1"):
 
 
 class FlowTests(unittest.TestCase):
-    def run_flow(self, intent, rows, *, selected=None, item_error=None, card_error=None):
+    def run_flow(self, intent, rows, *, said=None, item_error=None, card_error=None):
         from lockerbot_return_selection.selection import AuthenticatedSession
 
         storage = FakeStorage(rows)
         session = AuthenticatedSession("s", "jihwan", datetime.now(timezone.utc) + timedelta(minutes=5), True)
         dialog = Mock()
-        dialog.ask_return_items.return_value = selected
+        dialog.last_task = said or {"text": "", "parsed": {"scope": "DEFAULT", "include": [], "exclude": []}}
         motion = Mock()
         returned = []
 
@@ -277,7 +277,8 @@ class FlowTests(unittest.TestCase):
     ROWS = [row("car_key"), row("lip_balm", location="drawer:main:level:2"), row("jihwan_card", "ACCESS_CARD", "badge-slot:jihwan")]
 
     def test_going_out_returns_only_the_chosen_items_and_keeps_the_card(self):
-        storage, motion, returned, error = self.run_flow("GO_OUT", self.ROWS, selected=["lip_balm"])
+        said = {"text": "외출할게 립밤 줘", "parsed": {"scope": "ONLY", "include": ["lip"], "exclude": []}}
+        storage, motion, returned, error = self.run_flow("GO_OUT", self.ROWS, said=said)
         self.assertIsNone(error)
         self.assertEqual(["tray", (2, "lip_balm")], returned)
         self.assertEqual([("lip_balm", "RETURN", "SUCCESS", "tray:1")], storage.results)
@@ -286,9 +287,10 @@ class FlowTests(unittest.TestCase):
         self.assertEqual([call(2, True), call(2, False, chain_next=False)], motion.drawer.call_args_list)
 
     def test_going_out_with_nothing_chosen_does_not_move(self):
-        storage, motion, returned, error = self.run_flow("GO_OUT", self.ROWS, selected=[])
+        storage, motion, returned, error = self.run_flow("GO_OUT", self.ROWS)  # just "외출할게"
         self.assertEqual([], returned)
         motion.drawer.assert_not_called()
+        self.assertEqual(["GO_OUT"], storage.attendance)  # going out is still recorded
 
     def test_leaving_returns_every_belonging_level_by_level_then_the_card(self):
         storage, motion, returned, error = self.run_flow("CHECK_OUT", self.ROWS)
@@ -340,22 +342,43 @@ class StoragePendingTests(unittest.TestCase):
             storage.require_no_pending_departure()
 
 
-class DialogChoiceTests(unittest.TestCase):
-    def dialog(self, answers):
+class RequestedItemsTests(unittest.TestCase):
+    STORED = ["candy_can", "car_key", "ear_phone_case", "lip_balm"]
+
+    def ask(self, intent, scope="DEFAULT", include=(), exclude=(), text=""):
+        task = {"text": text, "parsed": {"scope": scope, "include": list(include), "exclude": list(exclude)}}
+        return dep.requested_items(intent, task, self.STORED)
+
+    def test_going_out_without_naming_anything_hands_out_nothing(self):
+        self.assertEqual(([], []), self.ask("GO_OUT"))
+
+    def test_going_out_with_named_items_hands_out_only_those(self):
+        self.assertEqual((["car_key", "lip_balm"], []), self.ask("GO_OUT", "ONLY", ["car_key", "lip"]))
+        self.assertEqual((["ear_phone_case"], []), self.ask("GO_OUT", "DEFAULT", ["earphone"]))
+
+    def test_going_out_with_everything_but_one(self):
+        self.assertEqual((["candy_can", "car_key", "ear_phone_case"], []), self.ask("GO_OUT", "ALL", exclude=["lip"]))
+
+    def test_leaving_hands_out_everything_unless_something_is_left(self):
+        self.assertEqual((self.STORED, []), self.ask("CHECK_OUT"))
+        self.assertEqual((["candy_can", "car_key", "ear_phone_case"], []), self.ask("CHECK_OUT", "ALL", exclude=["lip", "badge"]))
+
+    def test_a_named_item_that_is_not_stored_is_reported(self):
+        chosen, missing = dep.requested_items("GO_OUT", {"text": "", "parsed": {"scope": "ONLY", "include": ["car_key"], "exclude": []}},
+                                              ["lip_balm"])
+        self.assertEqual(([], ["car_key"]), (chosen, missing))
+
+    def test_without_the_language_model_item_names_in_the_sentence_are_used(self):
+        self.assertEqual((["car_key", "lip_balm"], []), dep.requested_items("GO_OUT", {"text": "외출할게 차키랑 립밤 줘", "parsed": None}, self.STORED))
+        self.assertEqual(([], []), dep.requested_items("GO_OUT", {"text": "잠깐 나갔다 올게", "parsed": None}, self.STORED))
+
+    def test_the_dialog_keeps_the_sentence_that_gave_the_task(self):
         import lab_dialog
-        dialog = lab_dialog.Dialog("x", speak=False, typed=True)
-        dialog.ask_yes_no = Mock(side_effect=answers)
-        return dialog
-
-    def test_chosen_items_are_confirmed(self):
-        rows = [row("car_key"), row("lip_balm")]
-        self.assertEqual(["lip_balm"], self.dialog([False, True, True]).ask_return_items(rows, "지환"))
-
-    def test_an_unclear_answer_cancels(self):
-        self.assertIsNone(self.dialog([None]).ask_return_items([row("car_key")], "지환"))
-
-    def test_nothing_chosen_is_an_empty_list(self):
-        self.assertEqual([], self.dialog([False]).ask_return_items([row("car_key")], "지환"))
+        dialog = lab_dialog.Dialog("x", speak=False, typed=True, input_fn=lambda prompt: "외출할게 차키 줘")
+        dialog.understand = Mock(return_value={"intent": "GO_OUT", "scope": "ONLY", "include": ["car_key"], "exclude": []})
+        self.assertEqual("GO_OUT", dialog.ask_task("지환"))
+        self.assertEqual("외출할게 차키 줘", dialog.last_task["text"])
+        self.assertEqual(["car_key"], dialog.last_task["parsed"]["include"])
 
 
 # ----------------------------------------------------------------------------- one item, end to end (fake robot)

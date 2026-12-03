@@ -901,3 +901,20 @@ class RefinePickTests(unittest.TestCase):
         self.assertEqual("FAILED_UNCHANGED", caught.exception.outcome)
         with self.assertRaises(dep.ItemMotionError):
             self.run_refine([])
+
+
+
+class WallMergeTests(unittest.TestCase):
+    def test_a_real_lip_balm_against_the_back_wall_keeps_its_own_outline_and_can_be_dragged(self):
+        import json
+        data = np.load(Path(__file__).with_name("data_lip_balm_against_wall_1F.npz"))
+        floor = json.loads(str(data["floor"]))
+        observation = space.DrawerObservation(data["points"].astype(float), [data["polygon"]], 0, 0, ["lip_balm"])
+        occ = space.build_occupancy(floor, observation, unknown_blocks=False)
+        outline = np.asarray(occ.objects[0].polygon)
+        self.assertLess(np.ptp(outline[:, 0]), 85.)  # 72 mm lip balm, not 108 mm with the wall
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        self.assertLess(width, 25.)
+        slide, why = space.plan_center_slide(occ, 0, width + 22., axis, width)
+        self.assertIsNotNone(slide, why)
+        self.assertLess(slide.direction[1], 0.)  # away from the wall

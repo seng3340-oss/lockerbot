@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ws_cobot2/src/lockerbot_storage"))
 from lockerbot_storage import Storage  # noqa: E402
 
-LOCATIONS = ("drawer:main:level:1", "drawer:main:level:2")
+LOCATIONS = ("drawer:main:level:1", "drawer:main:level:2", "badge-slot")  # badge-slot = this user's card holder slot
 
 
 def main(argv=None):
@@ -41,6 +41,8 @@ def main(argv=None):
         rows = {row["item_id"]: row for row in storage.list_items(args.user)}
         if args.item not in rows:
             parser.error(f"{args.user} 의 물품에 {args.item} 이 없습니다: {sorted(rows)}")
+        if args.location == "badge-slot":
+            args.location = f"badge-slot:{args.user}"
         storage.record_item_result(args.user, args.item, "STORE", outcome="SUCCESS", target_location=args.location,
                                    event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc),
                                    expected_updated_at=rows[args.item]["updated_at"],

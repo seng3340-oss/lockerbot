@@ -424,6 +424,11 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_bl
     occupied = (tall > 0) | ((unknown > 0) if unknown_blocks else False)
     if "work_area" in floor:
         occupied &= quad > 0  # wall and handle depth here is already blocked by the fixed work boundary
+    if "work_area" in floor:
+        # the drawer walls are tall too: an item against a wall must not take the wall's cells into its outline
+        # (a lip balm against the back wall came out 108 mm long and reaching over the wall)
+        tall &= (quad > 0).astype(tall.dtype)
+        low &= (quad > 0).astype(low.dtype)
     objects = []
     labels = list(observation.item_labels) + [""] * (len(observation.item_polygons) - len(observation.item_labels))
     for polygon, label in zip(observation.item_polygons, labels):

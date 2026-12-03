@@ -27,7 +27,7 @@ import numpy as np
 
 MAX_SLIDES_PER_ITEM = 2
 CANDY_GRASP_STEP_DEG = 5
-REFINE_DISTANCES_MM = (200., 180., 220., 160., 240.)  # camera-to-item distance of the close look straight above the item
+REFINE_DISTANCES_MM = tuple(float(d) for d in range(160, 461, 20))  # candidate camera-to-item distances of the close look
 REFINE_MATCH_MM = 25.  # the close look must find the item within this of the drawer-wide estimate
 REFINE_MAX_SHIFT_MM = 15.  # a larger correction than this means something is wrong: stop instead of picking
 ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the item is at most this much wider across it
@@ -466,18 +466,30 @@ class Departure:
         joints, flange = robot.request("joints").pos, robot.flange()
         view = [*current[:3], *floor["observe_tcp"][3:]]  # looking down like the drawer observation pose
         target = [*plan["center"], plan["top"]]
-        pose = None
+        # the camera sits far above the fingertips: pick the distance whose TCP height is closest to the drawer
+        # observation pose (a height already known to be clear of the cabinet), then the next closest ones
+        candidates, failures = [], []
         for distance in REFINE_DISTANCES_MM:
             try:
-                candidate = camera_centered_pose(target, view, current, flange, self.calibration, distance)
-                robot.camera_target_joints(candidate, joints, solution)
-            except (ValueError, RuntimeError):
+                candidates.append((distance, camera_centered_pose(target, view, current, flange, self.calibration, distance)))
+            except ValueError as error:
+                failures.append(f"{distance:.0f} mm: {error}")
+        candidates.sort(key=lambda item: abs(item[1][2] - floor["observe_tcp"][2]))
+        pose = None
+        for distance, candidate in candidates[:6]:
+            try:
+                robot.camera_target_joints(candidate, np.asarray(joints, dtype=float), solution)
+            except Exception as error:  # PathRejected and IK failures
+                failures.append(f"{distance:.0f} mm(Z {candidate[2]:.0f}): {error}")
                 continue
-            if m.pose_reachable(candidate):
-                pose = candidate
-                break
+            if not m.pose_reachable(candidate):
+                failures.append(f"{distance:.0f} mm(Z {candidate[2]:.0f}): 도달 불가")
+                continue
+            pose = candidate
+            break
         if pose is None:
-            raise ItemMotionError(f"{obj.label}: 물품 바로 위에서 다시 볼 자세가 없습니다.", "FAILED_UNCHANGED")
+            raise ItemMotionError(f"{obj.label}: 물품 바로 위에서 다시 볼 자세가 없습니다: " + "; ".join(failures[-6:]),
+                                  "FAILED_UNCHANGED")
         robot.move_camera_view(current, pose)
         seen = [d for d in lab.scan_with_retries(self.vision, robot, self.calibration)
                 if d.label == obj.label and math.dist(d.xyz[:2], plan["center"]) <= REFINE_MATCH_MM and len(d.footprint) >= 3]

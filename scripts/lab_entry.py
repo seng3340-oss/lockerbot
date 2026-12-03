@@ -866,8 +866,6 @@ class LabMotion:
         # 집기 순서는 scripts/card_tracker/track_card_v5.py 의 execute_card_grasp 와 같다:
         # MoveJ 접근 → 직선 구간 IK 사전 검사 → 저속 MoveJ 진입(특이점 회피) → RG2 닫기 → 들기 → 접근점 복귀.
         # 달라지는 점은 마지막에 카드를 홀더가 아니라 수납함 고정 상판에 놓는 것뿐이다.
-        from track_card_v5 import GRIPPER_SETTLE_SECONDS, make_approach_plan
-
         slot = self.card_holder.slot(self.card_user) if self.card_holder is not None else None
         above = release = None
         if slot is None:

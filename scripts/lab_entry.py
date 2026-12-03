@@ -966,7 +966,7 @@ class LabMotion:
             stream.end()
         print(f"[카드 따라가기] {result.outcome} | 수락 {result.accepted} | 최대 못 본 시간 {result.max_lost_s:.2f}s"
               f" | 남은 거리 {result.final_error_mm:.1f} mm | 기록 {log.path}", flush=True)
-        if result.outcome != "ARRIVED":
+        if result.outcome not in ("ARRIVED", "NEAR_SINGULAR"):
             current, _ = tracker.tcp()
             tracker.move_camera_view(current, view)
             raise RuntimeError(f"카드를 따라가다 멈췄습니다({result.outcome}). 카드를 다시 보여 주세요.")

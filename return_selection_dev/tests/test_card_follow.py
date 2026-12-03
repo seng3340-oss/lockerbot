@@ -344,6 +344,7 @@ class LabEntryFollowTests(unittest.TestCase):
         motion.card_reach_mm, motion.soft_grip = 0., False
         motion.choose_card_route = Mock(return_value=(self.approach, self.grasp, self.retreat))
         motion.enter_card, motion.insert_card = Mock(), Mock()
+        motion.card_via_tray = Mock()
         motion.card_vision, motion.card_calibration, motion.card_label = Mock(), np.eye(4), "jihwan_card"
         motion.card_follow_params = None
         return motion
@@ -468,3 +469,35 @@ class ServolStreamTests(unittest.TestCase):
             stream.end(sleep=lambda s: None)
         self.assertNotIn("move_stop", [c.args[0] for c in robot.request.call_args_list])
         stop_if_needed.assert_called_once_with(robot)
+
+
+class SingularityGuardTests(unittest.TestCase):
+    """실측: 손목 특이점 근처에서 servol 을 계속 보내면 알람 1908(velocity ff=-nan)로 보호 정지했다."""
+
+    def run_with_j5(self, j5_values):
+        clock, arm, perception, card, calibration, first = cf.build_simulation("still", SP())
+        values = iter(j5_values)
+        last = [None]
+
+        def read_joints():
+            last[0] = next(values, last[0])
+            return [0., 0., 90., 0., last[0], 0.]
+
+        arm.read_joints = read_joints
+        return cf.follow(arm, perception, cf.SIM_VIEW, first, calibration, SP(), clock, cf.RunLog(None),
+                         say=lambda *_: None), arm
+
+    def test_entering_the_wrist_singularity_stops_the_stream_and_hands_over(self):
+        result, arm = self.run_with_j5([60., 50., 40., 30., 20., 12.])
+        self.assertEqual(result.outcome, "NEAR_SINGULAR")
+        self.assertIsNotNone(result.plan)
+        _, target, tcp, _ = arm.published[-1]
+        self.assertLess(math.dist(target[:3], tcp[:3]), 1e-6)       # 마지막 명령은 제자리
+
+    def test_far_from_the_singularity_it_still_arrives(self):
+        result, _ = self.run_with_j5([80.])
+        self.assertEqual(result.outcome, "ARRIVED")
+
+    def test_lab_entry_treats_near_singular_like_arrival(self):
+        source = Path(lab.__file__).read_text()
+        self.assertIn('result.outcome not in ("ARRIVED", "NEAR_SINGULAR")', source)

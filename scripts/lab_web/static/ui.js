@@ -59,6 +59,7 @@ let model = null;          // last /api/state
 let online = false;
 let mic = null, micBusy = false, micError = "";
 let spokenNotice = null;
+let speechPlayback = null;
 const sigs = {};           // per-view render signatures: rebuild the DOM only when the data changed
 const changed = {};        // person id -> expiry time of the "just changed" outline
 let lastPeople = null;
@@ -458,16 +459,22 @@ for (const button of document.querySelectorAll("[data-go]")) button.onclick = ()
 
 /* ---------------- speech (tablet only) ---------------- */
 function speak(m) {
-  if (IS_ADMIN || spokenNotice === m.notice) return;
+  if (IS_ADMIN) return;
+  if (speechPlayback && (!m.speech || spokenNotice !== m.notice)) {
+    speechPlayback.pause();
+    speechPlayback = null;
+  }
+  if (!mic || !m.speech || spokenNotice === m.notice) return;
   spokenNotice = m.notice;
-  if (!m.speech) return;
-  const acknowledge = () => fetch("/api/spoken", {method: "POST", body: String(m.notice)}).catch(() => {});
-  if (!mic || !window.speechSynthesis) return acknowledge();
-  speechSynthesis.cancel();
-  const line = new SpeechSynthesisUtterance(m.speech);
-  line.lang = "ko-KR";
-  line.onend = line.onerror = acknowledge;
-  speechSynthesis.speak(line);
+  const player = new Audio(m.speech);
+  speechPlayback = player;
+  const acknowledge = () => {
+    if (speechPlayback !== player) return;
+    speechPlayback = null;
+    fetch("/api/spoken", {method: "POST", body: String(m.notice)}).catch(() => {});
+  };
+  player.onended = player.onerror = acknowledge;
+  player.play().catch(acknowledge);
 }
 $("microphone").onclick = async () => {
   if (micBusy || mic) return;
@@ -492,7 +499,7 @@ $("microphone").onclick = async () => {
     const maxPendingFrames = 4;
     let audioSending = false;
     let queuedTurn = null;
-    const listeningTurn = () => online && model?.listening && !window.speechSynthesis?.speaking
+    const listeningTurn = () => online && model?.listening && !speechPlayback
       ? `${model.listening}:${model.notice}` : null;
     node.port.onmessage = async ({data}) => {
       const turn = listeningTurn();
@@ -521,11 +528,6 @@ $("microphone").onclick = async () => {
     mute.gain.value = 0;
     context.createMediaStreamSource(stream).connect(node).connect(mute).connect(context.destination);
     mic = {stream, context, node};
-    if (window.speechSynthesis) {
-      const ready = new SpeechSynthesisUtterance("로키가 호출을 기다리고 있어요.");
-      ready.lang = "ko-KR";
-      speechSynthesis.speak(ready);
-    }
   } catch (error) {
     stream?.getTracks().forEach(track => track.stop());
     context?.close();

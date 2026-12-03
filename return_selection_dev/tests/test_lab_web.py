@@ -320,6 +320,28 @@ class HttpTest(RecordsCase):
         panel = lab_web.Panel(self.db, **kwargs)
         return panel, lab_web.serve(panel, "127.0.0.1", 0)
 
+    def test_tablet_gets_only_current_speech_and_releases_wait_on_playback_end(self):
+        panel, context = self.serve()
+        notice = panel.say("안녕하세요")
+        worker = Thread(target=panel.play_speech, args=(notice, b"test mp3"))
+        with context as server:
+            worker.start()
+            try:
+                with panel.condition:
+                    self.assertTrue(panel.condition.wait_for(lambda: panel.state["speech"], timeout=2))
+                speech = json.loads(request(server, "GET", "/api/state").body)["speech"]
+                clip = request(server, "GET", speech)
+                self.assertEqual((clip.status, clip.getheader("Content-Type"), clip.body), (200, "audio/mpeg", b"test mp3"))
+                self.assertTrue(worker.is_alive())
+                origin = f"http://127.0.0.1:{server.server_port}"
+                self.assertEqual(request(server, "POST", "/api/spoken", origin=origin, body=str(notice)).status, 204)
+                worker.join(timeout=2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(request(server, "GET", speech).status, 404)
+            finally:
+                panel.say("")
+                worker.join(timeout=2)
+
     def test_state_is_split_between_tablet_and_admin(self):
         panel, context = self.serve(admin=True)
         with context as server:
@@ -418,14 +440,19 @@ class TabletDialogTest(unittest.TestCase):
         panel = lab_web.Panel(admin=False)
         args = Mock(web_panel=panel, no_voice=False, typed_input=False)
         dialog = lab.new_dialog(args)
-        panel.spoken = 1
-        with patch.object(panel, "listen", return_value="출근") as listen:
+        with (patch.object(panel, "listen", return_value="출근") as listen,
+              patch.object(dialog, "render_speech", return_value=b"test mp3") as render,
+              patch.object(panel, "play_speech") as play):
             dialog.say("안녕하세요")
-            self.assertEqual((panel.state["message"], panel.state["speech"]), ("안녕하세요", "안녕하세요"))
+            render.assert_called_once_with("안녕하세요")
+            play.assert_called_once_with(1, b"test mp3")
+            self.assertEqual(panel.state["message"], "안녕하세요")
             self.assertEqual(dialog.hear(5.), "출근")
             listen.assert_called_once_with("reply", 5.)
         silent = lab.new_dialog(Mock(web_panel=panel, no_voice=True, typed_input=False))
-        silent.say("조용히")
+        with patch.object(silent, "render_speech") as render:
+            silent.say("조용히")
+            render.assert_not_called()
         self.assertEqual(panel.state["speech"], "")
 
 

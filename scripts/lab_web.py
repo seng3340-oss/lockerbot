@@ -56,6 +56,7 @@ class Panel:
         self.image = None
         self.images = deque(maxlen=12)
         self.spoken = 0
+        self.speech_audio = b""
         self.voice = None
         self.cache = {}
 
@@ -70,15 +71,27 @@ class Panel:
         self.image = None
         self.images.clear()
 
-    def say(self, message, *, speech=False):
+    def say(self, message):
         with self.condition:
-            self.state.update(message=message, notice=self.state["notice"] + 1,
-                              speech=message if speech else "")
+            notice = self.state["notice"] + 1
+            self.speech_audio = b""
+            self.state.update(message=message, notice=notice, speech="")
+            self.condition.notify_all()
+            return notice
 
-    def wait_for_speech(self):
+    def play_speech(self, notice, audio):
+        if not audio:
+            return
         with self.condition:
-            notice = self.state["notice"]
-            self.condition.wait_for(lambda: self.spoken == notice, timeout=8)
+            if self.state["notice"] != notice:
+                return
+            self.speech_audio = audio
+            self.state["speech"] = f"/api/speech?{notice}"
+            self.condition.notify_all()
+            self.condition.wait_for(lambda: self.spoken == notice or self.state["notice"] != notice, timeout=25)
+            if self.state["notice"] == notice:
+                self.state["speech"] = ""
+                self.speech_audio = b""
 
     def wants_image(self):
         with self.condition:
@@ -338,6 +351,10 @@ def handler_for(panel):
             if route in PUBLIC:
                 item, mime = PUBLIC[route]
                 return self.send(200, (ROOT / "static" / item).read_bytes(), mime + "; charset=utf-8")
+            if route == "/api/speech":
+                with panel.condition:
+                    clip = panel.speech_audio if self.path == panel.state["speech"] else b""
+                return self.send(200, clip, "audio/mpeg") if clip else self.send(404)
             if route.startswith("/portraits/"):
                 uid = route.removeprefix("/portraits/").removesuffix(".jpg")
                 if uid in NAMES and route.endswith(".jpg"):
@@ -363,7 +380,7 @@ def handler_for(panel):
                 except ValueError:
                     return self.send(400)
                 with panel.condition:
-                    if notice == panel.state["notice"]:
+                    if notice == panel.state["notice"] and panel.state["speech"]:
                         panel.spoken = notice
                         panel.condition.notify_all()
                 return self.send(204)

@@ -210,11 +210,10 @@ def new_dialog(args):
 
     class TabletDialog(lab_dialog.Dialog):
         def say(self, text, *, prewarm=True):
-            panel.say(text, speech=not args.no_voice)
+            notice = panel.say(text)
             super().say(text, prewarm=False)
             if not args.no_voice:
-                # Tablet TTS runs in the browser. Keep its own audio out of the input phase.
-                panel.wait_for_speech()
+                panel.play_speech(notice, self.render_speech(text))
 
         def hear(self, timeout=20.):
             return panel.listen("reply", timeout)

@@ -1,6 +1,6 @@
 """Terminal conversation for the Lockerbot lab entry: speak, listen, understand.
 
-* ``say``      prints the robot's line and speaks it (OpenAI TTS -> edge-tts -> spd-say, see lab_voice_worker).
+* ``say``      prints the robot's line and speaks it (edge-tts -> OpenAI TTS -> spd-say, see lab_voice_worker).
 * ``hear``     listens on the microphone (sherpa-onnx streaming Korean STT); falls back to typing.
 * ``understand`` sends the sentence to the same GPT-4o interpreter that server_hybrid.py uses
                (scripts/voice/); if that is unavailable (no API key / no network) a small keyword fallback is used.
@@ -19,6 +19,7 @@ import re
 import select
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -151,6 +152,18 @@ class Dialog:
             self._runner(["speak", text], timeout=60)
         except (OSError, subprocess.SubprocessError):
             pass  # the text is already on the screen
+
+    def render_speech(self, text):
+        """Get the same neural speech used by the terminal as a browser-playable MP3."""
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / "speech.mp3"
+                result = self._runner(["render", str(output)], stdin=text, timeout=38)
+                if self._marker(result, "LOCKERBOT_RENDERED") in ("edge-tts", "openai"):
+                    return output.read_bytes()
+        except (OSError, subprocess.SubprocessError):
+            pass  # the text is already on the screen
+        return b""
 
     def say_during(self, text, action, *, prewarm=False):
         """Speak `text` while `action()` runs (e.g. the head moves); returns action's result once BOTH are finished,

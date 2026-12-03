@@ -508,6 +508,7 @@ class ReturnItemTests(unittest.TestCase):
         slide = motion.press_slide.call_args.args[1]
         self.assertGreater(slide.direction[1], 0.)
         self.assertEqual(180., motion.press_slide.call_args.args[3][1])  # pressed with the tool straight down
+        self.assertAlmostEqual(0., math.sin(math.radians(motion.press_slide.call_args.args[3][0])))  # fingers along BASE X
         self.assertEqual(2, vision.observe_drawer.call_count)  # looked again before picking
         pick = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
         self.assertAlmostEqual(35., pick[1], delta=2.)  # picked where it is after the drag
@@ -526,7 +527,7 @@ class ReturnItemTests(unittest.TestCase):
             self.run_item(looks, slide_error=RuntimeError("도착 확인 실패"))
         self.assertEqual("UNKNOWN", caught.exception.outcome)
 
-    def test_extra_descent_grips_where_the_fingertips_touch_the_floor(self):
+    def test_extra_descent_retracts_if_it_hits_something(self):
         motion = Mock()
         motion.robot.tcp.return_value = ([80., 50., 5., 0., 180., 0.], 0)
         motion.guarded_line.side_effect = PushForceExceeded("contact")
@@ -534,10 +535,9 @@ class ReturnItemTests(unittest.TestCase):
         plan = {"pick": [80., 50., 10., 0., 180., 0.],
                 "lower_pick": [80., 50., 0., 0., 180., 0.],
                 "above": [80., 50., 100., 0., 180., 0.]}
-        with patch("builtins.print"):
-            departure.lower_for_grasp(plan)  # no error: the gripper closes there
-        self.assertEqual([call(plan["pick"], speed=25.), call([80., 50., 5. + dep.GRASP_FLOOR_LIFT_MM, 0., 180., 0.], speed=5)],
-                         motion.line.call_args_list)
+        with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "추가 하강"):
+            departure.lower_for_grasp(plan)
+        self.assertEqual([call(plan["pick"], speed=25.), call(plan["above"])], motion.line.call_args_list)
 
     def test_an_item_not_seen_on_the_tray_afterwards_is_an_unknown_outcome(self):
         motion = Mock()
@@ -711,7 +711,7 @@ class PressDescentTests(unittest.TestCase):
         from lab_push_force import ForceMonitor, MoveStoppedShort
         motion = object.__new__(lab.LabMotion)
         robot = Mock()
-        states = iter([2, 2] + [1] * 500)
+        states = __import__("itertools").chain([2, 2], __import__("itertools").repeat(1))
         robot.request.side_effect = lambda key, **f: (SimpleNamespace(tool_force=[0., 0., 0., 0., 0., 0.]) if key == "tool_force"
                                                       else SimpleNamespace(robot_state=next(states)) if key == "state"
                                                       else SimpleNamespace(success=True))

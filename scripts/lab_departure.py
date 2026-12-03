@@ -27,7 +27,6 @@ import numpy as np
 
 MAX_SLIDES_PER_ITEM = 2
 CANDY_GRASP_STEP_DEG = 5
-GRASP_FLOOR_LIFT_MM = 1.  # fingertips that touched the floor during the extra descent rise this much before gripping
 ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the item is at most this much wider across it
 GRASP_LATERAL_SHIFT_MM = 0.  # constant shift of the pick point along the closing direction (tool +X), for a measured offset
 DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
@@ -381,7 +380,10 @@ class Departure:
                 if slide is None:
                     raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
                 print(f"[반환] {label}: {reason} → 위에서 눌러 가운데 쪽으로 {slide.distance_mm:.0f} mm 끕니다.", flush=True)
-                vertical = [math.remainder(plan["closing"] - 180., 360.), 180., 0.]
+                # press with the fingers lined up along BASE X: their thickness and the finger joints then never reach
+                # toward the Y walls of the drawer (0 deg or 180 deg, whichever is closer to the grasp axis)
+                press_closing = 0. if math.cos(math.radians(plan["closing"])) >= 0. else 180.
+                vertical = [math.remainder(press_closing - 180., 360.), 180., 0.]
                 try:
                     m.press_slide(floor, slide, plan["top"], vertical, floor_offset=self.floor_offset[level])
                 except SlideRecovered as error:
@@ -456,10 +458,13 @@ class Departure:
         except (PushForceExceeded, MoveStoppedShort):
             # The fingers already passed the normal pick depth beside the item: a touch now is the floor (it is higher
             # here than the fixed offset assumed). Like check-in, grip where it touched, just lifted off the floor.
+            # A touch here is usually a finger landing on the item's edge (pick point off-centre), not the floor:
+            # gripping now could squeeze the item's edge or tilt it. Back off and report.
             current, _ = motion.robot.tcp()
-            print(f"[반환 집기] 추가 하강 중 Z {current[2]:.1f} mm에서 바닥에 닿아(수직 외력 {monitor.peak_z:.1f} N, "
-                  f"목표 Z {plan['lower_pick'][2]:.1f} mm) {GRASP_FLOOR_LIFT_MM:g} mm 올려 그 높이에서 집습니다.", flush=True)
-            motion.line([*current[:2], current[2] + GRASP_FLOOR_LIFT_MM, *current[3:]], speed=PRESS_SPEED_MM_S)
+            print(f"[반환 집기 중단] 추가 하강 중 Z {current[2]:.1f} mm에서 닿음(수직 외력 {monitor.peak_z:.1f} N, "
+                  f"목표 Z {plan['lower_pick'][2]:.1f} mm). 손가락이 물품 가장자리에 닿은 것으로 보고 위로 빠집니다.", flush=True)
+            motion.line(plan["above"])
+            raise RuntimeError("추가 하강 중 손가락이 물품(또는 바닥)에 닿았습니다. 집는 중심이 어긋났을 수 있습니다.")
 
     # ------------------------------------------------------------------ access card
     def return_card(self, user, label):

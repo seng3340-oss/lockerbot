@@ -304,7 +304,11 @@ class Occupancy:
 
 DEPTH_OUTLINE_SEARCH_MM = 15.  # tall depth cells this close to the camera silhouette belong to the item
 DEPTH_OUTLINE_MIN_CELLS = 40
-DEPTH_OUTLINE_AREA_RATIO = (0.45, 1.6)  # accept the depth outline only when its area is plausible against the silhouette
+DEPTH_OUTLINE_AREA_RATIO = (0.45, 1.6)
+# 얇은 물품(차키: 키 날이 12 mm 보다 낮다)은 12 mm 기준 깊이 윤곽이 손잡이 부분만 잡혀 면적 기준에 걸려 버려지고,
+# 비스듬히 본 카메라 윤곽(옆면 포함·카메라 쪽으로 부풂)이 그대로 쓰였다(실측: 밀기가 허공에서 시작해 중심을 벗어나 회전).
+# 그때만 이 낮은 기준으로 깊이 윤곽을 다시 만든다.
+LOW_ITEM_HEIGHT_MM = 6.  # accept the depth outline only when its area is plausible against the silhouette
 
 
 def depth_outline(grid, tall, polygon):
@@ -345,6 +349,7 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_bl
     a, b, c = floor_plane(floor)
     hit = np.zeros((grid.height, grid.width), np.uint8)
     tall = np.zeros_like(hit)
+    low = np.zeros_like(hit)
     heights = np.zeros((grid.height, grid.width), np.float32)
     points = np.asarray(observation.points, dtype=float).reshape(-1, 3)
     if len(points):
@@ -355,12 +360,15 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_bl
         rise = points[:, 2] - (a * points[:, 0] + b * points[:, 1] + c)
         above = rise > OCCUPIED_HEIGHT_MM
         tall[px[above, 1], px[above, 0]] = 1
+        raised = rise > LOW_ITEM_HEIGHT_MM
+        low[px[raised, 1], px[raised, 0]] = 1
         np.maximum.at(heights, (px[:, 1], px[:, 0]), rise.astype(np.float32))
     covered = cv2.dilate(hit, _disc(4.))
     usable = int(core.sum())
     coverage = float((covered & core).sum()) / usable if usable else 0.
     # Isolated noisy cells are not objects; a real item is a patch of tall cells.
     tall = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    low = cv2.morphologyEx(low, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     # tiny tall patches are depth noise (flying pixels): no item is smaller than SPECK_AREA_MM2, and left in they would
     # block the pusher's path for nothing -- even when they lie inside an oversized camera silhouette
     count, patch, stats, _ = cv2.connectedComponentsWithStats(tall, connectivity=8)
@@ -384,6 +392,8 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_bl
     for polygon, label in zip(observation.item_polygons, labels):
         silhouette = np.asarray(polygon, dtype=float)
         found = depth_outline(grid, tall, silhouette) if len(silhouette) >= 3 else None
+        if found is None and len(silhouette) >= 3:
+            found = depth_outline(grid, low, silhouette)  # 얇은 물품: 낮은 기준으로 다시
         refined, center = (None, silhouette.mean(axis=0)) if found is None else found
         outline = silhouette if refined is None else refined
         # block the item's outline (the depth outline when there is one: the silhouette would block free floor too)

@@ -627,6 +627,18 @@ class LabVision:
             raise LabVisionTimeout(f"no card seen within {timeout:.1f}s (YOLO conf>={ANY_CARD_CONF})")
 
     # ------------------------------------------------------------ card target
+    def follow_perception(self, label, *, conf=CARD_GRASP_CONF, camera_delay_s=0.05):
+        """카드 따라가기용 카메라 스레드(card_follow.CameraPerception). start()/poll()/stop().
+
+        card_target 과 같은 YOLO 카드 검출·깊이 완화 기준을 매 프레임 적용해 카드 3D 기하만 낸다(로봇 호출 없음).
+        """
+        import card_follow
+
+        self._require_open()
+        return card_follow.CameraPerception(
+            self._source, _YoloCardFinder(self, label, conf), _relaxed_depth_status, card_follow.RealClock(),
+            camera_delay_s, RELAXED_MIN_CARD_DEPTH_MM, label)
+
     def card_target(self, robot, calibration, label, timeout=30.0, *, confirm_frames=2,
                     conf=CARD_GRASP_CONF, min_edge_z_mm=None):
         """v5 CardPose (robot base mm) of the one fresh card of class `label`.

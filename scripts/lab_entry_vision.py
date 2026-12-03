@@ -17,6 +17,7 @@ read-only `robot.flange()` / `robot.tcp()` of the object passed in (a v5 Handove
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
 import math
@@ -210,8 +211,10 @@ class _YoloCardFinder:
         owner = self.owner
         vision = owner._vision
         detections = []
-        for item in _predict(owner._card_model, image, conf=self.conf,
-                             imgsz=owner._imgsz, device=owner._device):
+        found = _predict(owner._card_model, image, conf=self.conf, imgsz=owner._imgsz, device=owner._device)
+        if getattr(owner, "_tablet", None):
+            owner._tablet.publish(image, cards=found)
+        for item in found:
             detection = vision.detection_from_mask(image.shape, item["mask"],
                                                    extra={"score": item["conf"], "box_xyxy": item["box"]})
             if detection is None:
@@ -275,6 +278,8 @@ class LabVision:
         self._published = None  # (annotated frame, monotonic time) from the latest recognition step
         self._viewer_stop = threading.Event()
         self._viewer_thread = None
+        self._tablet = None
+        self._tablet_thread = None
         self._lock = threading.RLock()
         self._source = None
         self._closed = False
@@ -365,6 +370,7 @@ class LabVision:
 
     # -------------------------------------------------------------- lifecycle
     def close(self):
+        self.stop_tablet()
         self.stop_viewer()
         with self._lock:
             self._closed = True
@@ -373,6 +379,31 @@ class LabVision:
                 source.release()
 
     # ------------------------------------------------------------ live viewer
+    def start_tablet(self, panel):
+        self._tablet = panel
+        self._tablet_stop = threading.Event()
+
+        def stream():
+            while not self._tablet_stop.wait(.10):
+                source = self._source
+                if source is None:
+                    return
+                try:
+                    if self._tablet.wants_image():
+                        image = source.try_read() if not self._preview_enabled else source.latest
+                        if image is not None and time.monotonic() - source.latest_time < .4:
+                            panel.publish(image)
+                except (RuntimeError, cv2.error):
+                    continue
+
+        self._tablet_thread = threading.Thread(target=stream, daemon=True)
+        self._tablet_thread.start()
+
+    def stop_tablet(self):
+        if self._tablet_thread is not None:
+            self._tablet_stop.set()
+            self._tablet_thread.join()
+
     def start_viewer(self):
         """Open the live camera window. It stays up for the whole run: plain video while the arm moves,
         annotated with boxes/outlines/labels while a recognition step is working."""
@@ -545,6 +576,8 @@ class LabVision:
                     r for r in seen
                     if r["score"] >= min_det_score and r["bbox"][2] - r["bbox"][0] >= min_face_px
                 ]
+                if getattr(self, "_tablet", None):
+                    self._tablet.publish(image, results)
                 self._preview(image, ["FACE ID", f"faces: {len(seen)} (need exactly 1)"],
                               boxes=[(r["bbox"], f"{r['name']} {r['score']:.2f}"
                                       + ("" if r in results else " (small/low)")) for r in seen])
@@ -583,6 +616,8 @@ class LabVision:
                 image, _ = self._read()
                 found = _one_per_card(_predict(self._card_model, image, conf=conf, imgsz=self._imgsz,
                                                device=self._device))
+                if getattr(self, "_tablet", None):
+                    self._tablet.publish(image, cards=found)
                 if self._preview_enabled:
                     self._preview(image, [f"CARD ID: cards={len(found)} (need exactly 1)"],
                                   boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
@@ -612,6 +647,8 @@ class LabVision:
                 image, _ = self._read()
                 found = _predict(self._card_model, image, conf=ANY_CARD_CONF, imgsz=self._imgsz,
                                  device=self._device)
+                if getattr(self, "_tablet", None):
+                    self._tablet.publish(image, cards=found)
                 self._preview(image, [f"CARD ID (any card): cards={len(found)}"],
                               boxes=[(f["box"], f"{f['label']} {f['conf']:.2f}") for f in found],
                               outlines=[(f["mask"], "") for f in found])
@@ -671,7 +708,8 @@ class LabVision:
         import track_card_v3
         from unittest.mock import patch
 
-        with self._lock, patch.object(track_card_v3, "depth_status", _relaxed_depth_status):
+        tablet = getattr(self, "_tablet", None)
+        with (tablet.card_search() if tablet else nullcontext()), self._lock, patch.object(track_card_v3, "depth_status", _relaxed_depth_status):
             self._require_open()
             deadline = time.monotonic() + timeout
             previous, streak, status = None, 0, "NO FRAME"

@@ -6,10 +6,11 @@ failure never takes the robot process down. Results are printed as single marker
   listen  : microphone -> streaming Korean STT          -> LOCKERBOT_VOICE=["result"|"timeout", "text"]
   intent  : JSON on stdin {transcript, employee, attendance, pending_offer?}
             -> the same GPT-4o interpreter used by server_hybrid.py -> LOCKERBOT_INTENT={...}
-  speak   : text argument -> neural Korean text-to-speech played with ffplay: OpenAI TTS when the key's
-            project allows it, otherwise edge-tts (ko-KR-SunHiNeural), otherwise speech-dispatcher
+  speak   : text argument -> neural Korean text-to-speech played with ffplay: edge-tts (ko-KR-SunHiNeural),
+            then OpenAI TTS when the key's project allows it, then speech-dispatcher
             (spd-say, robotic). LOCKERBOT_TTS=openai,edge-tts limits the engines.
             -> LOCKERBOT_SPOKE=openai|edge-tts|spd-say|none
+  render  : text on stdin -> same neural speech and speed written as MP3 to the given output path
 """
 
 from __future__ import annotations
@@ -108,9 +109,7 @@ def interpret(payload: dict) -> dict:
     return parsed
 
 
-def speak_openai(text: str) -> bool:
-    if shutil.which("ffplay") is None:
-        return False
+def synthesize_openai(text: str, path: Path) -> bool:
     from dotenv import load_dotenv
     from openai import OpenAI
 
@@ -118,21 +117,27 @@ def speak_openai(text: str) -> bool:
     if not os.environ.get("OPENAI_API_KEY", "").strip():
         return False
     client = OpenAI(timeout=10.0, max_retries=0)
+    with client.audio.speech.with_streaming_response.create(
+            model=TTS_MODEL, voice=TTS_VOICE, input=text, instructions=TTS_STYLE,
+            response_format="wav") as response:
+        response.stream_to_file(path)
+    return True
+
+
+def speak_openai(text: str) -> bool:
+    if shutil.which("ffplay") is None:
+        return False
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "say.wav"
-        with client.audio.speech.with_streaming_response.create(
-                model=TTS_MODEL, voice=TTS_VOICE, input=text, instructions=TTS_STYLE,
-                response_format="wav") as response:
-            response.stream_to_file(path)
+        if not synthesize_openai(text, path):
+            return False
         subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-af", f"atempo={TTS_SPEED}",
                         str(path)], check=True, timeout=60)
     return True
 
 
-def speak_edge(text: str) -> bool:
-    """Microsoft Edge neural Korean voice via the edge-tts package (no API key; needs internet)."""
-    if shutil.which("ffplay") is None:
-        return False
+def edge_audio(text: str) -> Path:
+    """Cached Korean Edge audio with the same voice and prosody for both players."""
     import asyncio
 
     import edge_tts
@@ -147,15 +152,23 @@ def speak_edge(text: str) -> bool:
     cached = TTS_CACHE / f"{key}.mp3"
     if not cached.is_file():
         TTS_CACHE.mkdir(parents=True, exist_ok=True)
-        partial = cached.with_suffix(".part")
-        asyncio.run(asyncio.wait_for(save(str(partial)), timeout=12))
-        partial.replace(cached)
-    subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(cached)], check=True, timeout=60)
+        with tempfile.TemporaryDirectory(dir=TTS_CACHE) as folder:
+            partial = Path(folder) / "say.mp3"
+            asyncio.run(asyncio.wait_for(save(str(partial)), timeout=12))
+            partial.replace(cached)
+    return cached
+
+
+def speak_edge(text: str) -> bool:
+    if shutil.which("ffplay") is None:
+        return False
+    subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(edge_audio(text))],
+                   check=True, timeout=60)
     return True
 
 
-def speak(text: str) -> str:
-    engines = (("edge-tts", speak_edge), ("openai", speak_openai))
+def try_neural_speech(text, edge, openai) -> str:
+    engines = (("edge-tts", edge), ("openai", openai))
     order = os.environ.get("LOCKERBOT_TTS", "").split(",") if os.environ.get("LOCKERBOT_TTS") else None
     for name, engine in engines:
         if order is not None and name not in order:
@@ -165,6 +178,30 @@ def speak(text: str) -> str:
                 return name
         except Exception as error:  # noqa: BLE001 - any network/auth/package/player failure falls back
             print(f"[음성 합성 {name} 건너뜀] {type(error).__name__}", file=sys.stderr, flush=True)
+    return "none"
+
+
+def render(text: str, output: Path) -> str:
+    def edge(phrase):
+        shutil.copyfile(edge_audio(phrase), output)
+        return True
+
+    def openai(phrase):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "say.wav"
+            if not synthesize_openai(phrase, path):
+                return False
+            subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(path),
+                            "-af", f"atempo={TTS_SPEED}", str(output)], check=True, timeout=8)
+        return True
+
+    return try_neural_speech(text, edge, openai)
+
+
+def speak(text: str) -> str:
+    engine = try_neural_speech(text, speak_edge, speak_openai)
+    if engine != "none":
+        return engine
     if shutil.which("spd-say"):
         subprocess.run(["spd-say", "-w", "-r", "50", "-l", "ko", text], check=False, timeout=30)
         return "spd-say"
@@ -185,6 +222,8 @@ def main(argv=None) -> int:
         print("LOCKERBOT_INTENT=" + json.dumps(interpret(json.loads(sys.stdin.read())), ensure_ascii=False), flush=True)
     elif command == "speak":
         print("LOCKERBOT_SPOKE=" + speak(" ".join(argv[1:])), flush=True)
+    elif command == "render" and len(argv) == 2:
+        print("LOCKERBOT_RENDERED=" + render(sys.stdin.read(), Path(argv[1])), flush=True)
     else:
         print(f"알 수 없는 명령: {command}", file=sys.stderr)
         return 2

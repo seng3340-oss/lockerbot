@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>LockerBot · 연구실 출입 단말</title>
+  <link rel="stylesheet" href="/ui.css">
+  <script src="/ui.js" defer></script>
+</head>
+<body>
+<div class="term" id="term" data-mode="flow">
+  <header class="bar">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><b>LockerBot</b><span class="where">연구실 출입 단말</span></div>
+    <nav class="seg" id="seg" aria-label="화면 선택" hidden>
+      <button type="button" data-go="/" aria-selected="false">출입 처리</button>
+      <button type="button" data-go="/admin" aria-selected="true">보관함 점검<i class="warn-dot" id="warnDot"></i></button>
+    </nav>
+    <div class="sp"></div>
+    <div class="stat" id="stat" aria-live="polite"></div>
+    <div class="clock"><span id="date"></span><b id="time">--:--:--</b></div>
+  </header>
+
+  <div class="body">
+    <main class="stage" id="stage" data-view="wait">
+      <ol class="flow" id="flow" aria-label="진행 단계"></ol>
+      <div class="views">
+
+        <section class="view" id="v-wait" aria-labelledby="wakeH">
+          <div class="w-hero">
+            <h1 class="wake" id="wakeH">“헬로 로키”</h1>
+            <p>로키를 부르면 카메라가 켜지고 얼굴 확인을 시작합니다. 카메라 앞에 서서 불러 주세요.</p>
+            <div class="mic"><div class="bars" id="bars" aria-hidden="true"></div><span id="mic-status" role="status"></span><button type="button" class="btn primary" id="microphone">마이크 켜기</button></div>
+          </div>
+          <dl class="devs" id="devs"></dl>
+          <div class="w-log"><h2>오늘 처리 내역<span class="cap" id="log-cap"></span></h2><table class="logt" id="logt"></table></div>
+        </section>
+
+        <section class="view" id="v-feed" aria-label="카메라 확인">
+          <div class="cam" id="cam" data-has="false">
+            <div class="empty"><div class="oval"></div><span id="cam-empty">카메라 영상 연결 중</span></div>
+            <img class="shot" id="shot" alt="로봇 카메라 영상" hidden>
+            <div id="faceHost"></div>
+            <div class="hud tl" id="camInfo">로봇 카메라</div>
+            <div class="hud tr" id="camLive" hidden><i class="live"></i>영상 수신 중</div>
+            <div class="hud bl" id="camCap"></div>
+          </div>
+          <div class="side">
+            <div><h1 class="msg" id="msg" aria-live="polite"></h1><p class="msg-sub" id="msgSub"></p></div>
+            <ul class="checks" id="checks"></ul>
+            <div class="talk" id="talk" hidden></div>
+            <div class="say" id="say" hidden></div>
+            <div class="acts" id="acts"></div>
+          </div>
+        </section>
+
+        <section class="view" id="v-task" aria-label="로봇 작업">
+          <div class="t-head" id="thead"></div>
+          <div class="now" id="now" aria-live="polite"></div>
+          <div class="track"><div class="rail" aria-hidden="true"><i class="tok" id="tok"></i></div><div id="stns" style="display:contents"></div></div>
+          <div class="cabm" id="cabm" aria-label="보관함 작업 상태"></div>
+          <div class="t-foot" id="tfoot"></div>
+        </section>
+
+        <section class="view" id="v-note" aria-live="polite"></section>
+
+        <section class="view" id="v-locker" aria-label="보관함 점검">
+          <div class="cab" id="cab"></div>
+          <div class="lp" id="lp"></div>
+        </section>
+      </div>
+    </main>
+
+    <aside class="roster" id="roster-box" aria-label="출입 현황">
+      <header><h2>출입 현황</h2><div class="counts" id="counts"></div></header>
+      <ul class="grid" id="roster"></ul>
+      <p class="foot" id="roster-foot"></p>
+    </aside>
+  </div>
+</div>
+</body>
+</html>

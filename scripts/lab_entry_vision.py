@@ -557,7 +557,10 @@ class LabVision:
                         rejected[f"{len(results)} faces"] += 1
                     continue
                 now = time.monotonic()
-                recent = [(t, n) for t, n in recent if now - t <= self.FACE_WINDOW_SECONDS]
+                # the window is at least the last few judged frames: on a busy PC one frame can take several
+                # seconds, and a fixed 2.5 s window would then never hold 3 frames
+                window = max(self.FACE_WINDOW_SECONDS, (now - started) / max(frames, 1) * (confirm_frames + 1))
+                recent = [(t, n) for t, n in recent if now - t <= window]
                 recent.append((now, results[0]["name"]))
                 registered = {n for _, n in recent if n != self._face_test.UNKNOWN}
                 if len(registered) > 1:

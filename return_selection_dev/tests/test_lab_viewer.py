@@ -120,6 +120,12 @@ class FaceDecisionTests(unittest.TestCase):
         frames = [[self.face("jihwan")], [self.face("Unknown")], [self.face("jihwan")], [self.face("jihwan")]]
         self.assertEqual("jihwan", self.make(frames).get_face(timeout=2))
 
+    def test_slow_frames_still_reach_a_decision(self):
+        vision = self.make([[self.face("jihwan")]] * 3)
+        clock = iter([0., 0., 4., 8., 12., 16., 20.])  # 4 s per frame (busy PC): wider than the 2.5 s window
+        with patch.object(vm.time, "monotonic", lambda: next(clock)):
+            self.assertEqual("jihwan", vision.get_face(timeout=30))
+
     def test_two_different_registered_people_alternating_are_never_accepted(self):
         frames = [[self.face("jihwan")], [self.face("soeun")]] * 100
         vision = self.make(frames)

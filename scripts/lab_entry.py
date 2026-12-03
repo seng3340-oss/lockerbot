@@ -120,6 +120,17 @@ def configure_imports():
                     str(ROOT / "ws_cobot2/src/lockerbot_storage")]
 
 
+class CardRetry(RuntimeError):
+    """카드 따라가기를 멈추고 카드 관측 자세로 돌아왔다. 카드를 다시 보여 달라고 한 뒤 처음부터 다시 한다."""
+
+
+CARD_RETRY_MAX = 3  # 카드를 다시 보여 달라고 하는 최대 횟수
+CARD_RETRY_TEXT = {
+    "NEAR_SINGULAR": "로봇 손목이 꺾이기 어려운 자세라 잠깐 돌아왔어요. 카드를 조금 다른 위치에 다시 보여 주세요.",
+}
+CARD_RETRY_DEFAULT_TEXT = "카드를 놓쳤어요. 카드를 다시 보여 주세요."
+
+
 def announce(text):
     if DIALOG is not None:
         DIALOG.say(text)
@@ -615,6 +626,8 @@ class LabMotion:
     card_calibration = None
     card_label = None
     card_follow_params = None
+    reacquire_card = None  # 카드를 다시 관측하는 함수(run 이 넣는다). None 이면 재시도하지 않는다
+    say = None             # 음성 안내(run 이 넣는다)
 
     def __init__(self, robot, teaching, drawer_io):
         self.robot, self.teaching, self.drawer_io = robot, teaching, drawer_io
@@ -898,7 +911,17 @@ class LabMotion:
         above = release = None
         if slot is None:
             above, release = require_vertical_teaching(self.teaching, CARD_POINTS)
-        self.grab_card(tracker, view, target)
+        for attempt in range(1, CARD_RETRY_MAX + 1):
+            try:
+                self.grab_card(tracker, view, target)
+                break
+            except CardRetry as retry:
+                if attempt == CARD_RETRY_MAX or self.reacquire_card is None:
+                    raise RuntimeError(f"카드를 {attempt}번 시도했지만 집지 못했습니다({retry}).") from retry
+                (self.say or announce)(CARD_RETRY_TEXT.get(str(retry), CARD_RETRY_DEFAULT_TEXT))
+                print(f"[카드] 다시 시도 {attempt + 1}/{CARD_RETRY_MAX} ({retry})", flush=True)
+                target = self.reacquire_card()
+                view, _ = tracker.tcp()
         if slot is not None:
             self.card_via_tray(list(slot.pre_place.posx))
             self.insert_card(slot)
@@ -1012,10 +1035,12 @@ class LabMotion:
             stream.end()
         print(f"[카드 따라가기] {result.outcome} | 수락 {result.accepted} | 최대 못 본 시간 {result.max_lost_s:.2f}s"
               f" | 남은 거리 {result.final_error_mm:.1f} mm | 기록 {log.path}", flush=True)
-        if result.outcome not in ("ARRIVED", "NEAR_SINGULAR"):
+        if result.outcome != "ARRIVED":
+            # 특이점 근처(NEAR_SINGULAR: 계속 가면 보호 정지)·카드 놓침 등: 서보를 끄는 대신 카드 관측 자세로 돌아가
+            # 카드를 다시 보여 달라고 하고 처음부터 다시 한다(store_badge 가 재시도).
             current, _ = tracker.tcp()
             tracker.move_camera_view(current, view)
-            raise RuntimeError(f"카드를 따라가다 멈췄습니다({result.outcome}). 카드를 다시 보여 주세요.")
+            raise CardRetry(result.outcome)
         return self.choose_card_route(tracker, view, result.plan, 0.)
 
     def store_items(self, detections, level, correction, record):
@@ -1776,6 +1801,9 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
         motion.card_label = label
         target = vision.card_target(robot, calibration, label,
                                     min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
+        motion.say = tell
+        motion.reacquire_card = lambda: vision.card_target(robot, calibration, label,
+                                                           min_edge_z_mm=table_z + CARD_MIN_HEIGHT_ABOVE_TABLE_MM)
         current, _ = robot.tcp()
         if panel:
             panel.update(phase="working", step="badge")

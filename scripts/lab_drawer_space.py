@@ -807,6 +807,7 @@ def _apply_push(occupancy, push):
 
 
 # ----------------------------------------------------------------------------- taking an item out
+FINGER_OVERLAP_TOLERANCE_MM2 = 20.  # a pad touching another item's clearance zone by less than this is depth noise
 SLIDE_STEP_MM = 2.
 SLIDE_MAX_MM = 40.  # never drag an item farther than this in one press-slide
 SLIDE_MIN_MM = 4.
@@ -826,6 +827,10 @@ def grasp_clearance(occupancy, index, opening_mm, closing_deg, width_mm, center=
     obj = occupancy.objects[index]
     point = np.asarray(obj.center if center is None else center, dtype=float)
     others = others_mask(occupancy, index)
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(others, connectivity=8)
+    for number in range(1, count):  # specks of depth noise are not items: they must not stop a grasp
+        if stats[number, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            others[patch == number] = 0
     walls = cv2.erode(occupancy.quad, _disc(FINGER_WALL_MARGIN_MM)) == 0
     near_items = cv2.dilate(others, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0
     for number, pad in enumerate(finger_polygons(opening_mm, closing_deg, width_mm), 1):
@@ -836,8 +841,9 @@ def grasp_clearance(occupancy, index, opening_mm, closing_deg, width_mm, center=
         cells = occupancy.grid.fill(pad) > 0
         if np.any(cells & walls):
             return f"손가락 {number}이 서랍 벽(여유 {FINGER_WALL_MARGIN_MM:g} mm)에 닿습니다"
-        if np.any(cells & near_items):
-            return f"손가락 {number}이 다른 물품(여유 {FINGER_ITEM_CLEARANCE_MM:g} mm)에 닿습니다"
+        overlap = float((cells & near_items).sum()) * RASTER_MM * RASTER_MM
+        if overlap > FINGER_OVERLAP_TOLERANCE_MM2:
+            return f"손가락 {number}이 다른 물품(여유 {FINGER_ITEM_CLEARANCE_MM:g} mm)에 {overlap:.0f} mm² 겹칩니다"
     return None
 
 

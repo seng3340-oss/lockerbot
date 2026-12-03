@@ -1263,7 +1263,14 @@ class LabMotion:
         except BaseException:
             self.stop_motion()
             raise
-        verify_move_arrival(self.robot, target)
+        try:
+            verify_move_arrival(self.robot, target)
+        except RuntimeError as error:
+            from lab_push_force import MoveStoppedShort
+
+            if seen_moving and math.dist(self.robot.tcp()[0][:3], target[:3]) > 2.:
+                raise MoveStoppedShort(str(error)) from error  # stopped on its own before the target
+            raise
 
     def in_drawer_zone(self, floor, tcp):
         """True when the tool is already above the open drawer (e.g. at its observation pose): no detour is needed."""
@@ -1331,7 +1338,7 @@ class LabMotion:
         """Slow final descent of a placement. With a negative place gap the target is below the floor estimate, so the
         external force is watched and the descent stops (and the item is released) the moment the floor is touched.
         Without a usable force reading a negative gap is cut back to 0 (never press into the floor blindly)."""
-        from lab_push_force import DOWN_FORCE_RATIO, ForceMonitor, PushForceExceeded
+        from lab_push_force import DOWN_FORCE_RATIO, ForceMonitor, MoveStoppedShort, PushForceExceeded
 
         if self.place_gap_mm >= 0.:
             self.line(target, speed=PLACE_FINAL_SPEED_MM_S)
@@ -1346,7 +1353,7 @@ class LabMotion:
         try:
             self.guarded_line(target, speed=PLACE_FINAL_SPEED_MM_S, monitor=monitor)
             print(f"[놓기] 목표 높이까지 내려갔습니다(최대 수직 외력 {monitor.peak_z:.1f} N).", flush=True)
-        except PushForceExceeded:
+        except (PushForceExceeded, MoveStoppedShort):
             print(f"[놓기] 바닥에 닿아 그 자리에서 놓습니다(수직 외력 {monitor.peak_z:.1f} N).", flush=True)
 
     def press_slide(self, floor, slide, top_z, angles, floor_offset=0.):
@@ -1360,8 +1367,9 @@ class LabMotion:
         """
         import numpy as np
         import lab_drawer_space as space
-        from lab_push_force import ForceMonitor, PushForceExceeded
+        from lab_push_force import ForceMonitor, MoveStoppedShort, PushForceExceeded
 
+        self.press_dragging = False
         a, b, c = space.floor_plane(floor)
         sx, sy = slide.start_xy
         floor_z = a * sx + b * sy + c + floor_offset
@@ -1392,9 +1400,11 @@ class LabMotion:
             self.guarded_line(lowest, speed=PRESS_SPEED_MM_S, monitor=press)
             print(f"[누르고 끌기] 윗면 아래 {PRESS_EXTRA_MM:g} mm 까지 내려가도 닿지 않아 끌지 않습니다"
                   f"(최대 수직 외력 {press.peak_z:.1f} N). 물품 위치·높이를 다시 확인합니다.", flush=True)
-        except PushForceExceeded:
+        except (PushForceExceeded, MoveStoppedShort) as stop:
             contact, _ = self.robot.tcp()
-            print(f"[누르고 끌기] 윗면에 닿았습니다(Z {contact[2]:.1f} mm, 수직 {press.peak_z:.1f} N). 끌기 시작.", flush=True)
+            how = "로봇이 스스로 멈춰" if isinstance(stop, MoveStoppedShort) else f"수직 {press.peak_z:.1f} N"
+            print(f"[누르고 끌기] 윗면에 닿았습니다(Z {contact[2]:.1f} mm, {how}). 끌기 시작.", flush=True)
+            self.press_dragging = True
             drag = ForceMonitor(PUSH_FORCE_LIMIT_N, down_ratio=SLIDE_EXTRA_DOWN_N / PUSH_FORCE_LIMIT_N)
             self.calibrate_force(drag)  # baseline includes the press: only extra resistance counts
             start = np.array([*contact[:2]])

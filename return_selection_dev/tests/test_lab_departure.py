@@ -511,14 +511,15 @@ class FloorProbeTests(unittest.TestCase):
         self.assertEqual("FAILED_UNCHANGED", caught.exception.outcome)
         motion.guarded_line.assert_not_called()
 
-    def test_the_pick_height_follows_the_touched_floor_not_the_camera_floor(self):
+    def test_a_lower_floor_moves_the_bottom_and_the_pick_but_not_the_measured_top(self):
         occ = occupancy([box(60, 100, 40, 60)], ["car_key"])
         camera = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10.)
         touched = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10., floor_offset=-5.)
-        self.assertAlmostEqual(camera["pick"][2] - 5., touched["pick"][2], delta=1e-6)
-        self.assertAlmostEqual(camera["top"] - 5., touched["top"])
+        self.assertAlmostEqual(camera["top"], touched["top"])  # the depth camera measures the item's top directly
         self.assertAlmostEqual(camera["bottom"] - 5., touched["bottom"])
-        self.assertAlmostEqual(camera["pick"][2] - camera["bottom"], touched["pick"][2] - touched["bottom"])
+        self.assertLess(touched["pick"][2], camera["pick"][2])
+        # the fingertips go to the same small clearance above the (real) floor as at check-in
+        self.assertAlmostEqual(lab.ITEM_TABLE_CLEARANCE_MM, touched["pick"][2] - touched["bottom"], delta=0.6)
 
     def test_the_item_is_picked_lower_after_the_probe_and_the_probe_happens_once_per_drawer(self):
         patcher = patch.object(dep, "PROBE_FLOOR", True)
@@ -566,6 +567,99 @@ class FloorOffsetDefaultTests(unittest.TestCase):
         plain = dep.drawer_pick(record(), occupancy([box(60, 100, 40, 60)], ["car_key"]).objects[0], TEACHING, -10.)
         self.assertAlmostEqual(plain["pick"][2] - 10., pick[2], delta=0.6)
         self.assertAlmostEqual(10. - 10. + 6., pick[2] - 0., delta=7.)  # about 6 mm above the real floor (z = 0)
+
+
+class PressDescentTests(unittest.TestCase):
+    def setUp(self):
+        self.activity = Mock()
+        motion = object.__new__(lab.LabMotion)
+        motion.robot = self.activity.robot
+        motion.robot.tcp.return_value = ([80., 13., 150., 0., 180., 0.], 0)
+        motion.line, motion.joint = self.activity.line, self.activity.joint
+        motion.guarded_line, motion.calibrate_force = self.activity.guarded, self.activity.calibrate
+        motion.pose_reachable = lambda pose: True
+        motion.soft_grip = False
+        self.motion = motion
+        self.slide = space.Slide(0, "car_key", (0., 1.), 20., (80., 13.), (80., 33.))
+
+    def test_the_controller_stopping_the_robot_on_the_item_counts_as_touching_it(self):
+        from lab_push_force import MoveStoppedShort
+        contact = [80., 13., 4.3, 0., 180., 0.]
+        self.activity.guarded.side_effect = [MoveStoppedShort("도착 확인 실패"), None, None]
+        self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0),
+                                               ([80., 33., 4.3, 0., 180., 0.], 0)]
+        with patch("builtins.print"):
+            self.assertTrue(self.motion.press_slide(record(), self.slide, 20., [0., 180., 0.]))
+        self.assertEqual(3, self.activity.guarded.call_count)  # the descent, then the drag strokes
+        self.assertTrue(self.motion.press_dragging)
+
+    def test_stopping_before_any_contact_is_not_a_drag_so_the_item_stays_untouched(self):
+        self.activity.guarded.side_effect = RuntimeError("외력 감시 이동이 제시간에 끝나지 않아 정지했습니다.")
+        with patch("builtins.print"), self.assertRaises(RuntimeError):
+            self.motion.press_slide(record(), self.slide, 20., [0., 180., 0.])
+        self.assertFalse(self.motion.press_dragging)
+
+    def test_guarded_line_reports_a_stop_short_distinctly(self):
+        from types import SimpleNamespace
+        from lab_push_force import ForceMonitor, MoveStoppedShort
+        motion = object.__new__(lab.LabMotion)
+        robot = Mock()
+        states = iter([2, 2, 1, 1])
+        robot.request.side_effect = lambda key, **f: (SimpleNamespace(tool_force=[0., 0., 0., 0., 0., 0.]) if key == "tool_force"
+                                                      else SimpleNamespace(robot_state=next(states)) if key == "state"
+                                                      else SimpleNamespace(success=True))
+        robot.tcp.return_value = ([80., 13., 4.3, 0., 180., 0.], 0)  # stopped 15 mm above the target
+        robot.check_segments.return_value = True
+        robot.client = {"tool_force": (Mock(), Mock())}
+        motion.robot = robot
+        mod = {"track_card_v2": SimpleNamespace(ACCELERATION=(70., 20.), ROTATION_SPEED=20.),
+               "track_card_v4": SimpleNamespace(MOVING=2, QUICK_STOP=1,
+                                                verify_move_arrival=Mock(side_effect=RuntimeError("도착 확인 실패")))}
+        monitor = ForceMonitor(10.)
+        monitor.calibrate([[0., 0., 0.]] * 4)
+        with patch.dict(sys.modules, mod), patch.object(lab.time, "sleep"), self.assertRaises(MoveStoppedShort):
+            motion.guarded_line([80., 13., -11., 0., 180., 0.], speed=5., monitor=monitor)
+
+
+class FingerNoiseToleranceTests(unittest.TestCase):
+    def test_a_one_cell_speck_in_the_clearance_zone_does_not_block_the_grasp(self):
+        occ = occupancy([box(60, 100, 40, 60)], ["car_key"])
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        pad = space.finger_polygons(width + 22., axis, width)[1] + occ.objects[0].center
+        centre = pad.mean(axis=0)
+        col, row = np.round(occ.grid.to_px(centre + [0., 0.])).astype(int)
+        occ.occupied[row, col] = True  # a single noisy cell right inside the pad's zone
+        self.assertIsNone(space.grasp_clearance(occ, 0, width + 22., axis, width))
+
+    def test_a_real_neighbour_still_blocks(self):
+        occ = occupancy([box(60, 100, 40, 60), box(60, 100, 70, 95)], ["car_key", "lip_balm"])
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        self.assertIsNotNone(space.grasp_clearance(occ, 0, width + 22., axis, width))
+
+
+class ResetToolTests(unittest.TestCase):
+    def test_it_corrects_an_item_clears_the_marker_and_keeps_a_backup(self):
+        import lab_departure_reset as reset
+        from lockerbot_storage import Storage
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "lab.sqlite3"
+            storage = Storage(db)
+            storage.initialize()
+            storage.register_user("jihwan", "유지환")
+            storage.register_item("car_key", "jihwan", "car_key", "BELONGING")
+            storage.initialize_departure()
+            storage.set_departure_pending("t1", "jihwan", "반환 중")
+            with patch("builtins.print"):
+                reset.main(["--db", str(db), "--user", "jihwan", "--item", "car_key", "--location", "drawer:main:level:1"])
+            row = storage.list_items("jihwan")[0]
+            self.assertEqual(("STORED", "drawer:main:level:1"), (row["status"], row["location"]))
+            storage.require_no_pending_departure()
+            self.assertEqual(1, len(list(Path(folder).glob("lab.sqlite3.bak-*"))))
+
+    def test_it_refuses_an_unknown_item_or_a_missing_location(self):
+        import lab_departure_reset as reset
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            reset.main(["--user", "jihwan", "--item", "car_key"])
 
 
 if __name__ == "__main__":

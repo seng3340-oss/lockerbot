@@ -28,6 +28,11 @@ import numpy as np
 MAX_SLIDES_PER_ITEM = 2
 TRAY_CONFIRM_MM = 30.  # a scanned item this close to where it was placed confirms the placement
 CARD_TAUGHT_TOLERANCE_MM = 25.  # the vision grasp point must be this close (XY) to the taught card_pick pose
+FLOOR_PROBE_FORCE_N = 3.  # the closed fingertips touch the drawer floor: vertical force change that means contact
+FLOOR_PROBE_DOWN_MM = 14.  # look this far below the camera's floor estimate; no contact by then -> stop
+FLOOR_PROBE_ABOVE_MM = 40.
+FLOOR_PROBE_FREE_RADIUS_MM = 24.  # the probe spot must have this much free floor around it
+FLOOR_OFFSET_RANGE_MM = (-14., 4.)  # a believable difference between the touched floor and the camera estimate
 CARD_FALL_MM = 90.  # a released card tips over: keep this much tray room on both sides of the release point
 
 
@@ -85,8 +90,12 @@ def requested_items(intent, task, stored):
 
 
 # ----------------------------------------------------------------------------- pure planning helpers
-def drawer_pick(floor, obj, teaching, correction, *, label=None):
-    """Pick data for a drawer object from its depth outline: centre XY, top Z, RG2 opening and angles."""
+def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.):
+    """Pick data for a drawer object from its depth outline: centre XY, top Z, RG2 opening and angles.
+
+    floor_offset: touched floor height minus the camera's floor plane (mm, usually negative: the camera reads the
+    floor too high). The pick height is relative to the TOUCHED floor, like check-in's is relative to the taught table.
+    """
     import lab_drawer_space as space
     import lab_entry as lab
 
@@ -95,7 +104,7 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None):
         raise ItemMotionError(f"{obj.label}: 깊이 윤곽의 파지 폭 {width:.0f} mm 가 RG2 범위에 맞지 않습니다.", "FAILED_UNCHANGED")
     a, b, c = space.floor_plane(floor)
     cx, cy = (float(v) for v in obj.center)
-    bottom = a * cx + b * cy + c
+    bottom = a * cx + b * cy + c + floor_offset
     top = bottom + float(obj.height_mm)
     opening = math.ceil((width + lab.ITEM_OPENING_MARGIN_MM) * 10.)
     angles = lab.item_grasp_angles(axis, teaching["tray_pick_axis"]["tcp"][3:], period)
@@ -154,6 +163,7 @@ class Departure:
         self.motion, self.vision, self.calibration = motion, vision, calibration
         self.floors, self.correction, self.holder = floors, correction, holder
         self.tray = None  # (occupancy, z), built from one tray scan, then every placement is added
+        self.floor_offset = {}  # level -> touched floor minus camera floor plane (mm), measured once per drawer opening
 
     # ------------------------------------------------------------------ looking
     def observe(self, level):
@@ -171,6 +181,70 @@ class Departure:
         if not occupancy.trusted:
             raise ItemMotionError(f"{level}층 서랍 깊이를 충분히 보지 못했습니다(가림·반사).", "FAILED_UNCHANGED")
         return occupancy
+
+    def probe_floor(self, level, occupancy):
+        """Touch the drawer floor once with the closed fingertips and keep how far it is from the camera's estimate.
+
+        Check-in picks relative to the TAUGHT table height (the robot's own measure). The drawer floor was only
+        measured by the camera, which reads it a few mm high (a placement went 3 mm below the estimate without any
+        contact), so the gripper skimmed over the item. One light touch at a free spot gives the robot's own floor height.
+        """
+        import cv2
+        import lab_drawer_space as space
+        import lab_entry as lab
+        from lab_push_force import ForceMonitor, PushForceExceeded
+
+        m, floor = self.motion, self.floors[level]
+        a, b, c = space.floor_plane(floor)
+        free = (cv2.erode(occupancy.quad, space._disc(space.WALL_MARGIN_MM)) > 0) & ~(
+            cv2.dilate(occupancy.occupied.astype(np.uint8), space._disc(space.ITEM_CLEARANCE_MM)) > 0)
+        distance = cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, 5) * occupancy.grid.step
+        angles = m.teaching["tray_pick_axis"]["tcp"][3:]
+        order = np.dstack(np.unravel_index(np.argsort(-distance, axis=None), distance.shape))[0][:40]
+        spot = None
+        for row, col in order:
+            if distance[row, col] < FLOOR_PROBE_FREE_RADIUS_MM:
+                break
+            xy = np.array([col, row], dtype=float) * occupancy.grid.step + [occupancy.grid.x0, occupancy.grid.y0]
+            z = a * xy[0] + b * xy[1] + c
+            poses = [[*xy, z + FLOOR_PROBE_ABOVE_MM, *angles], [*xy, z - FLOOR_PROBE_DOWN_MM, *angles]]
+            if all(m.pose_reachable(pose) for pose in poses):
+                spot = xy, z, angles
+                break
+        if spot is None:
+            raise ItemMotionError(f"{level}층 서랍 바닥을 짚어 볼 빈자리(반경 {FLOOR_PROBE_FREE_RADIUS_MM:g} mm)가 없습니다.",
+                                  "FAILED_UNCHANGED")
+        xy, z, angles = spot
+        print(f"[바닥 확인] ({xy[0]:.0f}, {xy[1]:.0f}) 에서 닫은 손끝으로 서랍 바닥을 가볍게 짚어 높이를 잽니다"
+              f"(카메라 추정 Z {z:.1f} mm).", flush=True)
+        if m.soft_grip:
+            m.robot.gripper("o")
+            m.set_grip_force(lab.PUSH_GRIP_FORCE_N)
+        m.robot.gripper("c")
+        time.sleep(1.)
+        m.robot.move_camera_view(m.robot.tcp()[0], [*xy, z + FLOOR_PROBE_ABOVE_MM, *angles])
+        monitor = ForceMonitor(FLOOR_PROBE_FORCE_N / 0.7)  # vertical limit = FLOOR_PROBE_FORCE_N
+        m.calibrate_force(monitor)
+        try:
+            m.guarded_line([*xy, z - FLOOR_PROBE_DOWN_MM, *angles], speed=lab.PRESS_SPEED_MM_S, monitor=monitor)
+            touched = None
+        except PushForceExceeded:
+            touched = float(m.robot.tcp()[0][2])
+        current = m.robot.tcp()[0]
+        m.line([*current[:2], z + FLOOR_PROBE_ABOVE_MM, *current[3:]], speed=30.)
+        m.robot.gripper("o")
+        if touched is None:
+            raise ItemMotionError(f"{level}층 서랍 바닥을 카메라 추정보다 {FLOOR_PROBE_DOWN_MM:g} mm 아래까지 내려가도 짚지 못했습니다.",
+                                  "FAILED_UNCHANGED")
+        offset = touched - z
+        low, high = FLOOR_OFFSET_RANGE_MM
+        print(f"[바닥 확인] 손끝이 Z {touched:.1f} mm 에서 닿았습니다 → 서랍 바닥은 카메라 추정보다 {offset:+.1f} mm "
+              f"(수직 {monitor.peak_z:.1f} N).", flush=True)
+        if not low <= offset <= high:
+            raise ItemMotionError(f"{level}층 바닥 높이 차이 {offset:+.1f} mm 가 예상 범위({low:g}~{high:g} mm)를 벗어났습니다. "
+                                  "빈자리에 뭔가 있었는지 확인해 주세요.", "FAILED_UNCHANGED")
+        self.floor_offset[level] = offset
+        return offset
 
     def prepare_tray(self):
         """Tray occupancy from one scan (items already lying there are avoided); later placements are added to it."""
@@ -193,7 +267,10 @@ class Departure:
                 occupancy = self.observe(level)
                 index = find_object(occupancy, label)
                 obj = occupancy.objects[index]
-                plan = drawer_pick(floor, obj, m.teaching, self.correction, label=label)
+                if level not in self.floor_offset:
+                    self.probe_floor(level, occupancy)
+                plan = drawer_pick(floor, obj, m.teaching, self.correction, label=label,
+                                   floor_offset=self.floor_offset[level])
                 reason = space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
                 if reason is None:
                     break
@@ -205,7 +282,7 @@ class Departure:
                 print(f"[반환] {label}: {reason} → 위에서 눌러 가운데 쪽으로 {slide.distance_mm:.0f} mm 끕니다.", flush=True)
                 touched = True
                 vertical = [math.remainder(plan["closing"] - 180., 360.), 180., 0.]
-                m.press_slide(floor, slide, plan["top"], vertical)
+                m.press_slide(floor, slide, plan["top"], vertical, floor_offset=self.floor_offset[level])
             tray, tray_z = self.prepare_tray()
             shape = space.ItemShape(label, plan["outline"], plan["opening"] / 10., plan["closing"], plan["width"])
 

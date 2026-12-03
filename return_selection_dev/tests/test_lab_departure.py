@@ -381,6 +381,14 @@ class RequestedItemsTests(unittest.TestCase):
         self.assertEqual(["car_key"], dialog.last_task["parsed"]["include"])
 
 
+def touch_floor(motion, below_mm, floor_z=10.):
+    """guarded_line stand-in: the closed fingertips touch the floor `below_mm` under the camera's estimate."""
+    def guarded(target, *, speed, monitor):
+        motion.robot.tcp.return_value = ([*target[:2], floor_z - below_mm, *target[3:]], 0)
+        raise PushForceExceeded("바닥에 닿음")
+    return guarded
+
+
 # ----------------------------------------------------------------------------- one item, end to end (fake robot)
 class ReturnItemTests(unittest.TestCase):
     def run_item(self, looks):
@@ -388,6 +396,7 @@ class ReturnItemTests(unittest.TestCase):
         motion.teaching, motion.place_gap_mm = TEACHING, -3.
         motion.pose_reachable = lambda pose: True
         motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
+        motion.guarded_line.side_effect = touch_floor(motion, 5.)
         placed = {}
         motion.lower_to_place.side_effect = lambda target: placed.update(xy=target[:2])
         vision = Mock()
@@ -430,6 +439,7 @@ class ReturnItemTests(unittest.TestCase):
         motion.teaching, motion.place_gap_mm = TEACHING, -3.
         motion.pose_reachable = lambda pose: True
         motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
+        motion.guarded_line.side_effect = touch_floor(motion, 5.)
         vision = Mock()
         vision.observe_drawer.return_value = observation([box(60, 100, 40, 60)], ["car_key"])
         vision.scan_items.return_value = []
@@ -437,6 +447,94 @@ class ReturnItemTests(unittest.TestCase):
         with patch("builtins.print"), patch.object(dep.time, "sleep"), self.assertRaises(dep.ItemMotionError) as caught:
             departure.return_item(1, "car_key")
         self.assertEqual("UNKNOWN", caught.exception.outcome)
+
+
+class FloorProbeTests(unittest.TestCase):
+    def departure(self, below_mm=5., *, no_contact=False, busy=False):
+        motion = Mock()
+        motion.teaching = TEACHING
+        motion.pose_reachable = lambda pose: True
+        motion.soft_grip = False
+        motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
+        if no_contact:
+            motion.guarded_line.side_effect = lambda target, *, speed, monitor: None
+        else:
+            motion.guarded_line.side_effect = touch_floor(motion, below_mm)
+        boxes = [box(5, 155, 5, 95)] if busy else [box(20, 50, 40, 60)]
+        occ = occupancy(boxes, ["car_key"])
+        return dep.Departure(motion, Mock(), np.eye(4), {1: record()}, correction=-10.), motion, occ
+
+    def test_the_offset_is_where_the_fingertips_touched_minus_the_camera_floor(self):
+        departure, motion, occ = self.departure(5.)
+        with patch("builtins.print"), patch.object(dep.time, "sleep"):
+            offset = departure.probe_floor(1, occ)
+        self.assertAlmostEqual(-5., offset)
+        self.assertEqual({1: offset}, departure.floor_offset)
+        target = motion.guarded_line.call_args.args[0]
+        self.assertAlmostEqual(10. - dep.FLOOR_PROBE_DOWN_MM, target[2])  # looks that far below the camera estimate
+        self.assertAlmostEqual(lab.PRESS_SPEED_MM_S, motion.guarded_line.call_args.kwargs["speed"])
+        self.assertAlmostEqual(dep.FLOOR_PROBE_FORCE_N, motion.guarded_line.call_args.kwargs["monitor"].limit_z)
+        self.assertEqual("o", motion.robot.gripper.call_args.args[0])  # fingers open again afterwards
+
+    def test_the_probe_spot_is_free_floor_away_from_every_item(self):
+        departure, motion, occ = self.departure(5.)
+        with patch("builtins.print"), patch.object(dep.time, "sleep"):
+            departure.probe_floor(1, occ)
+        x, y = motion.guarded_line.call_args.args[0][:2]
+        gap = math.hypot(max(abs(x - 35.) - 15., 0.), max(abs(y - 50.) - 10., 0.))  # distance to the item's box
+        self.assertGreater(gap, dep.FLOOR_PROBE_FREE_RADIUS_MM - 8.)
+
+    def test_no_contact_within_reach_stops_before_any_pick(self):
+        departure, motion, occ = self.departure(no_contact=True)
+        with patch("builtins.print"), patch.object(dep.time, "sleep"), self.assertRaises(dep.ItemMotionError) as caught:
+            departure.probe_floor(1, occ)
+        self.assertEqual("FAILED_UNCHANGED", caught.exception.outcome)
+        self.assertEqual({}, departure.floor_offset)
+
+    def test_an_implausible_floor_difference_is_refused(self):
+        departure, motion, occ = self.departure(30.)  # 30 mm below: not the floor, something else
+        with patch("builtins.print"), patch.object(dep.time, "sleep"), self.assertRaises(dep.ItemMotionError):
+            departure.probe_floor(1, occ)
+        departure, motion, occ = self.departure(-12.)  # contact 12 mm ABOVE the estimate: something lies there
+        with patch("builtins.print"), patch.object(dep.time, "sleep"), self.assertRaises(dep.ItemMotionError):
+            departure.probe_floor(1, occ)
+
+    def test_a_drawer_with_no_free_spot_is_not_probed(self):
+        departure, motion, occ = self.departure(busy=True)
+        with patch("builtins.print"), self.assertRaises(dep.ItemMotionError) as caught:
+            departure.probe_floor(1, occ)
+        self.assertEqual("FAILED_UNCHANGED", caught.exception.outcome)
+        motion.guarded_line.assert_not_called()
+
+    def test_the_pick_height_follows_the_touched_floor_not_the_camera_floor(self):
+        occ = occupancy([box(60, 100, 40, 60)], ["car_key"])
+        camera = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10.)
+        touched = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10., floor_offset=-5.)
+        self.assertAlmostEqual(camera["pick"][2] - 5., touched["pick"][2], delta=1e-6)
+        self.assertAlmostEqual(camera["top"] - 5., touched["top"])
+        self.assertAlmostEqual(camera["bottom"] - 5., touched["bottom"])
+        self.assertAlmostEqual(camera["pick"][2] - camera["bottom"], touched["pick"][2] - touched["bottom"])
+
+    def test_the_item_is_picked_lower_after_the_probe_and_the_probe_happens_once_per_drawer(self):
+        motion = Mock()
+        motion.teaching, motion.place_gap_mm = TEACHING, -3.
+        motion.pose_reachable = lambda pose: True
+        motion.soft_grip = False
+        motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
+        motion.guarded_line.side_effect = touch_floor(motion, 6.)
+        placed = {}
+        motion.lower_to_place.side_effect = lambda target: placed.update(xy=target[:2])
+        vision = Mock()
+        vision.observe_drawer.side_effect = lambda *a: observation([box(60, 100, 40, 60)], ["car_key"])
+        vision.scan_items.side_effect = lambda *a: ([ItemDetection("car_key", (*placed["xy"], 20.), 20., 0., ())] if placed else [])
+        departure = dep.Departure(motion, vision, np.eye(4), {1: record()}, correction=-10.)
+        with patch("builtins.print"), patch.object(dep.time, "sleep"):
+            departure.return_item(1, "car_key")
+            first = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
+            departure.return_item(1, "car_key")
+        self.assertEqual(1, motion.guarded_line.call_count)  # touched once, reused for the second item
+        plain = dep.drawer_pick(record(), occupancy([box(60, 100, 40, 60)], ["car_key"]).objects[0], TEACHING, -10.)
+        self.assertAlmostEqual(plain["pick"][2] - 6., first[2], delta=0.6)
 
 
 if __name__ == "__main__":

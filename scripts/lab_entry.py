@@ -1330,8 +1330,9 @@ class LabMotion:
         if not same:
             print(f"[밀기 확인] {label}를 다시 찾지 못했습니다.", flush=True)
             return
-        obj = min(same, key=lambda o: float(np.linalg.norm(o.polygon.mean(axis=0) - expected)))
-        shift = obj.polygon.mean(axis=0) - before
+        middle = lambda o: o.polygon.mean(axis=0) if o.center is None else np.asarray(o.center, dtype=float)
+        obj = min(same, key=lambda o: float(np.linalg.norm(middle(o) - expected)))
+        shift = middle(obj) - before
         along, side = float(shift @ direction), float(shift @ np.array([-direction[1], direction[0]]))
         gap = space.wall_gap_mm(occupancy, obj.polygon, direction)
         print(f"[밀기 확인] {label}: 계획 {push.distance_mm:.0f} mm → 실제 {along:.0f} mm(옆 {side:+.0f} mm). "
@@ -1433,7 +1434,7 @@ class LabMotion:
                 for step in steps:
                     if step[0] == "push":
                         moved = occupancy.objects[step[1].object_index]
-                        self.pending_push = (step[1], moved.polygon.mean(axis=0), moved.label)
+                        self.pending_push = (step[1], moved.polygon.mean(axis=0) if moved.center is None else np.asarray(moved.center, dtype=float), moved.label)
                         if self.execute_push(floor, step[1]) is False:
                             print("[서랍 계획] 외력을 읽을 수 없어 벽 밀기를 끄고 다시 계획합니다.", flush=True)
                             self.wall_push = False

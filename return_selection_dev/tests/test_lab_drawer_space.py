@@ -199,3 +199,30 @@ class PlannerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThinItemOutlineTests(unittest.TestCase):
+    """차키처럼 일부가 12 mm 보다 낮은 물품: 낮은 기준으로 깊이 윤곽을 다시 만들어 카메라 윤곽(부풂)을 쓰지 않는다."""
+
+    def test_thin_item_gets_a_depth_outline_and_its_real_center(self):
+        import numpy as np
+        import lab_drawer_space as space
+
+        floor = {"corners_base_mm": [[0, 0, 0], [200, 0, 0], [200, 300, 0], [0, 300, 0]]}
+        points = []
+        for x in np.arange(0, 200, 2.):
+            for y in np.arange(0, 300, 2.):
+                z = 0.
+                if 80 <= x <= 100 and 100 <= y <= 120:
+                    z = 18.            # 손잡이(높음)
+                elif 100 < x <= 150 and 105 <= y <= 115:
+                    z = 9.             # 키 날(12 mm 보다 낮음)
+                points.append((x, y, z))
+        silhouette = [(74., 95.), (156., 95.), (156., 126.), (74., 126.)]   # 카메라 윤곽: 실제보다 크다
+        observation = type("O", (), {"points": np.array(points), "item_polygons": [np.array(silhouette)],
+                                     "item_labels": ["car_key"], "unprojected": 0})()
+        occupancy = space.build_occupancy(floor, observation, unknown_blocks=False)
+        key = occupancy.objects[0]
+        self.assertIsNotNone(key.mask_polygon)                      # 깊이 윤곽으로 보정됨
+        self.assertGreater(float(key.polygon[:, 0].max()), 140.)    # 키 날까지 포함
+        self.assertLess(abs(float(key.center[1]) - 110.), 3.)       # 부푼 윤곽이 아니라 실제 중심

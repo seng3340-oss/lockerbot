@@ -908,7 +908,16 @@ class LabVision:
                     polygons.append(cv2.convexHull(cloud[:, :2].astype(np.float32)).reshape(-1, 2).astype(float))
                     labels.append(item["label"])
                 else:
-                    unprojected += 1  # 마스크가 있는데 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
+                    # 깊이가 거의 없는 물품(반짝이는 케이스·형광등 반사): 실루엣을 서랍 바닥 높이에 투영한다.
+                    # 바닥 높이에 투영한 실루엣은 물품 전체(윗면·옆면)를 덮으므로 실제보다 크게(안전하게) 막힌다.
+                    floor_z = float(np.mean(corners[:, 2]))
+                    footprint = self._mask_footprint(mask, intr, np.array([0., 0., floor_z]), flange, calibration)
+                    if footprint is not None and len(footprint) >= 3:
+                        polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))
+                        labels.append(item["label"])
+                        print(f"[서랍 관측] {item['label']}: 깊이가 없어 실루엣을 바닥 높이에 투영해 막힌 곳으로 둡니다.", flush=True)
+                    else:
+                        unprojected += 1  # 화면 가장자리에 걸리고 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
             self._preview(image, ["DRAWER OBSERVE", f"{len(base)} floor pts, {len(polygons)} items"], outlines=shown)
             return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 

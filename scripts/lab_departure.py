@@ -48,6 +48,42 @@ def drawer_level(location):
     return int(match[1]) if match else None
 
 
+# ----------------------------------------------------------------------------- what the user asked for
+VOICE_IDS = {"lip": "lip_balm", "earphone": "ear_phone_case", "candy_can": "candy_can", "car_key": "car_key"}
+ITEM_NAMES = {"candy_can": "사탕 통", "car_key": "차 키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
+KEYWORDS = {"lip_balm": ("립밤", "입술"), "ear_phone_case": ("이어폰",), "candy_can": ("사탕",),
+            "car_key": ("차키", "차 키", "자동차 키", "자동차키", "차 열쇠", "자동차 열쇠")}
+
+
+def requested_items(intent, task, stored):
+    """Belonging labels to hand out, from the sentence that gave the task ('외출할게, 차키랑 립밤 줘').
+
+    GO_OUT: only what was named (nothing named -> nothing, the user just goes out). 'X 빼고 다 줘' -> the rest.
+    CHECK_OUT: everything stored, minus what was explicitly left ('립밤은 두고 갈게'). The card is not decided here.
+    Returns (labels to hand out, named labels that are not stored).
+    """
+    stored = list(stored)
+    parsed = (task or {}).get("parsed")
+    text = (task or {}).get("text", "")
+    if parsed:
+        include = [VOICE_IDS[i] for i in parsed.get("include", []) if i in VOICE_IDS]
+        exclude = [VOICE_IDS[i] for i in parsed.get("exclude", []) if i in VOICE_IDS]
+        scope = parsed.get("scope", "DEFAULT")
+    else:  # no LLM: item names in the sentence are the request
+        include = [label for label, words in KEYWORDS.items() if any(w in text for w in words)]
+        exclude, scope = [], "ONLY" if include else "DEFAULT"
+    missing = [label for label in include if label not in stored]
+    if scope == "NONE":
+        chosen = []
+    elif scope == "ALL" or (intent == "CHECK_OUT" and scope == "DEFAULT" and not include):
+        chosen = [label for label in stored if label not in exclude]
+    elif intent == "CHECK_OUT" and scope == "DEFAULT":
+        chosen = [label for label in stored if label not in exclude]  # 퇴근은 이름을 말해도 전부(말한 것 포함)
+    else:
+        chosen = [label for label in stored if label in include and label not in exclude]
+    return chosen, missing
+
+
 # ----------------------------------------------------------------------------- pure planning helpers
 def drawer_pick(floor, obj, teaching, correction, *, label=None):
     """Pick data for a drawer object from its depth outline: centre XY, top Z, RG2 opening and angles."""
@@ -263,17 +299,15 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
     storage.require_no_pending_departure()
     records = storage.list_items(session.user_id)
     belongings = [r for r in records if r["kind"] == "BELONGING" and r["status"] == "STORED"]
-    if intent == "GO_OUT":
-        selected = dialog.ask_return_items(belongings, session.user_id)
-        if selected is None:
-            dialog.say("가져가실 물품을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
-            return None
-        if not selected:
-            dialog.say("가져가실 물품이 없네요. 출입증은 계속 보관할게요.")
-            storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
-            return None
-    else:
-        selected = [r["item_id"] for r in belongings]
+    by_label = {(r["name"] if r["name"] in lab.ITEMS else r["item_id"]): r["item_id"] for r in belongings}
+    chosen, missing = requested_items(intent, getattr(dialog, "last_task", None), by_label)
+    if missing:
+        dialog.say(f"{', '.join(ITEM_NAMES.get(m, m) for m in missing)}은 보관 중이 아니에요.")
+    selected = [by_label[label] for label in chosen]
+    if intent == "GO_OUT" and not selected:
+        dialog.say("출입증은 계속 보관할게요. 다녀오세요.")
+        storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
+        return None
     task_id = str(uuid4())
     request = ReturnRequest(session.session_id, task_id, intent, tuple(selected),
                             tuple(r["item_id"] for r in belongings if r["item_id"] not in selected))
@@ -292,7 +326,7 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
     if intent == "CHECK_OUT" and len(cards) != 1:
         raise RuntimeError("본인 출입증 보관 기록을 하나로 확인해야 퇴근할 수 있습니다.")
 
-    names = {"candy_can": "사탕 통", "car_key": "차 키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
+    names = ITEM_NAMES
     spoken = ", ".join(names.get(label, label) for items in grouped.values() for _, label in items)
     dialog.say(f"{spoken}{'과 출입증' if cards else ''}을 트레이에 꺼내 드릴게요." if spoken else "출입증을 트레이에 꺼내 드릴게요.")
     departure = Departure(motion, vision, calibration, floors, correction=correction, holder=holder)

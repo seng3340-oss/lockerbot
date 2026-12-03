@@ -52,7 +52,14 @@ models/voice/
 - **모델만 비교:** 무작위 입력 200개에서 tflite와의 최대 차이가 2.5e‑6입니다.
 - **전체 파이프라인 비교:** 실제 음성 8개 파일로 원본 tflite 파이프라인과 비교했을 때 호출어 점수가 소수 넷째 자리까지 같았습니다.
 
-다른 위치에 두려면 `model_dir` 파라미터나 `LOCKERBOT_VOICE_MODELS` 환경 변수를 쓰세요.
+저장소 루트에서 설치 스크립트로 한국어 STT 모델과 호출어 가중치를 준비할 수도 있습니다.
+
+```bash
+.venv/bin/python -m pip install onnx ai-edge-litert
+bash scripts/setup_voice_models.sh
+```
+
+스크립트는 다운로드의 SHA-256을 확인하고, 팀 호출어의 TFLite 모델을 ONNX로 변환해 검증합니다. 이미 준비된 파일은 재사용합니다. 다른 경로에 설치하려면 설치와 실행 전에 `LOCKERBOT_VOICE_MODELS`를 설정하세요. 실행 시에는 `model_dir` 파라미터로도 모델 경로를 지정할 수 있습니다.
 
 ## 빌드·테스트
 

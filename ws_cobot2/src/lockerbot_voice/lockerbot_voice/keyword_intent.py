@@ -48,4 +48,3 @@ def keyword_interpreter(context):
     if line in {"왔어", "나왔어", "도착했어"}:
         return {"intent": "ARRIVAL"}
     return {"intent": "UNKNOWN"}
-

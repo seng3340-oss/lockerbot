@@ -337,6 +337,36 @@ class Storage:
             self._require_user(conn, user_id)
             return [dict(row) for row in conn.execute(query + " ORDER BY item_id", (user_id,))]
 
+    def initialize_departure(self):
+        """Lab departure: a marker table for a going-out / leaving run in progress (v1 tables are not changed)."""
+        with self._connection(write=True) as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS lab_departure_pending (
+                task_id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(user_id),
+                detail TEXT NOT NULL)""")
+
+    def set_departure_pending(self, task_id, user_id, detail):
+        """Mark a departure run as in progress. Another unfinished run blocks a new one."""
+        with self._connection(write=True) as conn:
+            self._require_user(conn, user_id)
+            if conn.execute("SELECT 1 FROM lab_departure_pending WHERE task_id!=? OR user_id!=?",
+                            (task_id, user_id)).fetchone():
+                raise StorageError("다른 반환 작업이 끝나지 않아 새 동작을 시작할 수 없습니다.")
+            conn.execute("INSERT INTO lab_departure_pending VALUES (?,?,?) "
+                         "ON CONFLICT(task_id) DO UPDATE SET detail=excluded.detail",
+                         (_text(task_id, "task_id"), user_id, _text(detail, "detail")))
+
+    def clear_departure_pending(self, task_id):
+        with self._connection(write=True) as conn:
+            conn.execute("DELETE FROM lab_departure_pending WHERE task_id=?", (task_id,))
+
+    def require_no_pending_departure(self):
+        """An unfinished departure (an item or the card in an unknown place) must be checked by a person first."""
+        with self._connection() as conn:
+            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='lab_departure_pending'").fetchone()
+            row = exists and conn.execute("SELECT detail FROM lab_departure_pending LIMIT 1").fetchone()
+            if row:
+                raise StorageError(f"이전 반환 작업이 끝나지 않았습니다({row['detail']}). 실물을 확인한 뒤 미완료 기록을 정리해야 합니다.")
+
     def attendance_history(self, user_id):
         _text(user_id, "user_id")
         with self._connection() as conn:

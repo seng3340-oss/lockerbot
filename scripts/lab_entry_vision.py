@@ -20,6 +20,7 @@ from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
+from itertools import product
 import math
 import sys
 import threading
@@ -38,6 +39,10 @@ CAMERA_SIZE = (848, 480)  # same size as the v5 close-range camera (CLOSE_CAMERA
 MAX_MISSING_FRAMES = 30
 STATIONARY_MM = 0.5  # same stop tolerances as track_card_v3.read_card
 STATIONARY_DEG = 0.25
+DRAWER_DETECT_MARGIN_MM = 15.  # a detection whose centre is farther than this outside the drawer's taught floor is not in the drawer
+TRAY_FINGER_MARGIN_MM = 6.
+TRAY_FINGER_REACH_BEHIND_TCP_MM = 60.
+TRAY_FINGER_DEPTH_MARGIN_MM = 20.
 
 
 
@@ -254,6 +259,31 @@ def pixel_to_base(depth_mm, intr, pixel, flange, calibration, transform, *, half
         raise ValueError("클릭 주변 깊이가 불안정합니다(모서리·반사). 바닥이 평평하게 보이는 점을 클릭하세요.")
     camera = np.array([(u - intr.cx) / intr.fx * z, (v - intr.cy) / intr.fy * z, z])
     return np.asarray(transform(camera, flange, calibration), dtype=float), z
+
+
+def tray_finger_regions(shape, intr, tcp, flange, calibration, opening_mm):
+    """Project each empty RG2 finger separately, with a maximum camera depth for that finger."""
+    from scipy.spatial.transform import Rotation
+
+    grip_rotation, flange_rotation = Rotation.from_euler("ZYZ", [tcp[3:], flange[3:]], degrees=True)
+    near = opening_mm / 2. - TRAY_FINGER_MARGIN_MM
+    far = opening_mm / 2. + drawer_space.FINGER_THICKNESS_MM + TRAY_FINGER_MARGIN_MM
+    half_length = drawer_space.FINGER_LENGTH_MM / 2. + TRAY_FINGER_MARGIN_MM
+    regions = []
+    for side in (-1., 1.):
+        local = np.array(list(product((side * near, side * far), (-half_length, half_length),
+                                      (-TRAY_FINGER_REACH_BEHIND_TCP_MM, TRAY_FINGER_MARGIN_MM))))
+        base = grip_rotation.apply(local) + tcp[:3]
+        flange_points = flange_rotation.inv().apply(base - flange[:3])
+        camera = (flange_points - calibration[:3, 3]) @ calibration[:3, :3]
+        if np.any(camera[:, 2] <= 0.):
+            continue
+        x, y, z = camera.T
+        pixels = np.column_stack((intr.fx * x / z + intr.cx, intr.fy * y / z + intr.cy))
+        region = np.zeros(shape, dtype=np.uint8)
+        cv2.fillConvexPoly(region, cv2.convexHull(np.rint(pixels).astype(np.int32)), 1)
+        regions.append((region.astype(bool), float(z.max()) + TRAY_FINGER_DEPTH_MARGIN_MM))
+    return regions
 
 
 class LabVision:
@@ -590,7 +620,10 @@ class LabVision:
                         rejected[f"{len(results)} faces"] += 1
                     continue
                 now = time.monotonic()
-                recent = [(t, n) for t, n in recent if now - t <= self.FACE_WINDOW_SECONDS]
+                # the window is at least the last few judged frames: on a busy PC one frame can take several
+                # seconds, and a fixed 2.5 s window would then never hold 3 frames
+                window = max(self.FACE_WINDOW_SECONDS, (now - started) / max(frames, 1) * (confirm_frames + 1))
+                recent = [(t, n) for t, n in recent if now - t <= window]
                 recent.append((now, results[0]["name"]))
                 registered = {n for _, n in recent if n != self._face_test.UNKNOWN}
                 if len(registered) > 1:
@@ -892,13 +925,44 @@ class LabVision:
                     & (base[:, 1] >= low[1]) & (base[:, 1] <= high[1]))
             base = base[keep]
             polygons, labels, unprojected, shown = [], [], 0, []
+            floor_z = float(np.mean(corners[:, 2]))
+            contour = corners[:, :2].astype(np.float32).reshape(-1, 1, 2)
             for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz, device=self._device):
                 mask = item["mask"]
+                point = self._mask_point(mask, depth, intr, 100., 1000.)
+                center = None if point is None else np.asarray(transform(point, flange, calibration), dtype=float)
+                # Where is it? Only what is inside the drawer's floor square matters: a person's foot or anything else
+                # the camera sees around the drawer is ignored (it used to make the whole level untrusted and stop the run).
+                place = None if center is None else center[:2]
+                if place is None:
+                    seen_on_floor = self._mask_footprint(mask, intr, np.array([0., 0., floor_z]), flange, calibration)
+                    if seen_on_floor is not None and len(seen_on_floor) >= 3:
+                        place = np.asarray(seen_on_floor, dtype=float)[:, :2].mean(axis=0)
+                if place is None:  # one ray through the mask's centre pixel, down to the drawer floor height
+                    rows_, cols_ = np.nonzero(mask)
+                    if len(rows_):
+                        u0, v0 = float(cols_.mean()), float(rows_.mean())
+                        ray = np.array([[(u0 - intr.cx) / intr.fx * z, (v0 - intr.cy) / intr.fy * z, z] for z in (100., 1000.)])
+                        near, far = np.asarray(transform(ray, flange, calibration), dtype=float).reshape(-1, 3)
+                        if abs(far[2] - near[2]) > 1e-6:
+                            t = (floor_z - near[2]) / (far[2] - near[2])
+                            if t > 0.:
+                                place = (near + t * (far - near))[:2]
+                if place is None:
+                    shown.append((mask, f"{item['label']} {item['conf']:.2f} (위치 불명, 무시)"))
+                    print(f"[서랍 관측] {item['label']} {item['conf']:.2f}: 위치를 알 수 없어(깊이·바닥 투영 모두 실패) 서랍 물품으로 "
+                          "세지 않습니다.", flush=True)
+                    continue
+                if place is not None:
+                    outside = -float(cv2.pointPolygonTest(contour, (float(place[0]), float(place[1])), True))
+                    if outside > DRAWER_DETECT_MARGIN_MM:
+                        shown.append((mask, f"{item['label']} {item['conf']:.2f} (서랍 밖, 무시)"))
+                        print(f"[서랍 관측] {item['label']} {item['conf']:.2f}: 중심 ({place[0]:.0f}, {place[1]:.0f}) 이 서랍 바닥 "
+                              f"네모에서 {outside:.0f} mm 밖이라 무시합니다.", flush=True)
+                        continue
                 shown.append((mask, f"{item['label']} {item['conf']:.2f}"))
                 footprint = None
-                point = self._mask_point(mask, depth, intr, 100., 1000.)
-                if point is not None:
-                    center = np.asarray(transform(point, flange, calibration), dtype=float)
+                if center is not None:
                     footprint = self._mask_footprint(mask, intr, center, flange, calibration)
                 if footprint is not None and len(footprint) >= 3:
                     polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))
@@ -916,14 +980,22 @@ class LabVision:
                     polygons.append(cv2.convexHull(cloud[:, :2].astype(np.float32)).reshape(-1, 2).astype(float))
                     labels.append(item["label"])
                 else:
-                    unprojected += 1  # 마스크가 있는데 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
+                    # 깊이가 거의 없는 물품(반짝이는 케이스·형광등 반사): 실루엣을 서랍 바닥 높이에 투영한다.
+                    # 바닥 높이에 투영한 실루엣은 물품 전체(윗면·옆면)를 덮으므로 실제보다 크게(안전하게) 막힌다.
+                    footprint = self._mask_footprint(mask, intr, np.array([0., 0., floor_z]), flange, calibration)
+                    if footprint is not None and len(footprint) >= 3:
+                        polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))
+                        labels.append(item["label"])
+                        print(f"[서랍 관측] {item['label']}: 깊이가 없어 실루엣을 바닥 높이에 투영해 막힌 곳으로 둡니다.", flush=True)
+                    else:
+                        unprojected += 1  # 화면 가장자리에 걸리고 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
             self._preview(image, ["DRAWER OBSERVE", f"{len(base)} floor pts, {len(polygons)} items"], outlines=shown)
             return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 
     # ------------------------------------------------------------------ items
     def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,
                    conf=0.6, labels=None, min_depth_mm=150.0, max_depth_mm=1000.0,
-                   merge_mm=30.0):
+                   merge_mm=30.0, finger_opening_mm=None, max_base_z_mm=None):
         """Stable item detections in BASE mm, including a planar short axis when identifiable.
 
         `samples` frames are taken while the arm stands still (flange unchanged across each
@@ -945,6 +1017,7 @@ class LabVision:
             intr = self._source.intr
             deadline = time.monotonic() + timeout
             clusters, depthless, taken = [], {}, 0
+            finger_regions, excluded, high = None, Counter(), Counter()
             while taken < samples:
                 if time.monotonic() >= deadline:
                     raise LabVisionTimeout(
@@ -958,27 +1031,52 @@ class LabVision:
                         or tracker.angular_error(before, after) > STATIONARY_DEG):
                     continue  # arm still moving: this frame is not a valid sample
                 taken += 1
+                if finger_opening_mm is not None and finger_regions is None:
+                    tcp, _ = robot.tcp()
+                    finger_regions = tray_finger_regions(depth.shape, intr, tcp, after, calibration, finger_opening_mm)
+                finger_pixels = None
+                if finger_regions:
+                    finger_pixels = np.zeros(depth.shape, dtype=bool)
+                    for region, far_depth in finger_regions:
+                        finger_pixels |= region & (~np.isfinite(depth) | (depth <= far_depth))
                 seen = set()
                 shown = []
                 for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz,
                                      device=self._device):
                     if item["label"] not in wanted:
                         continue
-                    shown.append((item["mask"], f"{item['label']} {item['conf']:.2f}"))
-                    camera_point = self._mask_point(item["mask"], depth, intr, min_depth_mm,
-                                                    max_depth_mm)
+                    mask = item["mask"]
+                    mostly_finger = False
+                    if finger_pixels is not None:
+                        removed = (mask != 0) & finger_pixels
+                        if removed.any():
+                            mostly_finger = 2 * np.count_nonzero(removed) >= cv2.countNonZero(mask)
+                            mask = mask.copy()
+                            mask[removed] = 0
+                    camera_point = self._mask_point(mask, depth, intr, min_depth_mm, max_depth_mm)
                     if camera_point is None:
-                        shown[-1] = (item["mask"], f"{item['label']} {item['conf']:.2f} (no depth)")
+                        if mostly_finger:
+                            excluded[item["label"]] += 1
+                            continue
+                        shown.append((mask, f"{item['label']} {item['conf']:.2f} (no depth)"))
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
                         continue
                     base = np.asarray(tracker.transform_points(camera_point, after, calibration),
                                       dtype=float)
-                    footprint = self._mask_footprint(item["mask"], intr, base, after, calibration)
+                    if max_base_z_mm is not None and base[2] > max_base_z_mm:
+                        # something in the air (the gripper's own fingers seen from the camera), not an item on the tray
+                        high[item["label"]] += 1
+                        shown.append((mask, f"{item['label']} {item['conf']:.2f} (Z {base[2]:.0f} mm: 공중, 제외)"))
+                        continue
+                    footprint = self._mask_footprint(mask, intr, base, after, calibration)
                     grasp = None if footprint is None else self._grasp_from_footprint(footprint, item["label"])
                     if grasp is None:
+                        if mostly_finger:
+                            excluded[item["label"]] += 1
+                            continue
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
                         continue
-                    shown[-1] = (item["mask"], f"{item['label']} {item['conf']:.2f} w={grasp[0]:.0f}mm")
+                    shown.append((mask, f"{item['label']} {item['conf']:.2f} w={grasp[0]:.0f}mm"))
                     match = self._nearest_cluster(clusters, item["label"], base, merge_mm, seen)
                     if match is None:
                         match = {"label": item["label"], "points": [], "grasps": [], "outlines": [], "hits": 0}
@@ -991,6 +1089,13 @@ class LabVision:
                     seen.add(id(match))
                 self._preview(image, ["ITEM SCAN", f"sample {taken}/{samples}, items {len(shown)}"], outlines=shown)
 
+            if high:
+                counts = ", ".join(f"{label} {count}건" for label, count in sorted(high.items()))
+                print(f"[트레이 스캔] 트레이 위 {max_base_z_mm:.0f} mm 보다 높은 곳의 검출은 물품이 아니라 공중(그리퍼 손가락 등)이라 제외: "
+                      f"{counts}", flush=True)
+            if excluded:
+                counts = ", ".join(f"{label} {count}건" for label, count in sorted(excluded.items()))
+                print(f"[트레이 스캔] 그리퍼 손가락 위치의 오검출 제외: {counts}", flush=True)
             stable = [c for c in clusters if c["hits"] >= need]
             unstable = [c for c in clusters if c["hits"] < need]
             if unstable and not stable:

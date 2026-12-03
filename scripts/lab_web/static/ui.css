@@ -120,6 +120,7 @@ svg.mk{width:16px;height:16px;flex:none}
 
 /* ---------- feed ---------- */
 #v-feed{grid-template-columns:auto minmax(0,1fr);gap:24px}
+.stage[data-phase=card_retry] #v-feed{animation-duration:var(--d3)}
 .cam{height:100%;aspect-ratio:3/4;position:relative;overflow:hidden;border-radius:var(--r-panel);background:var(--g0);border:1px solid var(--hair2)}
 .cam .empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;color:var(--t3);font-size:15px;transition:opacity var(--d3) var(--ease)}
 .cam .empty .oval{width:46%;aspect-ratio:3/4;border:1.5px dashed var(--hair2);border-radius:50%}
@@ -137,9 +138,7 @@ svg.mk{width:16px;height:16px;flex:none}
 .facebox[data-f=ok] .tag{color:var(--in)}
 .facebox[data-f=bad] .tag{color:var(--bad)}
 .facebox[data-f=scan] .tag{color:var(--acc)}
-.held{position:absolute;right:20px;bottom:44px;width:128px;transform:rotate(-3deg);transition:transform var(--d3) var(--ease),opacity var(--d3) var(--ease);opacity:0;pointer-events:none}
-.held.show{opacity:1}
-.held:not(.show){transform:translateY(32px) rotate(-3deg)}
+.cam[data-box-kind=card] .facebox{animation:none}
 
 .side{min-width:0;display:flex;flex-direction:column;gap:20px;padding:4px 0 0}
 .msg{font-size:32px;line-height:1.25;font-weight:600;letter-spacing:-.02em}

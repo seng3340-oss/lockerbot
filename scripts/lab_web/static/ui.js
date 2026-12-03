@@ -5,9 +5,10 @@ const IS_ADMIN = location.pathname === "/admin";
 const SUFFIX = IS_ADMIN ? "?admin=1" : "";
 const LABEL = {in: "출근", out: "외출", off: "퇴근", na: "기록 없음"};
 const STATUS = {present: "in", away: "out", off: "off", unknown: "na"};
-const CAMERA_PHASES = ["waking", "face", "intent", "card", "card_pose", "consent"];
+const CAMERA_PHASES = ["waking", "face", "intent", "card", "consent", "card_pose", "card_retry"];
+const BOX_PHASES = ["face", "card", "card_retry"];
 const ROBOT = {starting: "준비 중", idle: "호출 대기", waking: "얼굴 확인", face: "얼굴 확인", intent: "용건 확인", card: "출입증 확인",
-  consent: "출입증 확인", card_pose: "출입증 확인", working: "작업 중", done: "작업 완료", unsupported: "호출 대기", error: "점검 필요"};
+  consent: "출입증 확인", card_pose: "출입증 확인", card_retry: "출입증 재탐지", working: "작업 중", done: "작업 완료", unsupported: "호출 대기", error: "점검 필요"};
 const DRAWER = {idle: "대기", unavailable: "사용 중", opening: "여는 중", viewing: "내부 확인 중", closing: "닫는 중", fault: "점검 필요"};
 const TASK_LABEL = {CHECK_IN: "출근", RETURN: "복귀"};
 
@@ -212,27 +213,24 @@ function showFrame(slot, key, url, imgId, hostId, boxes, onState) {
 function renderFeed(m) {
   const phase = m.phase, person = personOf(m, m.user), name = person ? person.name : "";
   const cardFlow = m.task !== "RETURN";
-  const at = {waking: 1, face: 1, intent: 2, card: 2, consent: 2, card_pose: 2}[phase];
+  const at = {waking: 1, face: 1, intent: 2, card: 2, consent: 2, card_pose: 2, card_retry: 2}[phase];
   steps(["호출", "얼굴 확인", "용건·출입증 확인", "수납"], at);
   if (m.user && sessionFrom === null) sessionFrom = person ? STATUS[person.status] : "na";
 
-  // camera: stays on after the face check; face boxes only exist while the face is being checked
   const cam = $("cam");
+  const drawBoxes = BOX_PHASES.includes(phase);
+  cam.dataset.boxKind = phase === "face" ? "face" : "card";
   const key = m.camera ? String(m.frame) : null;
   const url = m.demoFrame || "/api/frame?frame=" + key;
-  showFrame("tablet", key, url, "shot", "faceHost", phase === "face" ? m.boxes : [], (ok, img) => {
+  showFrame("tablet", key, url, "shot", "faceHost", drawBoxes ? m.boxes : [], (ok, img) => {
     cam.dataset.has = String(ok);
     $("camLive").hidden = !ok;
     $("camInfo").textContent = ok && img ? `로봇 카메라 ${img.naturalWidth}×${img.naturalHeight}` : "로봇 카메라";
   });
-  if (phase !== "face") $("faceHost").replaceChildren();
+  if (!drawBoxes) $("faceHost").replaceChildren();
   $("cam-empty").textContent = phase === "waking" ? "카메라를 켜는 중" : "카메라 영상 연결 중";
   $("camCap").textContent = {waking: "카메라를 켜는 중", face: "얼굴 확인 중", intent: "얼굴 확인 완료", card: "출입증을 기다리는 중",
-    consent: "출입증 확인 완료", card_pose: "출입증을 고정하는 중"}[phase];
-  const held = $("held");
-  const showHeld = person && cardFlow && ["consent", "card_pose"].includes(phase);
-  if (!same("held", [showHeld, name, person && person.photo])) held.replaceChildren(showHeld ? badge(person, {mini: true}) : "");
-  held.classList.toggle("show", Boolean(showHeld));
+    consent: "출입증 확인 완료", card_pose: "출입증을 고정하는 중", card_retry: "출입증을 다시 찾는 중"}[phase];
 
   const msg = {
     waking: ["카메라를 바라봐 주세요", "카메라가 켜지고 있어요"],
@@ -240,7 +238,8 @@ function renderFeed(m) {
     intent: [`${name} 님으로 확인했습니다`, "어떤 일로 오셨는지 말씀해 주세요"],
     card: ["출입증을 보여 주세요", "카메라 쪽으로 카드를 들어 주세요"],
     consent: ["출입증이 일치합니다", "보관해도 될지 ‘네’ 또는 ‘아니요’로 말씀해 주세요"],
-    card_pose: ["출입증을 기울여 주세요", "카드를 로봇 방향으로 기울여 고정하고 손을 빼 주세요"]
+    card_pose: ["출입증을 기울여 주세요", "카드를 로봇 방향으로 기울여 고정하고 손을 빼 주세요"],
+    card_retry: ["출입증을 다시 보여 주세요", "카드가 보이도록 위치를 조금 바꿔 고정해 주세요"]
   }[phase];
   $("msg").textContent = msg[0];
   $("msgSub").textContent = msg[1];
@@ -563,6 +562,7 @@ function render() {
   const m = demo && model.demo && !IS_ADMIN ? demo.apply(model) : model;
   const which = view(m);
   $("stage").dataset.view = which;
+  $("stage").dataset.phase = m.phase;
   $("term").dataset.mode = IS_ADMIN ? "locker" : "flow";
   $("seg").hidden = !IS_ADMIN;
   if (IS_ADMIN && m.demo && !sigs.tray) {

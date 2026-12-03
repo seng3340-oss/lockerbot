@@ -17,7 +17,9 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).with_suffix("")
 NAMES = {"jihwan": "유지환", "seungmuk": "강승묵", "soeun": "이소은", "hojin": "소호진"}
 ON_DUTY = {"CHECK_IN": "present", "RETURN": "present", "GO_OUT": "away", "CHECK_OUT": "off"}
-CAMERA_PHASES = {"waking", "face", "intent", "card", "card_pose", "consent"}
+CARD_BOX_PHASES = {"card", "card_retry"}
+BOX_PHASES = CARD_BOX_PHASES | {"face"}
+CAMERA_PHASES = BOX_PHASES | {"waking", "intent", "card_pose", "consent"}
 FRAME_BYTES = 2560
 LOG_ROWS = 6
 # Item labels written by lab_entry (the vision classes, also items.item_id/name). Unknown labels show as stored.
@@ -92,6 +94,21 @@ class Panel:
     def wants_image(self):
         with self.condition:
             return self.state["phase"] in CAMERA_PHASES or self.state["drawer"] == "viewing"
+
+    @contextmanager
+    def card_search(self):
+        """Show the camera again while a card grasp in progress reacquires its target."""
+        with self.condition:
+            retry = self.state["phase"] == "working" and self.state["step"] == "badge"
+            if retry:
+                self.drop_images()
+                self.update(phase="card_retry")
+        try:
+            yield
+        finally:
+            with self.condition:
+                if retry and self.state["phase"] == "card_retry":
+                    self.update(phase="working")
 
     # ---- SQLite (read only: no writes, only the columns shown on the screens) ----
     @contextmanager
@@ -174,7 +191,7 @@ class Panel:
             image = self.image
         relevant = data["drawer"] == "viewing" if admin else data["phase"] in CAMERA_PHASES
         data["camera"] = relevant and image is not None and time.monotonic() - image[3] < 2
-        data["boxes"] = image[1] if data["camera"] and data["phase"] == "face" and not admin else []
+        data["boxes"] = image[1] if data["camera"] and not admin and image[4] == data["phase"] else []
         data["frame"] = image[2] if data["camera"] else None
         data["demo"] = self.demo
         if admin:
@@ -189,31 +206,40 @@ class Panel:
             data["log"] = record["log"]
         return data
 
-    def publish(self, frame, faces=()):
+    def publish(self, frame, faces=None, *, cards=None):
         import cv2
 
         with self.condition:
-            if self.state["phase"] not in CAMERA_PHASES and self.state["drawer"] != "viewing":
+            phase = self.state["phase"]
+            if phase not in CAMERA_PHASES and self.state["drawer"] != "viewing":
+                return
+            if cards is not None and phase not in CARD_BOX_PHASES:
                 return
         h, w = frame.shape[:2]
         boxes = []
-        for face in faces:
-            x1, y1, x2, y2 = face["bbox"]
-            name = NAMES.get(face["name"], face["name"] if face["name"] in NAMES.values() else "확인 중")
-            boxes.append({"name": name, "known": name != "확인 중", "xyxy": [max(0., min(1., float(v / s)))
-                                                  for v, s in zip((x1, y1, x2, y2), (w, h, w, h))]})
+        if cards is not None:
+            detections = [(card["box"], NAMES.get(card["label"].removesuffix("_card"))) for card in cards]
+            labels = [(box, f"{owner} 출입증" if owner else "출입증", True) for box, owner in detections]
+        else:
+            detections = [(face["bbox"], NAMES.get(face["name"], face["name"] if face["name"] in NAMES.values() else None))
+                          for face in (faces or ())] if phase == "face" else []
+            labels = [(box, name or "확인 중", bool(name)) for box, name in detections]
+        for box, name, known in labels:
+            boxes.append({"name": name, "known": known, "xyxy": [max(0., min(1., float(v / s)))
+                                                                  for v, s in zip(box, (w, h, w, h))]})
         if w > 640:
             frame = cv2.resize(frame, (640, round(h * 640 / w)))
         ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
         if ok:
             with self.condition:
-                if self.state["phase"] not in CAMERA_PHASES and self.state["drawer"] != "viewing":
-                    return  # the phase moved on while encoding: never revive a cleared picture
-                # Give the current inference frame priority so the face box matches its image.
-                if (self.state["phase"] == "face" and not faces and self.image and self.image[1]
+                if self.state["phase"] != phase or (phase not in CAMERA_PHASES and self.state["drawer"] != "viewing"):
+                    return
+                # Give the current inference frame priority so its boxes match its image.
+                if (phase in BOX_PHASES and faces is None and cards is None and self.image and self.image[1]
+                        and self.image[4] == phase
                         and time.monotonic() - self.image[3] < .25):
                     return
-                self.image = (jpeg.tobytes(), boxes, time.monotonic_ns() // 1000, time.monotonic())
+                self.image = (jpeg.tobytes(), boxes, time.monotonic_ns() // 1000, time.monotonic(), phase)
                 self.images.append(self.image)
 
     def enqueue(self, level, action):

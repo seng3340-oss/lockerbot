@@ -882,8 +882,7 @@ class RefinePickTests(unittest.TestCase):
 
     def run_refine(self, detections):
         departure, occ, plan = self.departure(detections)
-        with patch("builtins.print"), patch.object(dep.time, "sleep"), patch.object(lab.time, "sleep"), \
-                patch("lab_model_layout.camera_centered_pose", lambda c, v, cur, fl, cal, d: [c[0], c[1], c[2] + d, *v[3:]]):
+        with patch("builtins.print"), patch.object(dep.time, "sleep"), patch.object(lab.time, "sleep"):
             return departure.refine_pick(1, occ, 0, plan), plan, departure
 
     def test_the_close_look_moves_the_pick_to_where_the_item_scan_sees_it(self):
@@ -891,7 +890,8 @@ class RefinePickTests(unittest.TestCase):
         refined, plan, departure = self.run_refine([seen])
         self.assertAlmostEqual(77., refined["center"][0], delta=1.)
         self.assertAlmostEqual(plan["closing"], refined["closing"], delta=1e-6)  # the grasp axis is kept
-        departure.motion.robot.move_camera_view.assert_called_once()
+        departure.motion.robot.move_camera_view.assert_not_called()  # scanned from the drawer observation pose
+        departure.motion.joint.assert_not_called()
         departure.vision.scan_items.assert_called()
 
     def test_a_far_or_missing_item_is_not_picked(self):

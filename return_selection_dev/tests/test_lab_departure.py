@@ -96,14 +96,32 @@ class GraspRoomTests(unittest.TestCase):
         self.assertAlmostEqual(50., plan["pick"][1], delta=2.)  # middle of the real footprint (40..60)
         self.assertAlmostEqual(80., plan["pick"][0], delta=2.)
 
-    def test_the_pick_depth_matches_the_check_in_grasp_with_the_same_correction(self):
+    def test_the_pick_depth_keeps_clearance_for_a_shallow_item(self):
         occ = occupancy([box(60, 100, 40, 60)], ["car_key"])
         obj = occ.objects[0]
         plan = dep.drawer_pick(record(), obj, TEACHING, -10.)
         top = 10. + obj.height_mm
-        self.assertAlmostEqual(lab.item_grasp_depth(top, 10., -10.), plan["depth"])
+        self.assertAlmostEqual(top - 10. - lab.ITEM_TABLE_CLEARANCE_MM, plan["depth"])
         self.assertAlmostEqual(top - plan["depth"], plan["pick"][2], delta=0.5)  # tool straight down
         self.assertGreaterEqual(plan["pick"][2], 10. + lab.ITEM_TABLE_CLEARANCE_MM - 1e-6)
+
+    def test_the_drawer_pick_descends_an_extra_ten_mm_when_there_is_room(self):
+        outline = box(60, 100, 40, 60)
+        obj = space.DrawerObject("candy_can", outline, height_mm=70., center=outline.mean(axis=0))
+        plan = dep.drawer_pick(record(), obj, TEACHING, -10.)
+        old_depth = lab.item_grasp_depth(plan["top"], plan["bottom"], -10.)
+        self.assertAlmostEqual(old_depth, plan["depth"])
+        self.assertAlmostEqual(plan["pick"][2] - 10., plan["lower_pick"][2])
+
+    def test_camera_floor_height_is_logged_against_the_taught_plane(self):
+        points = floor_points()
+        points[:, 2] -= 3.5
+        observed = space.DrawerObservation(points)
+        occ = space.build_occupancy(record(), observed, unknown_blocks=False)
+        taught, camera, samples = dep.drawer_floor_observation(record(), occ, points)
+        self.assertAlmostEqual(10., taught)
+        self.assertAlmostEqual(6.5, camera)
+        self.assertGreater(samples, 50)
 
     def test_two_items_of_the_same_class_cannot_be_told_apart(self):
         occ = occupancy([box(20, 50, 40, 60), box(100, 130, 40, 60)], ["car_key", "car_key"])
@@ -127,29 +145,62 @@ class PressSlideTests(unittest.TestCase):
         self.slide = space.Slide(0, "car_key", (0., 1.), 20., (80., 13.), (80., 33.))
 
     def test_without_contact_nothing_is_dragged(self):
-        dragged = self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
-        self.assertFalse(dragged)
+        from lab_push_force import SlideRecovered
+
+        stopped = ([80., 13., 30., 0., 180., 0.], 0)
+        self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), stopped]
+        with patch.object(dep.time, "sleep"), self.assertRaisesRegex(SlideRecovered, "접촉"):
+            self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
         self.assertEqual(1, self.activity.guarded.call_count)  # only the descent
+        calls = self.activity.mock_calls
+        lift = call.line([80., 13., 114., 0., 180., 0.], speed=lab.PRESS_SPEED_MM_S)
+        safe = call.joint("서랍 Safe Point", lab.SAFE)
+        reset = call.robot.gripper(str(lab.RG2_IDLE_OPENING))
+        self.assertLess(calls.index(lift), calls.index(safe))
+        self.assertLess(calls.index(safe), calls.index(reset))
         descent = self.activity.guarded.call_args
         self.assertAlmostEqual(34. - lab.PRESS_EXTRA_MM, descent.args[0][2])
         self.assertAlmostEqual(lab.PRESS_FORCE_N, descent.kwargs["monitor"].limit_z)
 
     def test_on_contact_it_drags_in_strokes_at_the_contact_height(self):
         contact = [80., 13., 32.5, 0., 180., 0.]
-        self.activity.guarded.side_effect = [PushForceExceeded("닿음"), None, None]
+        def guard(target, *, speed, monitor):
+            if self.activity.guarded.call_count == 1:
+                monitor.peak_z = 3.5
+                raise PushForceExceeded("닿음")
+        self.activity.guarded.side_effect = guard
         self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0), ([80., 33., 32.5, 0., 180., 0.], 0)]
         with patch("builtins.print"):
-            self.assertTrue(self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.]))
+            self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
         strokes = [c.args[0] for c in self.activity.guarded.call_args_list[1:]]
         self.assertEqual(2, len(strokes))  # 20 mm in 10 mm strokes
         self.assertTrue(all(abs(p[2] - 32.5) < 1e-9 for p in strokes))
         self.assertAlmostEqual(33., strokes[-1][1])
-        self.assertEqual("o", self.activity.robot.gripper.call_args.args[0])  # fingers opened at the end
+        self.assertEqual(str(lab.RG2_IDLE_OPENING), self.activity.robot.gripper.call_args.args[0])
 
     def test_it_never_presses_below_the_floor_guard(self):
-        self.motion.press_slide(record(), self.slide, 14., [0., 180., 0.])  # a 4 mm flat item on a z = 10 floor
+        with self.assertRaisesRegex(RuntimeError, "접촉"):
+            self.motion.press_slide(record(), self.slide, 14., [0., 180., 0.])  # a 4 mm flat item on a z = 10 floor
         lowest = self.activity.guarded.call_args.args[0][2]
         self.assertGreaterEqual(lowest, 10. + lab.PRESS_FLOOR_GUARD_MM - 1e-9)
+
+    def test_a_failed_drag_stroke_aborts_without_a_lift_or_gripper_command(self):
+        contact = [80., 13., 32.5, 0., 180., 0.]
+        self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0)]
+
+        def guard(target, *, speed, monitor):
+            if self.activity.guarded.call_count == 1:
+                monitor.peak_z = 3.5
+                raise PushForceExceeded("닿음")
+            raise PushForceExceeded("옆으로 걸림")
+
+        self.activity.guarded.side_effect = guard
+        self.activity.robot.require_standby.side_effect = RuntimeError("로봇 보호 정지")
+        with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "자동 닫기 보류"):
+            self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
+        self.assertEqual(2, self.activity.guarded.call_count)
+        self.activity.line.assert_not_called()
+        self.activity.robot.gripper.assert_called_once_with("c")
 
 
 # ----------------------------------------------------------------------------- card
@@ -199,7 +250,8 @@ class CardTests(unittest.TestCase):
         from lab_card_geometry import CARD_LONG_MM
         from track_card_v3 import BITE_MM
         self.assertAlmostEqual(CARD_LONG_MM - BITE_MM - 25. - 8., lowest[2])
-        self.assertEqual(str(lab.CARD_RELEASE_OPENING), activity.robot.gripper.call_args.args[0])
+        self.assertEqual([call(str(lab.CARD_RELEASE_OPENING)), call(str(lab.RG2_IDLE_OPENING))],
+                         activity.robot.gripper.call_args_list)
 
 
 # ----------------------------------------------------------------------------- task flow
@@ -257,7 +309,7 @@ class FlowTests(unittest.TestCase):
 
             def return_item(self, level, label):
                 if item_error and label == item_error[0]:
-                    raise dep.ItemMotionError("x", item_error[1])
+                    raise dep.ItemMotionError("x", item_error[1], drawer_safe=len(item_error) == 3)
                 returned.append((level, label))
 
             def return_card(self, user, label):
@@ -314,6 +366,14 @@ class FlowTests(unittest.TestCase):
         self.assertNotIn((2, "lip_balm"), returned)
         self.assertTrue(storage.pending)  # a person must check before the next run
         self.assertNotIn(call(1, False, chain_next=True), motion.drawer.call_args_list)  # drawer left as is
+
+    def test_a_recovered_slide_closes_only_its_drawer_and_keeps_pending(self):
+        storage, motion, returned, error = self.run_flow(
+            "CHECK_OUT", self.ROWS, item_error=("car_key", "UNKNOWN", "drawer_safe"))
+        self.assertIsNotNone(error)
+        self.assertEqual([call(1, True), call(1, False)], motion.drawer.call_args_list)
+        self.assertTrue(storage.pending)
+        self.assertEqual([], storage.attendance)
 
     def test_a_previous_unfinished_run_blocks_a_new_one(self):
         storage = FakeStorage(self.ROWS)
@@ -396,32 +456,36 @@ class ReturnItemTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_item(self, looks):
+    def run_item(self, looks, label="car_key", *, slide_error=None):
         motion = Mock()
         motion.teaching, motion.place_gap_mm = TEACHING, -3.
         motion.pose_reachable = lambda pose: True
         motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
-        motion.guarded_line.side_effect = touch_floor(motion, 5.)
+        motion.guarded_line.side_effect = [PushForceExceeded("바닥에 닿음"), None]
+        motion.press_slide.side_effect = slide_error
+        motion.robot.tcp.return_value = ([80., 50., 5., 0., 180., 0.], 0)
         placed = {}
         motion.lower_to_place.side_effect = lambda target: placed.update(xy=target[:2])
         vision = Mock()
         sequence = iter(looks)
         vision.observe_drawer.side_effect = lambda robot, calibration, floor: next(sequence)
 
-        def scan(robot, calibration):
+        def scan(robot, calibration, *, finger_opening_mm):
+            self.assertEqual(lab.RG2_IDLE_OPENING / 10., finger_opening_mm)
             if "xy" not in placed:
                 return []
-            return [ItemDetection("car_key", (*placed["xy"], 20.), 20., 0., ())]
+            return [ItemDetection(label, (*placed["xy"], 20.), 20., 0., ())]
         vision.scan_items.side_effect = scan
         departure = dep.Departure(motion, vision, np.eye(4), {1: record()}, correction=-10.)
         with patch("builtins.print"), patch.object(dep.time, "sleep"):
-            departure.return_item(1, "car_key")
+            departure.return_item(1, label)
         return motion, vision, placed
 
     def test_an_item_with_room_is_picked_at_its_depth_centre_and_placed_on_the_tray(self):
         motion, vision, placed = self.run_item([observation([box(60, 100, 40, 60)], ["car_key"])])
         motion.press_slide.assert_not_called()
         pick = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
+        self.assertAlmostEqual(pick[2] - 10., motion.guarded_line.call_args.args[0][2])
         self.assertAlmostEqual(80., pick[0], delta=2.)
         self.assertAlmostEqual(50., pick[1], delta=2.)
         self.assertTrue(200. <= placed["xy"][0] <= 500. and -100. <= placed["xy"][1] <= 100.)
@@ -439,12 +503,39 @@ class ReturnItemTests(unittest.TestCase):
         pick = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
         self.assertAlmostEqual(35., pick[1], delta=2.)  # picked where it is after the drag
 
+    def test_candy_can_uses_a_clear_grasp_angle_before_dragging(self):
+        looks = [observation([box(60, 100, 3, 23)], ["candy_can"]),
+                 observation([box(60, 100, 25, 45)], ["candy_can"])]
+        motion, vision, _ = self.run_item(looks, "candy_can")
+        motion.press_slide.assert_not_called()
+        motion.grip_item.assert_called_once_with("candy_can")
+        self.assertEqual(1, vision.observe_drawer.call_count)
+
+    def test_failure_before_dragging_still_requires_the_operator_to_check(self):
+        looks = [observation([box(60, 100, 3, 23)], ["car_key"])]
+        with self.assertRaises(dep.ItemMotionError) as caught:
+            self.run_item(looks, slide_error=RuntimeError("도착 확인 실패"))
+        self.assertEqual("UNKNOWN", caught.exception.outcome)
+
+    def test_extra_descent_retracts_if_it_hits_something(self):
+        motion = Mock()
+        motion.robot.tcp.return_value = ([80., 50., 5., 0., 180., 0.], 0)
+        motion.guarded_line.side_effect = PushForceExceeded("contact")
+        departure = dep.Departure(motion, None, None, {1: record()}, correction=0.)
+        plan = {"pick": [80., 50., 10., 0., 180., 0.],
+                "lower_pick": [80., 50., 0., 0., 180., 0.],
+                "above": [80., 50., 100., 0., 180., 0.]}
+        with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "추가 하강"):
+            departure.lower_for_grasp(plan)
+        self.assertEqual([call(plan["pick"], speed=25.), call(plan["above"])], motion.line.call_args_list)
+
     def test_an_item_not_seen_on_the_tray_afterwards_is_an_unknown_outcome(self):
         motion = Mock()
         motion.teaching, motion.place_gap_mm = TEACHING, -3.
         motion.pose_reachable = lambda pose: True
         motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
-        motion.guarded_line.side_effect = touch_floor(motion, 5.)
+        motion.guarded_line.side_effect = [PushForceExceeded("바닥에 닿음"), None]
+        motion.robot.tcp.return_value = ([80., 50., 5., 0., 180., 0.], 0)
         vision = Mock()
         vision.observe_drawer.return_value = observation([box(60, 100, 40, 60)], ["car_key"])
         vision.scan_items.return_value = []
@@ -479,7 +570,7 @@ class FloorProbeTests(unittest.TestCase):
         self.assertAlmostEqual(10. - dep.FLOOR_PROBE_DOWN_MM, target[2])  # looks that far below the camera estimate
         self.assertAlmostEqual(lab.PRESS_SPEED_MM_S, motion.guarded_line.call_args.kwargs["speed"])
         self.assertAlmostEqual(dep.FLOOR_PROBE_FORCE_N, motion.guarded_line.call_args.kwargs["monitor"].limit_z)
-        self.assertEqual("o", motion.robot.gripper.call_args.args[0])  # fingers open again afterwards
+        self.assertEqual(str(lab.RG2_IDLE_OPENING), motion.robot.gripper.call_args.args[0])
 
     def test_the_probe_spot_is_free_floor_away_from_every_item(self):
         departure, motion, occ = self.departure(5.)
@@ -530,18 +621,21 @@ class FloorProbeTests(unittest.TestCase):
         motion.pose_reachable = lambda pose: True
         motion.soft_grip = False
         motion.robot.tcp.return_value = ([80., 50., 200., 0., 180., 0.], 0)
-        motion.guarded_line.side_effect = touch_floor(motion, 6.)
+        def guard(target, *, speed, monitor):
+            if motion.guarded_line.call_count == 1:
+                touch_floor(motion, 6.)(target, speed=speed, monitor=monitor)
+        motion.guarded_line.side_effect = guard
         placed = {}
         motion.lower_to_place.side_effect = lambda target: placed.update(xy=target[:2])
         vision = Mock()
         vision.observe_drawer.side_effect = lambda *a: observation([box(60, 100, 40, 60)], ["car_key"])
-        vision.scan_items.side_effect = lambda *a: ([ItemDetection("car_key", (*placed["xy"], 20.), 20., 0., ())] if placed else [])
+        vision.scan_items.side_effect = lambda *a, **kw: ([ItemDetection("car_key", (*placed["xy"], 20.), 20., 0., ())] if placed else [])
         departure = dep.Departure(motion, vision, np.eye(4), {1: record()}, correction=-10.)
         with patch("builtins.print"), patch.object(dep.time, "sleep"):
             departure.return_item(1, "car_key")
             first = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
             departure.return_item(1, "car_key")
-        self.assertEqual(1, motion.guarded_line.call_count)  # touched once, reused for the second item
+        self.assertEqual(3, motion.guarded_line.call_count)  # one floor probe, two guarded grasps
         plain = dep.drawer_pick(record(), occupancy([box(60, 100, 40, 60)], ["car_key"]).objects[0], TEACHING, -10.)
         self.assertAlmostEqual(plain["pick"][2] - 6., first[2], delta=0.6)
 
@@ -558,14 +652,15 @@ class FloorOffsetDefaultTests(unittest.TestCase):
         motion.lower_to_place.side_effect = lambda target: placed.update(xy=target[:2])
         vision = Mock()
         vision.observe_drawer.return_value = observation([box(60, 100, 40, 60)], ["car_key"])
-        vision.scan_items.side_effect = lambda *a: ([ItemDetection("car_key", (*placed["xy"], 20.), 20., 0., ())] if placed else [])
+        vision.scan_items.side_effect = lambda *a, **kw: ([ItemDetection("car_key", (*placed["xy"], 20.), 20., 0., ())] if placed else [])
         departure = dep.Departure(motion, vision, np.eye(4), {1: record()}, correction=-10.)
         with patch("builtins.print"), patch.object(dep.time, "sleep"):
             departure.return_item(1, "car_key")
-        motion.guarded_line.assert_not_called()  # no floor touch
+        motion.guarded_line.assert_called_once()  # the guarded grasp, with no separate floor probe
         pick = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
         plain = dep.drawer_pick(record(), occupancy([box(60, 100, 40, 60)], ["car_key"]).objects[0], TEACHING, -10.)
         self.assertAlmostEqual(plain["pick"][2] - 10., pick[2], delta=0.6)
+        self.assertAlmostEqual(pick[2] - 10., motion.guarded_line.call_args.args[0][2])
         self.assertAlmostEqual(10. - 10. + 6., pick[2] - 0., delta=7.)  # about 6 mm above the real floor (z = 0)
 
 
@@ -582,22 +677,24 @@ class PressDescentTests(unittest.TestCase):
         self.motion = motion
         self.slide = space.Slide(0, "car_key", (0., 1.), 20., (80., 13.), (80., 33.))
 
-    def test_the_controller_stopping_the_robot_on_the_item_counts_as_touching_it(self):
+    def test_a_controller_stop_during_descent_never_starts_dragging(self):
         from lab_push_force import MoveStoppedShort
         contact = [80., 13., 4.3, 0., 180., 0.]
         self.activity.guarded.side_effect = [MoveStoppedShort("도착 확인 실패"), None, None]
         self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0),
                                                ([80., 33., 4.3, 0., 180., 0.], 0)]
-        with patch("builtins.print"):
-            self.assertTrue(self.motion.press_slide(record(), self.slide, 20., [0., 180., 0.]))
-        self.assertEqual(3, self.activity.guarded.call_count)  # the descent, then the drag strokes
-        self.assertTrue(self.motion.press_dragging)
+        self.activity.robot.require_standby.side_effect = RuntimeError("로봇 보호 정지")
+        with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "자동 닫기 보류"):
+            self.motion.press_slide(record(), self.slide, 20., [0., 180., 0.])
+        self.activity.guarded.assert_called_once()
+        self.activity.line.assert_not_called()
 
-    def test_stopping_before_any_contact_is_not_a_drag_so_the_item_stays_untouched(self):
+    def test_unexpected_descent_failure_leaves_the_arm_where_it_stopped(self):
         self.activity.guarded.side_effect = RuntimeError("외력 감시 이동이 제시간에 끝나지 않아 정지했습니다.")
+        self.activity.robot.require_standby.side_effect = RuntimeError("로봇 보호 정지")
         with patch("builtins.print"), self.assertRaises(RuntimeError):
             self.motion.press_slide(record(), self.slide, 20., [0., 180., 0.])
-        self.assertFalse(self.motion.press_dragging)
+        self.activity.line.assert_not_called()
 
     def test_guarded_line_reports_a_stop_short_distinctly(self):
         from types import SimpleNamespace

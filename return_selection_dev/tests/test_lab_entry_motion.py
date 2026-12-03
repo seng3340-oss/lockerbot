@@ -282,7 +282,7 @@ class LabEntryMotionTests(unittest.TestCase):
               patch.object(lab, "operator"), patch.object(lab.time, "sleep")):
             self.motion.store_badge(activity.robot, overhead, object(), -10.)
         self.assertEqual([call.taught("card_drop_above"), call.line(release, speed=25.),
-                          call.robot.gripper("o"), call.line(overhead, speed=25.)],
+                          call.robot.gripper(str(lab.RG2_IDLE_OPENING)), call.line(overhead, speed=25.)],
                          activity.mock_calls[-4:])
 
     def _card_robot(self, targets, start=(-50.75, 5.41, 75.59, -2.23, 97.93, -48.84)):

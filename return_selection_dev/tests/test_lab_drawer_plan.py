@@ -235,7 +235,8 @@ class PlannedStoreTests(unittest.TestCase):
         grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
         # 30 mm item + 22 mm margin = 520. Force is first brought to the 20 N contact level (16 x 'd' to the floor,
         # then 8 x 'i' = 20 N), the gripper closes, and only then +10 N more (4 x 'i') for the heavy car key; no full open.
-        self.assertEqual(["520"] + ["d"] * 16 + ["i"] * 8 + ["c"] + ["i"] * 4 + ["520"], grippers)
+        self.assertEqual(["520"] + ["d"] * 16 + ["i"] * 8 + ["c"] + ["i"] * 4
+                         + ["520", str(lab.RG2_IDLE_OPENING)], grippers)
         self.activity.record.assert_called_once_with("car_key", "BELONGING", "drawer:main:level:2")
         slots = [c.args[0] for c in self.activity.line.mock_calls if c.kwargs.get("speed") == lab.PLACE_FINAL_SPEED_MM_S]
         place = slots[-1]
@@ -254,6 +255,8 @@ class PlannedStoreTests(unittest.TestCase):
         calls = self.activity.mock_calls
         release = max(i for i, c in enumerate(calls) if c == call.robot.gripper("520"))
         self.assertLess(calls.index(call.line(*final.args, **final.kwargs)), release)
+        self.assertEqual("line", calls[release + 1][0])
+        self.assertEqual(call.robot.gripper(str(lab.RG2_IDLE_OPENING)), calls[release + 2])
         self.assertEqual(-3., lab.PLACE_GAP_MM)  # 5 mm lower than the former +2 mm
         self.assertEqual(13., space.FINGER_THICKNESS_MM)  # measured on the real fingers
         self.assertEqual(21., space.FINGER_LENGTH_MM)
@@ -263,13 +266,15 @@ class PlannedStoreTests(unittest.TestCase):
         self.run_store([item("lip_balm", width=20.)], {2: free, 1: free})
         grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
         # 20 + 22 = 42 mm -> 420 ; contact 12.5 N = 5 x 'i', final 20 N = 3 more
-        self.assertEqual(["420"] + ["d"] * 16 + ["i"] * 5 + ["c"] + ["i"] * 3 + ["420"], grippers)
+        self.assertEqual(["420"] + ["d"] * 16 + ["i"] * 5 + ["c"] + ["i"] * 3
+                         + ["420", str(lab.RG2_IDLE_OPENING)], grippers)
 
     def test_no_soft_grip_keeps_the_old_full_force_close(self):
         self.motion.soft_grip = False
         free = space.DrawerObservation(floor_points(), [])
         self.run_store([item("car_key")], {2: free, 1: free})
-        self.assertEqual(["520", "c", "520"], [c.args[0] for c in self.activity.robot.gripper.mock_calls])
+        self.assertEqual(["520", "c", "520", str(lab.RG2_IDLE_OPENING)],
+                         [c.args[0] for c in self.activity.robot.gripper.mock_calls])
 
     def test_a_full_preferred_level_sends_the_item_to_the_other_level(self):
         wall = np.array([[x, y, 10. + 40.] for x in np.arange(-5, 205, 1.5) for y in np.arange(-5, 155, 1.5)])

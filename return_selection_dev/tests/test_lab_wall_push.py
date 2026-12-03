@@ -466,7 +466,7 @@ class PushExecutionTests(unittest.TestCase):
         plain = [c.kwargs["speed"] for c in self.activity.line.mock_calls]
         self.assertEqual([30., 30.], plain)  # fast part of the descent, lift
         grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
-        self.assertEqual(["c", "o"], grippers)
+        self.assertEqual(["c", str(lab.RG2_IDLE_OPENING)], grippers)
         calls = self.activity.mock_calls
         self.assertLess(calls.index(call.robot.gripper("c")), calls.index(call.calibrate(unittest.mock.ANY)))
         self.assertLess(calls.index(call.calibrate(unittest.mock.ANY)), min(
@@ -508,7 +508,7 @@ class PushExecutionTests(unittest.TestCase):
         self.motion.execute_push(record(), self.push(40.))
         self.assertEqual(3, self.activity.guarded.call_count)
         self.assertEqual(30., self.activity.line.mock_calls[-1].kwargs["speed"])  # the lift still happened
-        self.assertEqual("o", self.activity.robot.gripper.mock_calls[-1].args[0])
+        self.assertEqual(str(lab.RG2_IDLE_OPENING), self.activity.robot.gripper.mock_calls[-1].args[0])
 
     def test_too_much_external_force_stops_the_push_and_the_gripper_lifts_away(self):
         from lab_push_force import PushForceExceeded
@@ -524,7 +524,7 @@ class PushExecutionTests(unittest.TestCase):
         self.assertIs(False, self.motion.execute_push(record(), self.push(40.)))
         self.activity.guarded.assert_not_called()
         self.assertEqual([], [c for c in self.activity.line.mock_calls])  # never moved down to the item
-        self.assertEqual("o", self.activity.robot.gripper.mock_calls[-1].args[0])
+        self.assertEqual(str(lab.RG2_IDLE_OPENING), self.activity.robot.gripper.mock_calls[-1].args[0])
 
     def test_an_unstable_rest_reading_also_refuses_the_push(self):
         self.activity.calibrate.side_effect = ValueError("정지 상태 외력 값이 불안정합니다")

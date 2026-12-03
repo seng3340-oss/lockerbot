@@ -119,6 +119,23 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(np.all(placement.polygon[:, 0] > 5.) and np.all(placement.polygon[:, 0] < 195.))
         self.assertTrue(np.all(placement.polygon[:, 1] > 5.) and np.all(placement.polygon[:, 1] < 145.))
 
+    def test_drawer_keepout_blocks_the_finger_sweep_even_when_the_item_fits(self):
+        floor = record()
+        floor["work_area"] = {"left_inset_mm": 10., "keepout_rects_base_mm": [[0., 60., 36., 85.]]}
+        obs = space.DrawerObservation(floor_points())
+        unrestricted = space.build_occupancy(record(), obs)
+        restricted = space.build_occupancy(floor, obs)
+        shape = space.ItemShape("key", box(14, 14), 40., 0., 14.)
+
+        def fits_at(occupancy, xy):
+            col, row = occupancy.grid.to_px(xy).astype(int)
+            return (row, col) in space._fits(occupancy, shape, rotation=0.)
+
+        self.assertTrue(fits_at(unrestricted, (64., 70.)))
+        self.assertFalse(fits_at(restricted, (64., 70.)))
+        self.assertTrue(fits_at(restricted, (92., 70.)))
+        self.assertTrue(fits_at(restricted, (64., 110.)))
+
     def test_area_alone_is_not_enough_an_outline_that_cannot_fit_is_refused(self):
         shape = space.ItemShape("long", box(230, 20), 40., 0., 20.)  # area 4600 mm2 < floor 30000 mm2
         placement, reason = space.plan_slot(self.occupancy(), shape)

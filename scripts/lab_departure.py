@@ -4,7 +4,7 @@ Flow (from PR #19, rebuilt on the check-in code):
   * GO_OUT: the user picks belongings to take (yes/no per item). The access card stays in its holder.
   * CHECK_OUT: every stored belonging, then the access card.
   * Per drawer level: open -> look from the taught observation pose -> for each item: find it in the depth outlines,
-    check that the RG2 pads have room; when a wall or a neighbour is in the way, press the item from above and drag it
+    check that the RG2 pads have room, trying other grasp angles for a blocked candy can; if still blocked, press and drag it
     toward the middle (force watched), look again -> pick -> place on the tray (planned free spot, slow descent with
     floor contact) -> scan the tray to confirm -> record. Close the drawer (straight to the next level when needed).
   * CHECK_OUT card: card holder observation pose -> the check-in card vision (v5 grasp point and card axes) finds the
@@ -26,6 +26,8 @@ from uuid import uuid4
 import numpy as np
 
 MAX_SLIDES_PER_ITEM = 2
+CANDY_GRASP_STEP_DEG = 5
+DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
 TRAY_CONFIRM_MM = 30.  # a scanned item this close to where it was placed confirms the placement
 CARD_TAUGHT_TOLERANCE_MM = 25.  # the vision grasp point must be this close (XY) to the taught card_pick pose
 DRAWER_FLOOR_OFFSET_MM = -10.  # the camera reads the drawer floor ~10 mm too high (check-in's placement drops from ~10 mm up):
@@ -42,9 +44,10 @@ CARD_FALL_MM = 90.  # a released card tips over: keep this much tray room on bot
 class ItemMotionError(RuntimeError):
     """One item could not be returned. outcome: FAILED_UNCHANGED (not touched) or UNKNOWN (may have moved)."""
 
-    def __init__(self, message, outcome):
+    def __init__(self, message, outcome, *, drawer_safe=False):
         super().__init__(message)
         self.outcome = outcome
+        self.drawer_safe = drawer_safe
 
 
 def now():
@@ -93,7 +96,7 @@ def requested_items(intent, task, stored):
 
 
 # ----------------------------------------------------------------------------- pure planning helpers
-def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.):
+def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0., closing_deg=None):
     """Pick data for a drawer object from its depth outline: centre XY, top Z, RG2 opening and angles.
 
     floor_offset: touched floor height minus the camera's floor plane (mm, usually negative: the camera reads the
@@ -102,11 +105,22 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.
     import lab_drawer_space as space
     import lab_entry as lab
 
-    width, axis, period = space.object_grasp(obj, label)
+    center = np.asarray(obj.center, dtype=float)
+    outline = np.asarray(obj.polygon, dtype=float)
+    if closing_deg is None:
+        width, axis, period = space.object_grasp(obj, label)
+    else:
+        axis, period = closing_deg, 180.
+        radians = math.radians(axis)
+        direction = np.array([math.cos(radians), math.sin(radians)])
+        projected = (outline - center) @ direction
+        low, high = projected.min(), projected.max()
+        width = high - low
+        center = center + ((low + high) / 2.) * direction
     if not math.isfinite(width) or not 0. < width <= lab.RG2_MAX_OPENING_MM - lab.ITEM_OPENING_MARGIN_MM:
         raise ItemMotionError(f"{obj.label}: 깊이 윤곽의 파지 폭 {width:.0f} mm 가 RG2 범위에 맞지 않습니다.", "FAILED_UNCHANGED")
     a, b, c = space.floor_plane(floor)
-    cx, cy = (float(v) for v in obj.center)
+    cx, cy = (float(v) for v in center)
     plane = a * cx + b * cy + c
     bottom = plane + floor_offset  # the real floor (the camera reads it too high)
     top = plane + float(obj.height_mm)  # the item's top as the depth camera measured it: contact tests agree within 2 mm
@@ -114,17 +128,41 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.
     angles = lab.item_grasp_angles(axis, teaching["tray_pick_axis"]["tcp"][3:], period)
     depth = lab.item_grasp_depth(top, bottom, correction)
     pick = lab.tcp_for_contact([cx, cy, top], angles, -depth)
+    lower_pick = lab.tcp_for_contact([cx, cy, top], angles, -depth - DRAWER_EXTRA_GRASP_DEPTH_MM)
     x_axis = _tool_x(angles)
     return {"label": obj.label, "width": width, "opening": opening, "angles": angles, "pick": pick,
             "above": [pick[0], pick[1], top + 80., *pick[3:]], "top": top, "bottom": bottom, "depth": depth,
             "hold_offset": pick[2] - bottom, "closing": math.degrees(math.atan2(x_axis[1], x_axis[0])),
-            "outline": np.asarray(obj.polygon, dtype=float) - [cx, cy]}
+            "lower_pick": lower_pick, "center": (cx, cy), "outline": outline - center}
 
 
 def _tool_x(angles):
     from scipy.spatial.transform import Rotation
 
     return Rotation.from_euler("ZYZ", angles, degrees=True).apply([1., 0., 0.])
+
+
+def drawer_floor_observation(floor, occupancy, points):
+    """Camera floor Z at the drawer centre, estimated from visible points away from walls and items."""
+    import cv2
+    import lab_drawer_space as space
+
+    grid = occupancy.grid
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    cols, rows = np.rint(grid.to_px(points[:, :2])).astype(int).T
+    inside = (cols >= 0) & (cols < grid.width) & (rows >= 0) & (rows < grid.height)
+    interior = cv2.erode(occupancy.quad, space._disc(15.)) > 0
+    near_items = cv2.dilate(occupancy.occupied.astype(np.uint8), space._disc(10.)) > 0
+    usable = (interior & ~near_items)[rows[inside], cols[inside]]
+    x, y, z = points[inside][usable].T
+    a, b, c = space.floor_plane(floor)
+    cx, cy = space.drawer_center_mm(occupancy)
+    taught_z = a * cx + b * cy + c
+    residuals = z - (a * x + b * y + c)
+    residuals = residuals[np.abs(residuals) <= 40.]
+    if len(residuals) < 50:
+        return taught_z, None, len(residuals)
+    return taught_z, taught_z + float(np.median(residuals)), len(residuals)
 
 
 def find_object(occupancy, label):
@@ -180,6 +218,12 @@ class Departure:
         observation = self.vision.observe_drawer(self.motion.robot, self.calibration, floor)
         occupancy = space.build_occupancy(floor, observation, unknown_blocks=False)
         print(f"[반환 관측] {level}층: {occupancy.detail}", flush=True)
+        taught_z, camera_z, samples = drawer_floor_observation(floor, occupancy, observation.points)
+        camera = ("유효 표본 부족" if camera_z is None else
+                  f"Z {camera_z:.1f} mm (교시값 대비 {camera_z - taught_z:+.1f} mm)")
+        print(f"[서랍 바닥 관측] {level}층 중앙 · 교시 Z {taught_z:.1f} mm · 카메라 {camera} · "
+              f"표본 {samples}개 · 고정 보정 {DRAWER_FLOOR_OFFSET_MM:+.1f} mm 적용 시 "
+              f"Z {taught_z + DRAWER_FLOOR_OFFSET_MM:.1f} mm", flush=True)
         self.motion.save_occupancy_image(level, floor, occupancy, tag="return")
         self.motion.save_observation(level, observation)
         if not occupancy.trusted:
@@ -222,7 +266,7 @@ class Departure:
         print(f"[바닥 확인] ({xy[0]:.0f}, {xy[1]:.0f}) 에서 닫은 손끝으로 서랍 바닥을 가볍게 짚어 높이를 잽니다"
               f"(카메라 추정 Z {z:.1f} mm).", flush=True)
         if m.soft_grip:
-            m.robot.gripper("o")
+            m.robot.gripper(str(lab.RG2_IDLE_OPENING))
             m.set_grip_force(lab.PUSH_GRIP_FORCE_N)
         m.robot.gripper("c")
         time.sleep(1.)
@@ -236,7 +280,7 @@ class Departure:
             touched = float(m.robot.tcp()[0][2])
         current = m.robot.tcp()[0]
         m.line([*current[:2], z + FLOOR_PROBE_ABOVE_MM, *current[3:]], speed=30.)
-        m.robot.gripper("o")
+        m.robot.gripper(str(lab.RG2_IDLE_OPENING))
         if touched is None:
             raise ItemMotionError(f"{level}층 서랍 바닥을 카메라 추정보다 {FLOOR_PROBE_DOWN_MM:g} mm 아래까지 내려가도 짚지 못했습니다.",
                                   "FAILED_UNCHANGED")
@@ -252,18 +296,41 @@ class Departure:
 
     def prepare_tray(self):
         """Tray occupancy from one scan (items already lying there are avoided); later placements are added to it."""
+        from lab_entry import RG2_IDLE_OPENING
+
         if self.tray is None:
             self.motion.taught("tray_scan")
-            detections = self.vision.scan_items(self.motion.robot, self.calibration)
+            detections = self.vision.scan_items(self.motion.robot, self.calibration,
+                                                finger_opening_mm=RG2_IDLE_OPENING / 10.)
             self.tray = tray_occupancy(self.motion.teaching, detections)
             print(f"[반환 트레이] 이미 놓인 물품 {len(detections)}개를 피해 자리를 잡습니다.", flush=True)
         return self.tray
 
     # ------------------------------------------------------------------ belongings
+    def alternate_candy_grasp(self, level, occupancy, index, closing_deg):
+        """Find the closest clear, reachable closing axis for a candy can."""
+        import lab_drawer_space as space
+
+        obj = occupancy.objects[index]
+        axes = sorted(range(0, 180, CANDY_GRASP_STEP_DEG),
+                      key=lambda axis: abs(math.remainder(axis - closing_deg, 180.)))
+        for axis in axes:
+            try:
+                plan = drawer_pick(self.floors[level], obj, self.motion.teaching, self.correction,
+                                   floor_offset=self.floor_offset[level], closing_deg=axis)
+            except ItemMotionError:
+                continue  # projected width plus opening margin exceeds the gripper range
+            if space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"],
+                                     plan["width"], center=plan["center"]) is None and all(
+                    self.motion.pose_reachable(plan[key]) for key in ("pick", "lower_pick", "above")):
+                return plan
+        return None
+
     def return_item(self, level, label):
         """Drawer -> tray for one belonging. Raises ItemMotionError with the right outcome."""
         import lab_drawer_space as space
         import lab_entry as lab
+        from lab_push_force import SlideRecovered
 
         m, floor, touched = self.motion, self.floors[level], False
         try:
@@ -281,6 +348,13 @@ class Departure:
                 reason = space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
                 if reason is None:
                     break
+                if label == "candy_can":
+                    alternate = self.alternate_candy_grasp(level, occupancy, index, plan["closing"])
+                    if alternate is not None:
+                        print(f"[반환] {label}: {reason} → 집기 각도 {plan['closing'] % 180.:.1f}°에서 "
+                              f"{alternate['closing'] % 180.:.1f}°로 변경합니다.", flush=True)
+                        plan = alternate
+                        break
                 if attempt == MAX_SLIDES_PER_ITEM:
                     raise RuntimeError(f"{label}: {MAX_SLIDES_PER_ITEM}번 끌어도 손가락 자리가 없습니다: {reason}")
                 slide, why = space.plan_center_slide(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
@@ -290,8 +364,11 @@ class Departure:
                 vertical = [math.remainder(plan["closing"] - 180., 360.), 180., 0.]
                 try:
                     m.press_slide(floor, slide, plan["top"], vertical, floor_offset=self.floor_offset[level])
-                finally:  # only a drag can have moved the item; stopping while still coming down leaves it as it was
-                    touched = touched or getattr(m, "press_dragging", False) is True
+                except SlideRecovered as error:
+                    raise ItemMotionError(f"누르고 끌기 중단: {error}", "UNKNOWN", drawer_safe=True) from error
+                except Exception as error:
+                    raise ItemMotionError(f"누르고 끌기 중단: {error}", "UNKNOWN") from error
+                touched = True
             tray, tray_z = self.prepare_tray()
             shape = space.ItemShape(label, plan["outline"], plan["opening"] / 10., plan["closing"], plan["width"])
 
@@ -305,16 +382,17 @@ class Departure:
                 raise RuntimeError(f"{label}: 트레이에 놓을 자리가 없습니다: {why}")
             place = place_pose(placement)
             hover = [*place[:2], place[2] + lab.PLACE_ABOVE_MM, *place[3:]]
-            if not all(m.pose_reachable(p) for p in (plan["pick"], plan["above"])):
+            if not all(m.pose_reachable(plan[key]) for key in ("pick", "lower_pick", "above")):
                 raise RuntimeError(f"{label}: 서랍 안 집기 자세에 도달할 수 없습니다.")
             print(f"[반환 집기] {label} · 중심 ({plan['pick'][0]:.0f}, {plan['pick'][1]:.0f}) · 윗면 Z {plan['top']:.1f} mm · "
-                  f"깊이 {plan['depth']:.1f} mm · 목표 Z {plan['pick'][2]:.1f} mm · 벌림 {plan['opening'] / 10.:.1f} mm", flush=True)
+                  f"기존 목표 Z {plan['pick'][2]:.1f} mm → 목표 Z {plan['lower_pick'][2]:.1f} mm · "
+                  f"파지 위치의 계산 바닥 Z {plan['bottom']:.1f} mm · 벌림 {plan['opening'] / 10.:.1f} mm", flush=True)
             # the plan comes from the observation just taken at the drawer observation pose: go straight down from there
             m.robot.move_camera_view(m.robot.tcp()[0], plan["above"])
             m.open_for_item(plan["opening"], label)
             time.sleep(1.)
             touched = True
-            m.line(plan["pick"], speed=25.)
+            self.lower_for_grasp(plan)
             m.grip_item(label)
             m.line(plan["above"])
             m.joint("서랍 Safe Point", lab.SAFE)
@@ -326,17 +404,37 @@ class Departure:
             m.robot.gripper(str(plan["opening"]))
             time.sleep(lab.PLACE_SETTLE_SECONDS)
             m.line(hover)
+            m.robot.gripper(str(lab.RG2_IDLE_OPENING))
             m.taught("tray_scan")
-            seen = [d for d in self.vision.scan_items(m.robot, self.calibration)
+            seen = [d for d in self.vision.scan_items(m.robot, self.calibration, finger_opening_mm=lab.RG2_IDLE_OPENING / 10.)
                     if d.label == label and math.dist(d.xyz[:2], place[:2]) <= TRAY_CONFIRM_MM]
             if len(seen) != 1:
                 raise RuntimeError(f"{label}: 트레이에 놓은 물품을 다시 확인하지 못했습니다.")
             tray.add_item(placement.polygon, label, plan["top"] - plan["bottom"])
             print(f"[반환] {label} 을(를) 트레이에 놓았습니다.", flush=True)
-        except ItemMotionError:
+        except ItemMotionError as error:
+            if touched and error.outcome == "FAILED_UNCHANGED":
+                raise ItemMotionError(str(error), "UNKNOWN") from error
             raise
         except Exception as error:
             raise ItemMotionError(str(error), "UNKNOWN" if touched else "FAILED_UNCHANGED") from error
+
+    def lower_for_grasp(self, plan):
+        from lab_entry import PRESS_SPEED_MM_S
+        from lab_push_force import ForceMonitor, MoveStoppedShort, PushForceExceeded
+
+        motion = self.motion
+        monitor = ForceMonitor(FLOOR_PROBE_FORCE_N / 0.7)
+        motion.calibrate_force(monitor)
+        motion.line(plan["pick"], speed=25.)
+        try:
+            motion.guarded_line(plan["lower_pick"], speed=PRESS_SPEED_MM_S, monitor=monitor)
+        except (PushForceExceeded, MoveStoppedShort) as error:
+            current, _ = motion.robot.tcp()
+            print(f"[반환 집기 중단] 추가 하강 중 Z {current[2]:.1f} mm에서 정지 "
+                  f"(목표 Z {plan['lower_pick'][2]:.1f} mm · 수직 외력 {monitor.peak_z:.1f} N).", flush=True)
+            motion.line(plan["above"])
+            raise RuntimeError("추가 하강 중 접촉하거나 목표 전에 정지했습니다.") from error
 
     # ------------------------------------------------------------------ access card
     def return_card(self, user, label):
@@ -430,7 +528,7 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
     levels = sorted(grouped)
     for position, level in enumerate(levels):
         motion.drawer(level, True)
-        stop = False
+        stopped = None
         for item, label in grouped[level]:
             try:
                 departure.return_item(level, label)
@@ -440,10 +538,12 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
                 record(item, error, "tray:1")
                 failures.append(label)
                 if error.outcome == "UNKNOWN":
-                    stop = True  # the item (or the gripper) is in an unknown state: do not go on
+                    stopped = error
                     break
-        if stop:
+        if stopped is not None:
             storage.set_departure_pending(task_id, session.user_id, f"{level}층 반환 중 위치 미확정: 실물 확인 필요")
+            if stopped.drawer_safe:
+                motion.drawer(level, False)
             dialog.say("물품을 옮기다 문제가 생겼어요. 서랍과 트레이를 확인해 주세요.")
             raise RuntimeError(f"{level}층 반환 중 물품 위치를 확인할 수 없습니다: {failures[-1]}")
         motion.drawer(level, False, chain_next=position < len(levels) - 1)

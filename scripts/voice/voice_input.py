@@ -1,4 +1,5 @@
 """Wake-word detection and streaming Korean transcription."""
+import os
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +9,9 @@ from openwakeword.model import Model
 ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = ROOT.parents[1]
 # The Korean streaming ASR model is downloaded by `bash scripts/lockerbot.sh setup` (too large for git).
-ASR_MODEL = PROJECT_ROOT / "models/sherpa-onnx-streaming-zipformer-korean-2024-06-16"
+# The lockerbot-lab Docker image ships it elsewhere and points LOCKERBOT_ASR_MODEL at it.
+ASR_MODEL = Path(os.environ.get("LOCKERBOT_ASR_MODEL")
+                 or PROJECT_ROOT / "models/sherpa-onnx-streaming-zipformer-korean-2024-06-16")
 WAKE_MODEL = ROOT / "hello_rokey_8332_32.tflite"
 TABLET_WAKE_THRESHOLD = 0.20
 FRAME_BYTES = 2560

@@ -1,0 +1,13 @@
+# Build context for docker/lab/Dockerfile: only what the image needs.
+# Everything else (code, .env with API keys, face DB, models, logs, .venv) is mounted at run time, never baked in.
+*
+!scripts/requirements-lab.txt
+!docker/lab/entrypoint.sh
+!ws_dsr/src
+ws_dsr/src/**/build
+ws_dsr/src/**/install
+ws_dsr/src/**/log
+ws_dsr/src/**/__pycache__
+ws_dsr/src/**/.git
+**/.env
+**/.env.*

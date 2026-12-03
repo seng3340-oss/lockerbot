@@ -11,6 +11,9 @@
 #   - 이미지에 없는 것(Poco/pcre 공유 라이브러리, rviz2)은 호스트 라이브러리 읽기 전용 마운트와
 #     컨테이너 안 임시 대체 실행 파일로 메운다(이미지 변경 없음).
 #
+# lockerbot-lab 이미지(docker/lab) 안에서 부르면(LOCKERBOT_CONTAINER=1) 새 컨테이너를 띄우지 않고 같은 브링업을
+# 이 컨테이너의 프로세스로 실행한다. 이미지에 드라이버 빌드·Poco·pcre·rviz2 가 들어 있어 호스트 마운트가 필요 없다.
+#
 # 실물 로봇 IP 는 반드시 명시한다(--robot-host). --check 는 장비에 접속하지 않고 이동 명령도 보내지 않는다.
 set -eo pipefail
 
@@ -108,6 +111,8 @@ ok() { printf '  [OK] %s\n' "$*"; }
 warn() { printf '  [주의] %s\n' "$*"; }
 bad() { printf '  [실패] %s\n' "$*"; failures=$((failures + 1)); }
 
+in_container=0; [[ "${LOCKERBOT_CONTAINER:-}" == "1" ]] && in_container=1
+if (( ! in_container )); then
 command -v docker >/dev/null 2>&1 || die "docker 명령을 찾을 수 없습니다."
 docker info >/dev/null 2>&1 || die "docker 데몬에 접근할 수 없습니다(권한 또는 서비스 상태 확인)."
 docker image inspect "$image" >/dev/null 2>&1 || die "로컬에 이미지가 없습니다: $image  → bash scripts/lockerbot.sh setup (또는 docker pull $image)"
@@ -138,6 +143,7 @@ for soname in libPocoFoundation.so.80 libPocoNet.so.80 libpcre.so.3; do
     fi
 done
 (( ${#hostlib_missing[@]} == 0 )) || die "호스트에서 필요한 라이브러리를 찾지 못했습니다: ${hostlib_missing[*]} (sudo apt install libpoco-dev libpcre3)"
+fi   # (( ! in_container ))
 
 # 컨테이너 안 실행 스크립트(실행/점검 공통). 인자: MODE SETUP ROBOT_HOST ROBOT_PORT [launch 추가 인자...]
 read -r -d '' container_script <<'CONTAINER' || true
@@ -239,6 +245,32 @@ echo
 if [ "$fail" -eq 0 ]; then echo "컨테이너 점검 통과"; else echo "컨테이너 점검 실패 항목: $fail"; fi
 exit "$fail"
 CONTAINER
+
+# ---------------------------------------------------------------- lockerbot-lab 컨테이너 안: 프로세스로 실행
+if (( in_container )); then
+    [[ -f "$compat_file" ]] || die "호환 모듈이 없습니다: $compat_file"
+    overlay_setup="${LOCKERBOT_DSR_WS:-/opt/lockerbot/ws_dsr}/install/local_setup.bash"
+    [[ -f "$overlay_setup" ]] || die "이미지에 드라이버 빌드가 없습니다: $overlay_setup (이미지를 다시 빌드하세요)"
+    cp "$compat_file" /opt/lockerbot_compat/sitecustomize.py
+    cp "$compat_file" /opt/lockerbot_compat/lab_modbus_compat.py
+    export ROS_DOMAIN_ID="$domain_id" RMW_IMPLEMENTATION="$rmw" PYTHONUNBUFFERED=1
+    export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}"
+    unset ROS_LOCALHOST_ONLY ROS_STATIC_PEERS ROS_SUPER_CLIENT ROS_DISCOVERY_SERVER
+    [[ -n "$discovery_server" ]] && export ROS_DISCOVERY_SERVER="$discovery_server"
+    container_mode="run"; [[ "$mode" == "run" ]] || container_mode="check"
+    if [[ "$mode" == "print" ]]; then
+        echo "bash -c <container_script> lockerbot-lab $container_mode $overlay_setup ${robot_host:-0.0.0.0} $robot_port ${launch_extra[*]}"
+        exit 0
+    fi
+    if [[ "$mode" == "run" ]]; then
+        export ROS_LOG_DIR="$project_root/log/lab_driver"; mkdir -p "$ROS_LOG_DIR"
+    else
+        export ROS_LOG_DIR=/tmp/lockerbot_ros_log
+        note "== Lockerbot 실험실 드라이버 점검 (컨테이너 안, 장비 접속·이동 없음) =="
+    fi
+    exec bash -c "$container_script" lockerbot-lab "$container_mode" "$overlay_setup" "${robot_host:-0.0.0.0}" \
+        "$robot_port" "${launch_extra[@]}"
+fi
 
 # ---------------------------------------------------------------- docker 인자
 tty_args=(-i)

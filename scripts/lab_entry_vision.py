@@ -938,6 +938,21 @@ class LabVision:
                     seen_on_floor = self._mask_footprint(mask, intr, np.array([0., 0., floor_z]), flange, calibration)
                     if seen_on_floor is not None and len(seen_on_floor) >= 3:
                         place = np.asarray(seen_on_floor, dtype=float)[:, :2].mean(axis=0)
+                if place is None:  # one ray through the mask's centre pixel, down to the drawer floor height
+                    rows_, cols_ = np.nonzero(mask)
+                    if len(rows_):
+                        u0, v0 = float(cols_.mean()), float(rows_.mean())
+                        ray = np.array([[(u0 - intr.cx) / intr.fx * z, (v0 - intr.cy) / intr.fy * z, z] for z in (100., 1000.)])
+                        near, far = np.asarray(transform(ray, flange, calibration), dtype=float).reshape(-1, 3)
+                        if abs(far[2] - near[2]) > 1e-6:
+                            t = (floor_z - near[2]) / (far[2] - near[2])
+                            if t > 0.:
+                                place = (near + t * (far - near))[:2]
+                if place is None:
+                    shown.append((mask, f"{item['label']} {item['conf']:.2f} (위치 불명, 무시)"))
+                    print(f"[서랍 관측] {item['label']} {item['conf']:.2f}: 위치를 알 수 없어(깊이·바닥 투영 모두 실패) 서랍 물품으로 "
+                          "세지 않습니다.", flush=True)
+                    continue
                 if place is not None:
                     outside = -float(cv2.pointPolygonTest(contour, (float(place[0]), float(place[1])), True))
                     if outside > DRAWER_DETECT_MARGIN_MM:

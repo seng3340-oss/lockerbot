@@ -452,11 +452,24 @@ class ObserveDrawerTests(unittest.TestCase):
         mask[200:260, 380:460] = 255
         depth[mask > 0] = 0
         vision, predict = self.make(depth, mask, None)
+        # camera 100 mm above the floor looking down, so the centre ray meets the floor inside the drawer square
+        vision._tracker.transform_points = lambda p, f, c: np.asarray(p, float) * [0.1, 0.1, -0.1] + [0., 0., 100.]
         with predict:
             observation = vision.observe_drawer(Mock(), np.eye(4), {"corners_base_mm": [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0]]})
         self.assertEqual(1, observation.unprojected)
 
     floor = {"corners_base_mm": [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0]]}
+
+    def test_a_detection_that_cannot_be_located_at_all_is_ignored(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        mask = np.zeros((480, 848), np.uint8)
+        mask[0:40, 0:60] = 255
+        depth[mask > 0] = 0  # no depth, no footprint, and its ray never reaches the floor (looking up)
+        vision, predict = self.make(depth, mask, None)
+        with predict, patch("builtins.print") as printed:
+            observation = vision.observe_drawer(Mock(), np.eye(4), self.floor)
+        self.assertEqual(0, observation.unprojected)
+        self.assertTrue(any("위치를 알 수 없어" in str(c) for c in printed.call_args_list))
 
     def test_a_detection_far_outside_the_drawer_square_is_ignored(self):
         depth = np.full((480, 848), 300, np.uint16)

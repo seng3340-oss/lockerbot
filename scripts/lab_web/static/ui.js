@@ -490,7 +490,12 @@ $("microphone").onclick = async () => {
   let stream, context;
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("태블릿 마이크는 신뢰된 HTTPS 주소에서 사용할 수 있어요.");
-    stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true}});
+    stream = await navigator.mediaDevices.getUserMedia({audio: {
+      channelCount: 1,
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    }});
     context = new AudioContext({sampleRate: 16000});
     await context.resume();
     if (context.sampleRate !== 16000) throw new Error("이 브라우저에서 16 kHz 마이크 처리를 시작할 수 없어요.");

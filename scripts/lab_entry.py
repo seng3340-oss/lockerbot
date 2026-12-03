@@ -1381,7 +1381,7 @@ class LabMotion:
         except PushForceExceeded:
             print(f"[놓기] 바닥에 닿아 그 자리에서 놓습니다(수직 외력 {monitor.peak_z:.1f} N).", flush=True)
 
-    def press_slide(self, floor, slide, top_z, angles):
+    def press_slide(self, floor, slide, top_z, angles, floor_offset=0.):
         """Take room for the fingers: press the item's top with the closed, vertical gripper and drag it toward the
         middle of the drawer (it slides with the fingertips by friction).
 
@@ -1396,7 +1396,7 @@ class LabMotion:
 
         a, b, c = space.floor_plane(floor)
         sx, sy = slide.start_xy
-        floor_z = a * sx + b * sy + c
+        floor_z = a * sx + b * sy + c + floor_offset
         bottom = max(top_z - PRESS_EXTRA_MM, floor_z + PRESS_FLOOR_GUARD_MM)
         if bottom >= top_z:
             raise RuntimeError(f"{slide.label}: 물품이 너무 낮아 위에서 누를 수 없습니다.")

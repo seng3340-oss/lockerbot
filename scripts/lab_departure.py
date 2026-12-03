@@ -27,6 +27,7 @@ import numpy as np
 
 MAX_SLIDES_PER_ITEM = 2
 CANDY_GRASP_STEP_DEG = 5
+GRASP_FLOOR_LIFT_MM = 1.  # fingertips that touched the floor during the extra descent rise this much before gripping
 ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the item is at most this much wider across it
 GRASP_LATERAL_SHIFT_MM = 0.  # constant shift of the pick point along the closing direction (tool +X), for a measured offset
 DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
@@ -452,12 +453,13 @@ class Departure:
         motion.line(plan["pick"], speed=25.)
         try:
             motion.guarded_line(plan["lower_pick"], speed=PRESS_SPEED_MM_S, monitor=monitor)
-        except (PushForceExceeded, MoveStoppedShort) as error:
+        except (PushForceExceeded, MoveStoppedShort):
+            # The fingers already passed the normal pick depth beside the item: a touch now is the floor (it is higher
+            # here than the fixed offset assumed). Like check-in, grip where it touched, just lifted off the floor.
             current, _ = motion.robot.tcp()
-            print(f"[반환 집기 중단] 추가 하강 중 Z {current[2]:.1f} mm에서 정지 "
-                  f"(목표 Z {plan['lower_pick'][2]:.1f} mm · 수직 외력 {monitor.peak_z:.1f} N).", flush=True)
-            motion.line(plan["above"])
-            raise RuntimeError("추가 하강 중 접촉하거나 목표 전에 정지했습니다.") from error
+            print(f"[반환 집기] 추가 하강 중 Z {current[2]:.1f} mm에서 바닥에 닿아(수직 외력 {monitor.peak_z:.1f} N, "
+                  f"목표 Z {plan['lower_pick'][2]:.1f} mm) {GRASP_FLOOR_LIFT_MM:g} mm 올려 그 높이에서 집습니다.", flush=True)
+            motion.line([*current[:2], current[2] + GRASP_FLOOR_LIFT_MM, *current[3:]], speed=PRESS_SPEED_MM_S)
 
     # ------------------------------------------------------------------ access card
     def return_card(self, user, label):

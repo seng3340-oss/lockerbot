@@ -82,6 +82,14 @@ class GraspRoomTests(unittest.TestCase):
         shorter = occ.moved(0, np.asarray(slide.direction) * (slide.distance_mm - space.SLIDE_STEP_MM))
         self.assertIsNotNone(space.grasp_clearance(shorter, 0, width + 22., axis, width))  # not farther than needed
 
+    def test_an_item_touching_the_wall_can_still_be_dragged_away_from_it(self):
+        occ = occupancy([box(60, 100, 0, 20)], ["lip_balm"])  # flat against the y = 0 wall (lip balm case)
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        self.assertIsNotNone(space.grasp_clearance(occ, 0, width + 22., axis, width))
+        slide, why = space.plan_center_slide(occ, 0, width + 22., axis, width)
+        self.assertIsNotNone(slide, why)
+        self.assertGreater(slide.direction[1], 0.)
+
     def test_a_drag_that_would_hit_a_neighbour_is_not_planned(self):
         occ = occupancy([box(60, 100, 3, 23), box(50, 110, 30, 97)], ["car_key", "ear_phone_case"])
         width, axis, _ = space.object_grasp(occ.objects[0])
@@ -518,7 +526,7 @@ class ReturnItemTests(unittest.TestCase):
             self.run_item(looks, slide_error=RuntimeError("도착 확인 실패"))
         self.assertEqual("UNKNOWN", caught.exception.outcome)
 
-    def test_extra_descent_retracts_if_it_hits_something(self):
+    def test_extra_descent_grips_where_the_fingertips_touch_the_floor(self):
         motion = Mock()
         motion.robot.tcp.return_value = ([80., 50., 5., 0., 180., 0.], 0)
         motion.guarded_line.side_effect = PushForceExceeded("contact")
@@ -526,9 +534,10 @@ class ReturnItemTests(unittest.TestCase):
         plan = {"pick": [80., 50., 10., 0., 180., 0.],
                 "lower_pick": [80., 50., 0., 0., 180., 0.],
                 "above": [80., 50., 100., 0., 180., 0.]}
-        with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "추가 하강"):
-            departure.lower_for_grasp(plan)
-        self.assertEqual([call(plan["pick"], speed=25.), call(plan["above"])], motion.line.call_args_list)
+        with patch("builtins.print"):
+            departure.lower_for_grasp(plan)  # no error: the gripper closes there
+        self.assertEqual([call(plan["pick"], speed=25.), call([80., 50., 5. + dep.GRASP_FLOOR_LIFT_MM, 0., 180., 0.], speed=5)],
+                         motion.line.call_args_list)
 
     def test_an_item_not_seen_on_the_tray_afterwards_is_an_unknown_outcome(self):
         motion = Mock()

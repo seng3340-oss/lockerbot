@@ -913,12 +913,15 @@ def plan_center_slide(occupancy, index, opening_mm, closing_deg, width_mm):
             directions.append(unit)
     others = others_mask(occupancy, index)
     blocked = _blocked_by_walls(occupancy, SLIDE_CLEARANCE_MM) | (cv2.dilate(others, _disc(SLIDE_CLEARANCE_MM)) > 0)
+    # an item already against a wall starts inside the wall clearance: only cells it NEWLY covers count, so moving it
+    # away from the wall is allowed while moving into a wall or a neighbour is not
+    start_cells = occupancy.grid.fill(obj.polygon).astype(bool)
     best, reasons = None, []
     for direction in directions:
         limit = min(SLIDE_MAX_MM, float(abs(delta @ direction)))
         for distance in np.arange(SLIDE_STEP_MM, limit + 1e-9, SLIDE_STEP_MM):
             shift = direction * distance
-            if (occupancy.grid.fill(obj.polygon + shift).astype(bool) & blocked).any():
+            if (occupancy.grid.fill(obj.polygon + shift).astype(bool) & blocked & ~start_cells).any():
                 reasons.append(f"{tuple(round(float(v), 2) for v in direction)} 방향은 {distance - SLIDE_STEP_MM:.0f} mm 에서 막힘")
                 break
             if distance < SLIDE_MIN_MM:

@@ -200,7 +200,7 @@ class DepthOutlineTests(unittest.TestCase):
 class LipBalmPushTests(unittest.TestCase):
     def test_lip_balm_is_pushable_by_default_in_any_allowed_direction(self):
         self.assertIn("lip_balm", lab.PUSHABLE_LABELS)
-        self.assertNotIn("candy_can", lab.PUSHABLE_LABELS)
+        self.assertIn("candy_can", lab.PUSHABLE_LABELS)  # 캔디캔도 네모 통이라 민다
 
     def test_wall_gap_is_what_is_left_before_the_floor_edge(self):
         occ = occupancy(polygons=[box(20, 60, 35, 65)])
@@ -378,7 +378,7 @@ class FinalDefaultsTests(unittest.TestCase):
             self.assertNotIn(removed, source, removed)
 
     def test_cans_stay_out_of_the_pushable_items_and_the_final_values_are_the_tested_ones(self):
-        self.assertNotIn("candy_can", lab.PUSHABLE_LABELS)
+        self.assertIn("candy_can", lab.PUSHABLE_LABELS)  # 캔디캔도 네모 통이라 민다
         self.assertEqual(-3., lab.LabMotion.place_gap_mm)
         self.assertEqual(lab.PUSH_FORCE_LIMIT_N, lab.LabMotion.push_force_n)
         self.assertEqual(lab.CARD_APPROACH_CLEARANCE_MM, lab.LabMotion.card_clear_mm)

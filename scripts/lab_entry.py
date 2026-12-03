@@ -109,7 +109,7 @@ CARD_TRAY_CLEAR_MM = 60.  # 트레이 위 카드 놓기 접근 높이(카드 아
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
 PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
 MAX_PUSHES_PER_LEVEL = 3
-PUSHABLE_LABELS = ("car_key", "ear_phone_case", "lip_balm")  # 캔은 굴러가거나 쓰러질 수 있어 제외
+PUSHABLE_LABELS = ("candy_can", "car_key", "ear_phone_case", "lip_balm")  # 캔디캔도 네모 통이라 굴러가지 않는다
 PUSH_SIDE_DIRECTIONS = ((0., 1.), (0., -1.))  # 서랍은 BASE X 방향으로 열리므로(drawer(): ±155 mm) 밀기는 옆(±Y)으로만. X 로 밀면 그리퍼가 서랍에 닿는다
 PLACE_ABOVE_MM = 70.  # 서랍 안 놓기 위 접근 높이
 DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
@@ -853,6 +853,23 @@ class LabMotion:
         self.joint_pose(tracker, retreat, "카드 들기")
         self.joint_pose(tracker, approach, "접근점 복귀")
 
+    def card_via_tray(self, next_pose):
+        """카드를 집은 자리에서 꽂이로 바로 가지 않고, 트레이 위 높은 곳을 한 번 거친다.
+
+        집은 위치에 따라 바로 가면 카드나 그리퍼가 서랍·테이블 틀을 스칠 수 있다. 경유점은 트레이(테이블 중앙)를
+        보는 자세(tray_scan)의 높이·위치에, 방향은 다음에 갈 꽂이 접근 자세와 같게(카드가 곧게 매달린 채) 한다.
+        tray_scan 이 없으면(모델 좌표를 쓰지 않는 실행) 건너뛴다.
+        """
+        point = self.teaching.get("tray_scan", {}).get("tcp")
+        if not point:
+            print("[카드] 트레이 위 경유점(tray_scan)이 없어 꽂이로 바로 갑니다.", flush=True)
+            return
+        current, _ = self.robot.tcp()
+        via = [float(point[0]), float(point[1]), max(float(point[2]), float(current[2]), float(next_pose[2])),
+               *[float(v) for v in next_pose[3:]]]
+        print(f"[카드] 트레이 위 {[round(v, 1) for v in via[:3]]} 를 거쳐 꽂이로 갑니다.", flush=True)
+        self.robot.move_camera_view(current, via)
+
     def insert_card(self, slot):
         """교시 펜던트로 측정한 카드 꽂이 자세로 카드를 실제로 꽂는다(그리퍼는 카드를 쥔 채 닫혀 있음)."""
         print(f"[카드] 파지 완료. {slot.name} 카드 꽂이에 꽂습니다.", flush=True)
@@ -883,6 +900,7 @@ class LabMotion:
             above, release = require_vertical_teaching(self.teaching, CARD_POINTS)
         self.grab_card(tracker, view, target)
         if slot is not None:
+            self.card_via_tray(list(slot.pre_place.posx))
             self.insert_card(slot)
             return
         print("[카드] 파지 완료. 수납함 고정 상판으로 이동합니다.", flush=True)

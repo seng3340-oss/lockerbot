@@ -148,3 +148,34 @@ class InsertCardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CardViaTrayTests(unittest.TestCase):
+    def motion(self, teaching):
+        motion = object.__new__(lab.LabMotion)
+        motion.teaching, motion.robot = teaching, Mock()
+        motion.robot.tcp.return_value = ([600., 50., 250., 0., 90., 0.], 2)
+        return motion
+
+    def test_goes_over_the_tray_high_with_the_holder_orientation(self):
+        motion = self.motion({"tray_scan": {"tcp": [325., 0., 420., 10., 170., 20.]}})
+        nxt = [-14., -420., 228., 63., 179., 30.]
+        motion.card_via_tray(nxt)
+        start, via = motion.robot.move_camera_view.call_args.args
+        self.assertEqual(via[:3], [325., 0., 420.])
+        self.assertEqual(via[3:], nxt[3:])
+
+    def test_without_tray_scan_it_goes_straight(self):
+        motion = self.motion({})
+        motion.card_via_tray([0.] * 6)
+        motion.robot.move_camera_view.assert_not_called()
+
+    def test_store_badge_visits_the_tray_before_inserting(self):
+        motion = self.motion({})
+        motion.card_holder, motion.card_user = holder_module.load_card_holder(TAUGHT), "jihwan"
+        order = Mock()
+        motion.grab_card = order.grab
+        motion.card_via_tray = order.via
+        motion.insert_card = order.insert
+        motion.store_badge(Mock(), [0.] * 6, object(), 0.)
+        self.assertEqual([c[0] for c in order.mock_calls], ["grab", "via", "insert"])

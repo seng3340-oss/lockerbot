@@ -1,0 +1,168 @@
+@prefix lb:   <https://github.com/seng3340-oss/lockerbot/ontology#> .
+@prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+
+# LockerBot domain ontology (TBox + static facts).
+# Dynamic facts (who stored what where, attendance, occlusion, drawer open) are added at runtime
+# by lockerbot_world.world.WorldModel from the SQLite storage and perception results.
+
+lb: a owl:Ontology ; rdfs:label "LockerBot ontology" .
+
+# ---------------------------------------------------------------- classes
+lb:Employee        a owl:Class ; rdfs:label "직원" .
+lb:Item            a owl:Class ; rdfs:label "개별 물품" .
+lb:PersonalItem    a owl:Class ; rdfs:subClassOf lb:Item ; rdfs:label "소지품" .
+lb:AccessCard      a owl:Class ; rdfs:subClassOf lb:Item ; rdfs:label "출입증" .
+lb:ItemKind        a owl:Class ; rdfs:label "물품 종류" .
+lb:Purpose         a owl:Class ; rdfs:label "용도" .
+lb:Location        a owl:Class ; rdfs:label "위치" .
+lb:Drawer          a owl:Class ; rdfs:subClassOf lb:Location ; rdfs:label "서랍" .
+lb:Tray            a owl:Class ; rdfs:subClassOf lb:Location ; rdfs:label "반환 트레이" .
+lb:CardHolder      a owl:Class ; rdfs:subClassOf lb:Location ; rdfs:label "출입증 수납함" .
+lb:TempArea        a owl:Class ; rdfs:subClassOf lb:Location ; rdfs:label "임시 적치 공간" .
+lb:AttendanceState a owl:Class ; rdfs:label "근무 상태" .
+lb:TaskType        a owl:Class ; rdfs:label "업무 종류" .
+lb:RobotAction     a owl:Class ; rdfs:label "로봇 행동" .
+lb:GoalPredicate   a owl:Class ; rdfs:label "목표 술어" ;
+    rdfs:comment "LLM(Formalizer)이 목표 조건에 쓸 수 있는 술어. lb:key 가 계획기(tasks/planner)의 술어 이름과 같다." .
+lb:GoalRule        a owl:Class ; rdfs:label "업무 목표 규칙" ;
+    rdfs:comment "업무 매크로가 펼치는 목표 조건 하나. lb:goal = \"at_end|always:술어:대상\"" .
+
+# ---------------------------------------------------------------- properties
+lb:ownedBy        a owl:ObjectProperty   ; rdfs:domain lb:Item ; rdfs:range lb:Employee .
+lb:hasKind        a owl:ObjectProperty   ; rdfs:domain lb:Item ; rdfs:range lb:ItemKind .
+lb:storedAt       a owl:ObjectProperty   ; rdfs:domain lb:Item ; rdfs:range lb:Location .
+lb:status         a owl:DatatypeProperty ; rdfs:domain lb:Item ; rdfs:comment "STORED | ON_TRAY | WITH_USER | UNKNOWN (SQLite items.status)" .
+lb:itemId         a owl:DatatypeProperty ; rdfs:domain lb:Item .
+lb:userId         a owl:DatatypeProperty ; rdfs:domain lb:Employee .
+lb:attendance     a owl:ObjectProperty   ; rdfs:domain lb:Employee ; rdfs:range lb:AttendanceState .
+lb:hasPurpose     a owl:ObjectProperty   ; rdfs:domain lb:ItemKind ; rdfs:range lb:Purpose .
+lb:key            a owl:DatatypeProperty ; rdfs:comment "short ID used by voice/LLM (lip, CHECK_OUT, ...)" .
+lb:alias          a owl:DatatypeProperty ; rdfs:comment "spoken name" .
+lb:exampleNeed    a owl:DatatypeProperty .
+lb:occludes       a owl:ObjectProperty   ; rdfs:domain lb:Item ; rdfs:range lb:Item ; rdfs:comment "blocker lb:occludes target (same drawer)" .
+lb:locationId     a owl:DatatypeProperty ; rdfs:domain lb:Location ; rdfs:comment "SQLite items.location string" .
+lb:level          a owl:DatatypeProperty ; rdfs:domain lb:Drawer .
+lb:capacity       a owl:DatatypeProperty ; rdfs:domain lb:Location .
+lb:isOpen         a owl:DatatypeProperty ; rdfs:domain lb:Drawer .
+lb:allowedFrom    a owl:ObjectProperty   ; rdfs:domain lb:TaskType ; rdfs:range lb:AttendanceState .
+lb:resultsIn      a owl:ObjectProperty   ; rdfs:domain lb:TaskType ; rdfs:range lb:AttendanceState .
+lb:storesItems    a owl:DatatypeProperty ; rdfs:domain lb:TaskType .
+lb:arrivalFrom    a owl:ObjectProperty   ; rdfs:domain lb:TaskType ; rdfs:comment "voice ARRIVAL resolves to this task when the employee is in that state" .
+lb:operation      a owl:DatatypeProperty ; rdfs:domain lb:RobotAction ; rdfs:comment "ExecuteRobotStep.operation" .
+lb:durationSec    a owl:DatatypeProperty ; rdfs:domain lb:RobotAction ; rdfs:comment "planning cost (A*); BFS ignores it" .
+lb:precondition   a owl:DatatypeProperty ; rdfs:domain lb:RobotAction .
+lb:effect         a owl:DatatypeProperty ; rdfs:domain lb:RobotAction .
+lb:requiresGoal   a owl:ObjectProperty   ; rdfs:domain lb:TaskType ; rdfs:range lb:GoalRule ;
+    rdfs:comment "업무가 항상 지키는 목표 (사용자 말로 바꿀 수 없음: 출입증 규칙)" .
+lb:defaultGoal    a owl:DatatypeProperty ; rdfs:domain lb:TaskType ;
+    rdfs:comment "사용자가 따로 말하지 않았을 때의 목표 (말하면 사용자 목표가 우선)" .
+lb:goal           a owl:DatatypeProperty ; rdfs:domain lb:GoalRule ; rdfs:comment "at_end|always:술어:대상" .
+lb:note           a owl:DatatypeProperty ; rdfs:domain lb:GoalRule ; rdfs:comment "사용자 목표를 규칙이 덮어쓸 때 안내 문장" .
+lb:missingNote    a owl:DatatypeProperty ; rdfs:domain lb:GoalRule ; rdfs:comment "규칙의 대상이 없어 업무를 못 할 때 안내 문장" .
+lb:cue            a owl:DatatypeProperty ; rdfs:domain lb:Purpose ; rdfs:comment "용도를 드러내는 짧은 단어 (Explorer 검색)" .
+
+# ---------------------------------------------------------------- goal predicates (ONTOPLAN: ontology = planning vocabulary)
+# The Formalizer writes goals only with these keys; lockerbot_world.tasks compiles them to the planner Problem
+# (onTray -> Problem.to_tray, stored -> Problem.to_store / Problem.keep).
+lb:onTray     a owl:ObjectProperty, lb:GoalPredicate ; lb:key "onTray" ; rdfs:domain lb:Item ;
+    rdfs:comment "물품이 반환 트레이에 있다 = 사용자에게 돌려준다" .
+lb:stored     a owl:ObjectProperty, lb:GoalPredicate ; lb:key "stored" ; rdfs:domain lb:Item ;
+    rdfs:comment "물품이 서랍(출입증은 수납함)에 보관돼 있다. always 로 쓰면 작업 중 건드리지 않는다" .
+lb:attendance a lb:GoalPredicate ; lb:key "attendance" ;
+    rdfs:comment "직원의 근무 상태. 업무 매크로(CHECK_IN 등)만 바꾼다" .
+
+# ---------------------------------------------------------------- inference (OWL 2 RL, lockerbot_world.world)
+# hasKind o hasPurpose -> servesPurpose: "입술이 건조해" -> lip_care -> this user's lip balm in one SPARQL hop.
+lb:servesPurpose a owl:ObjectProperty ; rdfs:domain lb:Item ; rdfs:range lb:Purpose ;
+    owl:propertyChainAxiom ( lb:hasKind lb:hasPurpose ) .
+lb:owns a owl:ObjectProperty ; owl:inverseOf lb:ownedBy .
+lb:StoredItem a owl:Class ; rdfs:subClassOf lb:Item ; rdfs:label "보관 중인 물품" ;
+    owl:equivalentClass [ a owl:Restriction ; owl:onProperty lb:status ; owl:hasValue "STORED" ] .
+lb:TrayItem a owl:Class ; rdfs:subClassOf lb:Item ; rdfs:label "트레이에 있는 물품" ;
+    owl:equivalentClass [ a owl:Restriction ; owl:onProperty lb:status ; owl:hasValue "ON_TRAY" ] .
+
+# ---------------------------------------------------------------- attendance states
+lb:OFF_DUTY a lb:AttendanceState ; lb:key "OFF_DUTY" ; rdfs:label "퇴근 상태" .
+lb:AT_WORK  a lb:AttendanceState ; lb:key "AT_WORK"  ; rdfs:label "출근 중" .
+lb:OUTSIDE  a lb:AttendanceState ; lb:key "OUTSIDE"  ; rdfs:label "외출 중" .
+
+# ---------------------------------------------------------------- task types (ExecuteTask.task_type) = goal macros
+# Business rules live only here: allowed state, resulting state, and the goals a task expands to.
+lb:req_return_badge a lb:GoalRule ; lb:goal "at_end:onTray:badge" ;
+    lb:note "퇴근할 때는 출입증을 꼭 돌려드려야 해요." ;
+    lb:missingNote "보관된 출입증이 없어 퇴근을 진행할 수 없어요" .
+lb:req_keep_badge a lb:GoalRule ; lb:goal "always:stored:badge" ;
+    lb:note "출입증은 퇴근할 때 돌려드릴게요." .
+lb:req_store_presented a lb:GoalRule ; lb:goal "at_end:stored:presented" .
+
+lb:CHECK_IN a lb:TaskType ; lb:key "CHECK_IN" ; rdfs:label "출근" ;
+    lb:allowedFrom lb:OFF_DUTY ; lb:resultsIn lb:AT_WORK ; lb:arrivalFrom lb:OFF_DUTY ;
+    lb:storesItems true ; lb:requiresGoal lb:req_store_presented .
+lb:RETURN a lb:TaskType ; lb:key "RETURN" ; rdfs:label "복귀" ;
+    lb:allowedFrom lb:OUTSIDE ; lb:resultsIn lb:AT_WORK ; lb:arrivalFrom lb:OUTSIDE ;
+    lb:storesItems true ; lb:requiresGoal lb:req_store_presented, lb:req_keep_badge .
+lb:GO_OUT a lb:TaskType ; lb:key "GO_OUT" ; rdfs:label "외출" ;
+    lb:allowedFrom lb:AT_WORK ; lb:resultsIn lb:OUTSIDE ; lb:storesItems false .
+lb:CHECK_OUT a lb:TaskType ; lb:key "CHECK_OUT" ; rdfs:label "퇴근" ;
+    lb:allowedFrom lb:AT_WORK, lb:OUTSIDE ; lb:resultsIn lb:OFF_DUTY ; lb:storesItems false ;
+    lb:requiresGoal lb:req_return_badge ; lb:defaultGoal "at_end:onTray:*" .
+lb:RETRIEVE_ITEMS a lb:TaskType ; lb:key "RETRIEVE_ITEMS" ; rdfs:label "물품 반환" ;
+    lb:allowedFrom lb:AT_WORK, lb:OUTSIDE ; lb:storesItems false ; lb:requiresGoal lb:req_keep_badge .
+
+# ---------------------------------------------------------------- purposes and item kinds
+lb:lip_care a lb:Purpose ; lb:key "lip_care" ; rdfs:comment "입술이 건조하거나 입술에 바를 것이 필요함" ;
+    lb:cue "입술", "건조", "텄" .
+lb:listen   a lb:Purpose ; lb:key "listen"   ; rdfs:comment "음악, 소리, 통화 등을 들을 도구가 필요함" ;
+    lb:cue "음악", "노래", "통화", "듣고" .
+lb:sweet    a lb:Purpose ; lb:key "sweet"    ; rdfs:comment "사탕이나 달콤한 간식이 필요함" ;
+    lb:cue "당 떨어", "단 게", "단 거", "간식", "달달" .
+lb:drive    a lb:Purpose ; lb:key "drive"    ; rdfs:comment "차를 운전하거나 차 문을 열기 위해 열쇠가 필요함" ;
+    lb:cue "운전", "차 문", "차에 ", "차 가지러" .
+
+lb:kind_badge a lb:ItemKind ; lb:key "badge" ; rdfs:label "출입증" ;
+    lb:alias "출입증", "사원증", "신분증", "카드" .
+lb:kind_lip a lb:ItemKind ; lb:key "lip" ; rdfs:label "립밤" ; lb:hasPurpose lb:lip_care ;
+    lb:alias "립밤", "입술 보습제", "입술 보호제" ;
+    lb:exampleNeed "입술이 건조해", "입술이 말랐어", "입술이 텄어" .
+lb:kind_earphone a lb:ItemKind ; lb:key "earphone" ; rdfs:label "이어폰" ; lb:hasPurpose lb:listen ;
+    lb:alias "이어폰", "에어팟", "버즈", "귀에 끼는 이어폰" ;
+    lb:exampleNeed "음악을 듣고 싶어", "노래 듣고 싶어", "통화할 때 쓸 게 필요해" .
+lb:kind_candy_can a lb:ItemKind ; lb:key "candy_can" ; rdfs:label "사탕캔" ; lb:hasPurpose lb:sweet ;
+    lb:alias "사탕캔", "사탕 통", "사탕 담긴 통", "사탕", "캔디" ;
+    lb:exampleNeed "당 떨어져", "단 게 먹고 싶어" .
+lb:kind_car_key a lb:ItemKind ; lb:key "car_key" ; rdfs:label "차키" ; lb:hasPurpose lb:drive ;
+    lb:alias "차키", "차 키", "자동차 키", "자동차 열쇠", "차 열쇠" ;
+    lb:exampleNeed "운전해야 돼", "차 문을 열어야 해" .
+
+# ---------------------------------------------------------------- locations (ids = SQLite items.location)
+lb:drawer_1 a lb:Drawer ; lb:locationId "drawer:main:level:1" ; lb:level 1 ; lb:capacity 4 ; rdfs:label "1층 서랍" .
+lb:drawer_2 a lb:Drawer ; lb:locationId "drawer:main:level:2" ; lb:level 2 ; lb:capacity 4 ; rdfs:label "2층 서랍" .
+lb:tray_1   a lb:Tray ; lb:locationId "tray:1" ; lb:capacity 3 ; rdfs:label "반환 트레이" .
+lb:card_holder a lb:CardHolder ; lb:locationId "cabinet-top:temporary" ; lb:capacity 4 ; rdfs:label "출입증 수납함" .
+lb:temp_area a lb:TempArea ; lb:locationId "temp:1" ; lb:capacity 2 ; rdfs:label "임시 적치 공간" .
+
+# ---------------------------------------------------------------- robot actions (ExecuteRobotStep)
+# Pre/effects are documentation for humans; lockerbot_world.planner implements them and reads
+# operation + durationSec from here with SPARQL, so costs can be tuned without code changes.
+lb:act_open_drawer a lb:RobotAction ; lb:key "OPEN_DRAWER" ; lb:operation "OPEN_DRAWER" ; lb:durationSec 10.0 ;
+    lb:precondition "drawer closed, no other drawer open" ; lb:effect "drawer open" .
+lb:act_close_drawer a lb:RobotAction ; lb:key "CLOSE_DRAWER" ; lb:operation "CLOSE_DRAWER" ; lb:durationSec 8.0 ;
+    lb:precondition "drawer open, nothing of this drawer in the temp area" ; lb:effect "drawer closed" .
+lb:act_return_item a lb:RobotAction ; lb:key "RETURN_ITEM" ; lb:operation "RETURN_ITEM" ; lb:durationSec 20.0 ;
+    lb:precondition "item in an open drawer, not occluded, tray slot free" ; lb:effect "item ON_TRAY" .
+lb:act_store_item a lb:RobotAction ; lb:key "STORE_ITEM" ; lb:operation "STORE_ITEM" ; lb:durationSec 20.0 ;
+    lb:precondition "item on tray, drawer open with free capacity" ; lb:effect "item STORED in drawer" .
+lb:act_temp_move a lb:RobotAction ; lb:key "TEMP_MOVE_ITEM" ; lb:operation "TEMP_MOVE_ITEM" ; lb:durationSec 15.0 ;
+    lb:precondition "item in an open drawer, not occluded, temp slot free" ; lb:effect "item in temp area, stops occluding" .
+lb:act_restore a lb:RobotAction ; lb:key "RESTORE_ITEM" ; lb:operation "RESTORE_ITEM" ; lb:durationSec 15.0 ;
+    lb:precondition "item in temp area, its drawer open" ; lb:effect "item back in its drawer" .
+lb:act_return_badge a lb:RobotAction ; lb:key "RETURN_BADGE" ; lb:operation "RETURN_ITEM" ; lb:durationSec 18.0 ;
+    lb:precondition "badge in card holder, tray slot free" ; lb:effect "badge ON_TRAY" .
+lb:act_store_badge a lb:RobotAction ; lb:key "STORE_BADGE" ; lb:operation "STORE_ITEM" ; lb:durationSec 25.0 ;
+    lb:precondition "badge presented and verified" ; lb:effect "badge STORED in card holder" .
+lb:act_wait_pickup a lb:RobotAction ; lb:key "WAIT_PICKUP" ; lb:operation "WAIT_PICKUP" ; lb:durationSec 12.0 ;
+    lb:precondition "items on the tray" ; lb:effect "user took the tray items (tray empty)" ;
+    rdfs:comment "Not a robot motion: tablet asks the user to take the items, perception confirms the tray is empty." .

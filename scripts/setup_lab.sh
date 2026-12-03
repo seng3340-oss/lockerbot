@@ -8,6 +8,9 @@
 #   5) 로봇 드라이버 Docker 이미지 pull
 #   6) .env 만들기 (OPENAI_API_KEY 는 선택: 없으면 키워드 해석 + edge-tts 음성으로 동작)
 #
+# lockerbot-lab Docker 이미지(docker/lab) 안에서는(LOCKERBOT_CONTAINER=1) 1·2·3·4·5 가 이미지에 들어 있으므로
+# 이미지의 경로(LOCKERBOT_LAB_PYTHON, LOCKERBOT_ASR_MODEL, LOCKERBOT_DSR_WS)를 확인만 하고, .env·얼굴 DB 만 본다.
+#
 # 사용법: bash scripts/setup_lab.sh [--check] [--for observe|run] [--skip-face-db]
 #   --check          아무것도 설치하지 않고 상태만 표시(준비 안 됐으면 종료코드 1)
 #   --for observe    로봇 없이 얼굴·음성·카드 확인만 할 때(ROS·빌드·Docker 항목 생략)
@@ -19,9 +22,10 @@ venv="$project_root/.venv"
 image="${LOCKERBOT_LAB_IMAGE:-soeun0127/ros2-robot-dev:jazzy-rs}"
 asr_name="sherpa-onnx-streaming-zipformer-korean-2024-06-16"
 asr_url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$asr_name.tar.bz2"
-asr_dir="$project_root/models/$asr_name"
+asr_dir="${LOCKERBOT_ASR_MODEL:-$project_root/models/$asr_name}"
 asr_files=(encoder-epoch-99-avg-1.int8.onnx decoder-epoch-99-avg-1.onnx joiner-epoch-99-avg-1.int8.onnx tokens.txt)
-overlay="$project_root/ws_dsr/install/m0609_rg2_bringup/share/m0609_rg2_bringup/package.xml"
+overlay="${LOCKERBOT_DSR_WS:-$project_root/ws_dsr}/install/m0609_rg2_bringup/share/m0609_rg2_bringup/package.xml"
+in_container=0; [[ "${LOCKERBOT_CONTAINER:-}" == "1" ]] && in_container=1
 requirements="$project_root/scripts/requirements-lab.txt"
 check_only=0 target="run" skip_face_db=0
 while (( $# )); do
@@ -35,6 +39,7 @@ while (( $# )); do
 done
 [[ "$target" == "run" || "$target" == "observe" ]] || { echo "--for 는 run 또는 observe" >&2; exit 2; }
 robot=1; [[ "$target" == "observe" ]] && robot=0
+docker_needed=$(( robot && ! in_container ))   # 컨테이너 안에서는 드라이버를 프로세스로 띄우므로 docker 가 필요 없다
 
 todo=()      # setup 이 해 줄 수 있는 것
 manual=()    # 사람이 해야 하는 것
@@ -46,7 +51,10 @@ echo "== 1) 시스템 도구 =="
 apt_missing=()
 command -v python3 >/dev/null && python3 -c 'import sys;sys.exit(0 if sys.version_info>=(3,10) else 1)' && ok "python3 $(python3 -V 2>&1 | cut -d' ' -f2)" || manual+=("python3 3.10 이상 (Ubuntu 24.04 기본)")
 python3 -c 'import venv, ensurepip' 2>/dev/null && ok "python3-venv" || apt_missing+=(python3-venv)
-if (( robot )); then
+if (( in_container )); then
+    ok "lockerbot-lab 컨테이너 안 (드라이버는 이 컨테이너의 프로세스로 실행)"
+fi
+if (( docker_needed )); then
     command -v docker >/dev/null && ok "docker" || manual+=("docker 설치: https://docs.docker.com/engine/install/ubuntu/")
     if command -v docker >/dev/null; then
         docker info >/dev/null 2>&1 && ok "docker 데몬 접근" || manual+=("docker 권한: sudo usermod -aG docker \$USER 후 다시 로그인(또는 sudo systemctl start docker)")
@@ -69,7 +77,13 @@ fi
 echo "== 2) 파이썬 환경(.venv) =="
 req_stamp="$venv/.requirements.sha256"
 req_sum="$(cat "$requirements" "${BASH_SOURCE[0]}" | sha256sum | cut -d' ' -f1)"
-if [[ -x "$venv/bin/python" && -f "$req_stamp" && "$(cat "$req_stamp")" == "$req_sum" ]]; then
+if (( in_container )); then
+    if [[ -x "${LOCKERBOT_LAB_PYTHON:-}" ]] && "$LOCKERBOT_LAB_PYTHON" -c 'import sherpa_onnx, openwakeword, ultralytics, insightface, openai' 2>/dev/null; then
+        ok "이미지의 파이썬 환경 $LOCKERBOT_LAB_PYTHON"
+    else
+        manual+=("이미지의 파이썬 환경이 불완전합니다($LOCKERBOT_LAB_PYTHON). 이미지를 다시 받거나 빌드하세요: docker/lab/README.md")
+    fi
+elif [[ -x "$venv/bin/python" && -f "$req_stamp" && "$(cat "$req_stamp")" == "$req_sum" ]]; then
     ok ".venv 준비됨"
 else
     need ".venv 만들기·패키지 설치 (처음 수 분, 약 2GB)"; todo+=(venv)
@@ -79,7 +93,7 @@ fi
 echo "== 3) 한국어 음성 인식 모델 =="
 asr_ready=1
 for f in "${asr_files[@]}"; do [[ -s "$asr_dir/$f" ]] || asr_ready=0; done
-(( asr_ready )) && ok "models/$asr_name" || { need "models/$asr_name 내려받기 (약 420MB)"; todo+=(asr); }
+(( asr_ready )) && ok "$asr_dir" || { need "models/$asr_name 내려받기 (약 420MB)"; todo+=(asr); }
 [[ -f "$project_root/scripts/voice/hello_rokey_8332_32.tflite" ]] && ok "호출어 모델(저장소 포함)" || manual+=("scripts/voice/hello_rokey_8332_32.tflite 가 없습니다(저장소 파일이 빠졌습니다)")
 
 # ------------------------------------------------------------------ 4) 로봇 메시지 빌드
@@ -89,7 +103,7 @@ if (( robot )); then
 fi
 
 # ------------------------------------------------------------------ 5) Docker 이미지
-if (( robot )); then
+if (( docker_needed )); then
     echo "== 5) 로봇 드라이버 이미지 =="
     if command -v docker >/dev/null && docker image inspect "$image" >/dev/null 2>&1; then ok "$image"
     else need "docker pull $image (약 1.2GB 내려받기, 압축 해제 시 4.7GB)"; todo+=(image); fi
@@ -119,7 +133,7 @@ if (( ${#apt_missing[@]} )); then
     echo "  sudo apt install ${apt_missing[*]}"
     exit 1
 fi
-if (( robot )); then
+if (( docker_needed )); then
     command -v docker >/dev/null || { echo "docker 가 필요합니다."; exit 1; }
     [[ -f /opt/ros/jazzy/setup.bash ]] || { echo "ROS 2 Jazzy 가 필요합니다."; exit 1; }
 fi

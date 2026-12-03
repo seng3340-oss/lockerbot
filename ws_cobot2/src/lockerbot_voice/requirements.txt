@@ -1,0 +1,22 @@
+# lockerbot_voice 런타임 의존성 (ROS 2 Jazzy, Python 3.12). 설치 순서는 README 참고:
+#   python3 -m venv --system-site-packages ~/lockerbot/.venv
+#   export PYTHONNOUSERSITE=1
+#   ~/lockerbot/.venv/bin/pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+#   ~/lockerbot/.venv/bin/pip install --no-deps openwakeword==0.6.0
+#
+# openwakeword 0.6.0 은 Linux 에서 tflite-runtime 을 필수 의존성으로 선언하지만 Python 3.12 용
+# 배포본이 없다. ONNX 로만 쓰므로 --no-deps 로 따로 설치하고, 실제로 쓰는 의존성만 아래에 적었다.
+# numpy/scipy/scikit-learn 상한은 ROS 2 Jazzy(apt numpy 1.26)와 openwakeword 0.6 에 맞춘 고정값.
+numpy<2
+scipy<1.14
+scikit-learn<1.6
+onnxruntime
+tqdm
+requests
+sherpa-onnx==2.0.3
+sounddevice
+laya==0.5.6
+torch
+python-dotenv==1.2.4
+openai==2.54.0
+edge-tts

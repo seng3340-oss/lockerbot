@@ -27,3 +27,6 @@ ai-edge-litert==2.4.0
 openai==2.54.0
 python-dotenv>=1.0
 edge-tts==7.4.2
+
+# 세계 모델(온톨로지·SPARQL): "나 왔어"를 DB의 근무 상태로 판단 (scripts/lab_world.py)
+rdflib==7.6.0

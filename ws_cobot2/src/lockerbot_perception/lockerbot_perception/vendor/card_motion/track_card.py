@@ -292,12 +292,17 @@ class Robot:
         self.rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
         if not future.done():
             future.cancel()
-            raise RuntimeError(f"{key} 서비스 응답 시간 초과. 테스트를 종료해.")
+            raise RuntimeError(f"{key} 서비스 응답 시간 초과({timeout:g}s). 서비스 {client.srv_name}, 요청 {fields}")
         response = future.result()
+        if response is None:
+            raise RuntimeError(f"{key} 서비스 응답이 비어 있어. 서비스 {client.srv_name}, 요청 {fields}")
         if not response.success:
             if key == "ik":
                 return None
-            raise RuntimeError(f"{key} 서비스가 실패했어.")
+            # 서버가 실패 사유(message)를 주면 그대로 보여 준다. Doosan 서비스처럼 message 가 없으면 생략.
+            reason = getattr(response, "message", "")
+            detail = f" 사유: {reason}" if reason else " (서버가 사유를 주지 않음)"
+            raise RuntimeError(f"{key} 서비스가 실패했어.{detail} 서비스 {client.srv_name}, 요청 {fields}")
         return response
 
     def tcp(self):

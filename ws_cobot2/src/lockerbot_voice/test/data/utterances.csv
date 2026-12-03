@@ -1,0 +1,43 @@
+﻿text,pending,intent,scope,include,exclude,need,goal,risk,note
+나 출근했어,,CHECK_IN,,,,,route:TASK;macro:CHECK_IN,0,
+나 왔어,,ARRIVAL,,,,,route:TASK;macro:ARRIVAL,0,"world 상태로 판단: 퇴근 상태면 출근, 외출 중이면 복귀, 출근 중이면 되묻기"
+안녕하세요 출근 처리 부탁드려요,,CHECK_IN,,,,,route:TASK;macro:CHECK_IN,0,
+출근했습니다,,CHECK_IN,,,,,route:TASK;macro:CHECK_IN,0,
+저 출근 등록해 주세요,,CHECK_IN,,,,,route:TASK;macro:CHECK_IN,0,
+출근 확인해주세요,,CHECK_IN,,,,,route:TASK;macro:CHECK_IN,0,
+다시 돌아왔어,,RESUME,,,,,route:TASK;macro:RESUME,0,
+복귀했으니 이어서 진행해 주세요,,RESUME,,,,,route:TASK;macro:RESUME,0,
+잠깐 자리 비웠다가 왔어요,,RESUME,,,,,route:TASK;macro:RESUME,0,
+복귀했어,,RESUME,,,,,route:TASK;macro:RESUME,0,
+나 외출했다 돌아왔어,,RESUME,,,,,route:TASK;macro:RESUME,0,
+나 다시 왔어,,RESUME,,,,,route:TASK;macro:RESUME,0,
+잠깐 외출할게요,,GO_OUT,DEFAULT,,,,route:TASK;macro:GO_OUT,0,
+나갔다 올게,,GO_OUT,DEFAULT,,,,route:TASK;macro:GO_OUT,0,
+외출 처리 부탁드립니다,,GO_OUT,DEFAULT,,,,route:TASK;macro:GO_OUT,0,
+잠시 밖에 다녀오겠습니다,,GO_OUT,DEFAULT,,,,route:TASK;macro:GO_OUT,0,
+지금 잠깐 나가야 해요,,GO_OUT,DEFAULT,,,,route:TASK;macro:GO_OUT,0,
+볼일 보고 올 테니까 외출로 해줘,,GO_OUT,DEFAULT,,,,route:TASK;macro:GO_OUT,0,
+퇴근할게요,,CHECK_OUT,DEFAULT,,,,route:TASK;macro:CHECK_OUT,0,
+오늘은 여기까지 내일 봐,,CHECK_OUT,DEFAULT,,,,route:TASK;macro:CHECK_OUT,0,
+퇴근 처리해 주세요,,CHECK_OUT,DEFAULT,,,,route:TASK;macro:CHECK_OUT,0,
+이제 집에 가겠습니다,,CHECK_OUT,DEFAULT,,,,route:TASK;macro:CHECK_OUT,0,
+오늘 업무 마칠게요,,CHECK_OUT,DEFAULT,,,,route:TASK;macro:CHECK_OUT,0,
+저 먼저 들어가 볼게요 퇴근 등록 부탁해요,,CHECK_OUT,DEFAULT,,,,route:TASK;macro:CHECK_OUT,0,
+이어폰만 꺼내 줘,,RETURN,ONLY,earphone,,,route:TASK;at_end:onTray:earphone,1,'만'이 요청 범위를 제한하므로 다른 물품을 함께 반환하지 않도록 주의
+차키 말고 에어팟 가져다주세요,,RETURN,ONLY,earphone,car_key,,route:TASK;at_end:onTray:earphone;at_end:stored:car_key,1,대조·제외 표현: 차키는 제외하고 이어폰 요청
+사탕만 빼고 보관한 물건 전부 돌려줘,,RETURN,ALL,,candy_can,,route:TASK;at_end:onTray:*;at_end:stored:candy_can,1,'만 빼고'의 제외 범위를 정확히 해석해야 함
+립밤은 빼고 나머지만 주세요,,RETURN,ALL,,lip,,route:TASK;at_end:onTray:*;at_end:stored:lip,1,
+이어폰 주고 립밤은 주지 마,,RETURN,ONLY,earphone,lip,,route:TASK;at_end:onTray:earphone;at_end:stored:lip,1,
+립밤 줘 아니 차키만 가져와,,RETURN,ONLY,car_key,lip,,route:TASK;at_end:onTray:car_key;at_end:stored:lip,1,정정 표현: 앞의 립밤 요청을 취소하고 차키만 요청
+입술이 건조해,,NEED,,,,lip_care,route:OFFER;at_end:onTray:lip,0,
+노래 듣고 싶어,,NEED,,,,listen,route:OFFER;at_end:onTray:earphone,0,
+당 떨어져,,NEED,,,,sweet,route:OFFER;at_end:onTray:candy_can,0,
+차에 좀 갔다 올게,,GO_OUT,DEFAULT,,,drive,route:TASK;macro:GO_OUT;at_end:onTray:car_key,0,외출 + 차키 반환
+사탕 좀 줘,,RETURN,ONLY,candy_can,,,route:TASK;at_end:onTray:candy_can,0,물품을 직접 말했으므로 RETURN
+나 운전해야 돼,,NEED,,,,drive,route:OFFER;at_end:onTray:car_key,1,
+네,,YES,,,,,route:ASK_USER,0,
+아니요,,NO,,,,,route:ASK_USER,0,
+응 그걸로 해,lip,YES,,,,,route:TASK;at_end:onTray:lip,0,
+아뇨 그건 말고요,lip,NO,,,,,route:CANCEL,1,제안된 물품을 거절한 것은 명확하지만 대체 물품은 지정되지 않음
+좋아요 진행해 주세요,earphone,YES,,,,,route:TASK;at_end:onTray:earphone,0,
+잠깐만요 아니요 취소해 주세요,earphone,NO,,,,,route:CANCEL,1,승인처럼 들릴 수 있는 표현 뒤에 거절·취소가 이어짐

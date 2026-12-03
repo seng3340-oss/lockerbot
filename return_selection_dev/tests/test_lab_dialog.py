@@ -60,6 +60,16 @@ class DialogTests(unittest.TestCase):
         self.assertEqual("RESUME", dialog.ask_task("유지환"))
         self.assertTrue(any("출근하시는 건가요" in line for line in worker.spoken))
 
+    def test_an_arrival_is_resolved_from_the_world_without_asking_again(self):
+        worker = FakeWorker(heard=["나 왔어"], intents=["ARRIVAL"])
+        self.assertEqual("CHECK_IN", make(worker).ask_task("유지환", resolve_arrival=lambda: "CHECK_IN"))
+        self.assertNotIn("출근하시는 건가요, 아니면 외출하고 돌아오신 건가요?", worker.spoken)
+
+    def test_an_arrival_the_world_cannot_resolve_is_still_asked(self):
+        worker = FakeWorker(heard=["나 왔어", "복귀했어"], intents=["ARRIVAL", "RESUME"])
+        self.assertEqual("RESUME", make(worker).ask_task("유지환", resolve_arrival=lambda: None))
+        self.assertIn("출근하시는 건가요, 아니면 외출하고 돌아오신 건가요?", worker.spoken)
+
     def test_silence_is_asked_again_and_gives_up_after_the_attempts(self):
         worker = FakeWorker(heard=["", "", ""])
         self.assertIsNone(make(worker).ask_task("유지환", attempts=3))

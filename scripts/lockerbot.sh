@@ -4,6 +4,7 @@
 #   1) 로봇 드라이버(Docker)를 켜고 준비될 때까지 기다린다(이미 떠 있으면 재사용)
 #   2) 얼굴·음성 대화로 출근을 진행한다(RealSense 화면은 계속 표시되고 인식 중에는 박스·정보가 겹쳐 보인다)
 #   3) 끝나면(Ctrl+C 포함) 이 스크립트가 켠 드라이버를 정리한다
+#   lockerbot-lab 컨테이너(docker/lab/run.sh) 안에서는 드라이버를 Docker 대신 같은 컨테이너의 프로세스로 켠다.
 #
 # 사용법: bash scripts/lockerbot.sh [명령] [옵션] [-- lab_entry 추가 인자]
 #   명령  run(기본) | observe(로봇 없이 얼굴·음성·카드 확인) | teach-floor(서랍 바닥 네 점 교시)
@@ -67,7 +68,11 @@ PY
 }
 
 camera_present() { lsusb 2>/dev/null | grep -qi "realsense"; }
-driver_running() { docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq "$container"; }
+in_container=0; [[ "${LOCKERBOT_CONTAINER:-}" == "1" ]] && in_container=1
+driver_running() {
+    if (( in_container )); then pgrep -f "m0609_rg2_bringup bringup.launch.py mode:=real" >/dev/null 2>&1
+    else docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq "$container"; fi
+}
 
 plan_args=()
 case "$drawer_plan" in
@@ -90,7 +95,7 @@ if [[ "$command" == "check" ]]; then
     camera_present && echo "  [OK] D435i 인식" || echo "  [주의] D435i 가 USB 에 없습니다"
     if space_ready; then echo "  [OK] 서랍 바닥 교시 1·2층 있음 → 기본으로 서랍 자리 계획 사용"
     else echo "  [안내] 서랍 바닥 교시 없음 → 중앙 슬롯 사용 (교시: bash scripts/lockerbot.sh teach-floor)"; fi
-    [[ -x "$(command -v docker)" ]] && driver_running && echo "  [OK] 드라이버 컨테이너 실행 중" || echo "  [안내] 드라이버 컨테이너 꺼짐(run 이 자동으로 켭니다)"
+    driver_running && echo "  [OK] 드라이버 실행 중" || echo "  [안내] 드라이버 꺼짐(run 이 자동으로 켭니다)"
     exec bash "$scripts/start_lockerbot_lab_driver.sh" --check --robot-host "$robot_host"
 fi
 
@@ -118,7 +123,14 @@ cleanup() {
     trap - EXIT INT TERM
     if (( started_driver && ! keep_driver )); then
         echo "[드라이버] 정리합니다."
-        docker stop -t 10 "$container" >/dev/null 2>&1 || true
+        if (( in_container )); then
+            # setsid 로 띄웠으므로 driver_pid 가 프로세스 그룹 번호다. launch 가 노드를 정리하도록 SIGINT 먼저.
+            kill -INT -- "-$driver_pid" 2>/dev/null || true
+            for _ in $(seq 1 20); do kill -0 "$driver_pid" 2>/dev/null || break; sleep 0.5; done
+            kill -KILL -- "-$driver_pid" 2>/dev/null || true
+        else
+            docker stop -t 10 "$container" >/dev/null 2>&1 || true
+        fi
         [[ -n "$driver_pid" ]] && wait "$driver_pid" 2>/dev/null || true
     fi
 }
@@ -127,15 +139,23 @@ trap 'exit 130' INT TERM
 
 if (( want_driver )); then
     if driver_running; then
-        echo "[드라이버] 이미 실행 중인 $container 를 재사용합니다."
+        echo "[드라이버] 이미 실행 중인 드라이버를 재사용합니다."
     else
         log_dir="$project_root/log/lab_driver"; mkdir -p "$log_dir"
         driver_log="$log_dir/driver_$(date +%Y%m%d_%H%M%S).log"
         echo "[드라이버] 시작합니다(로그: $driver_log). 로봇 $robot_host 에 연결합니다."
-        bash "$scripts/start_lockerbot_lab_driver.sh" --robot-host "$robot_host" >"$driver_log" 2>&1 &
+        if (( in_container )); then
+            setsid bash "$scripts/start_lockerbot_lab_driver.sh" --robot-host "$robot_host" >"$driver_log" 2>&1 &
+        else
+            bash "$scripts/start_lockerbot_lab_driver.sh" --robot-host "$robot_host" >"$driver_log" 2>&1 &
+        fi
         driver_pid=$! started_driver=1
         waited=0
-        until docker logs "$container" 2>&1 | grep -q "Configured and activated dsr_controller2"; do
+        driver_ready() {
+            if (( in_container )); then grep -q "Configured and activated dsr_controller2" "$driver_log"
+            else docker logs "$container" 2>&1 | grep -q "Configured and activated dsr_controller2"; fi
+        }
+        until driver_ready; do
             if ! kill -0 "$driver_pid" 2>/dev/null; then
                 echo "[드라이버] 도중에 종료되었습니다. 마지막 로그:" >&2; tail -n 15 "$driver_log" >&2; exit 1
             fi

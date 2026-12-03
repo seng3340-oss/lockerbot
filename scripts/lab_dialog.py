@@ -206,8 +206,10 @@ class Dialog:
             return None
 
     # ------------------------------------------------------------------ conversations
-    def ask_task(self, employee, *, attendance="OFF_DUTY", attempts=3):
-        """'무슨 일이신가요?' -> one of CHECK_IN / RESUME / GO_OUT / CHECK_OUT / RETURN / NEED, or None."""
+    def ask_task(self, employee, *, attendance="OFF_DUTY", attempts=3, resolve_arrival=None):
+        """'무슨 일이신가요?' -> one of CHECK_IN / RESUME / GO_OUT / CHECK_OUT / RETURN / NEED, or None.
+
+        resolve_arrival(): optional world lookup for "나 왔어" -> 'CHECK_IN' / 'RESUME' / None (ask)."""
         for _ in range(attempts):
             text = self.hear()
             if not text:
@@ -216,6 +218,10 @@ class Dialog:
             parsed = self.understand(text, employee, attendance=attendance)
             intent = parsed["intent"] if parsed else keyword_intent(text)
             if intent == "ARRIVAL":
+                resolved = resolve_arrival() if resolve_arrival else None
+                if resolved in ("CHECK_IN", "RESUME"):
+                    self.say("출근을 도와드릴게요." if resolved == "CHECK_IN" else "외출에서 돌아오셨군요. 복귀를 도와드릴게요.")
+                    return resolved
                 self.say("출근하시는 건가요, 아니면 외출하고 돌아오신 건가요?")
                 continue
             if intent in TASK_INTENTS:

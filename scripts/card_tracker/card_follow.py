@@ -244,6 +244,9 @@ class Params:
     predict_min_hz: float = 4.0       # 관측이 이보다 느리면 속도 외삽을 끄고 최신 위치만 쓴다
     blind_mm: float = 100.0
     blind_limit_s: float = 3.0
+    # 손목 특이점(J5≈0) 근처에서 servol 을 계속 보내면 컨트롤러가 J6 속도를 NaN 으로 계산해 보호 정지했다
+    # (실측 2026-12-03: 알람 1908 'velocity ff=-nan', 상태 3). J5 가 이 각도 안으로 들어오면 스트림을 멈추고 MoveJ 로 넘긴다.
+    singular_margin_deg: float = 15.0
     stage_mm: float = 0.0             # >0: 스트림은 손목을 돌리지 않고 카드 앞 접근점에서 이만큼 물러난 점까지, 나머지는 MoveJ
     follow_radius_mm: float = 150.0
     max_seconds: float = 20.0
@@ -401,6 +404,13 @@ def follow(robot, perception, view, first_card, calibration, params, clock, log,
         t_read = 0.5 * (t_read0 + clock.now())
         history.add(t_read, flange)
         tcp = tcp_from_flange(flange, tool)
+        read_joints = getattr(robot, "read_joints", None)
+        if read_joints is not None and not params.shadow and result.ticks:
+            j5 = math.remainder(float(read_joints()[4]), 180.0)
+            if abs(j5) < params.singular_margin_deg:
+                say(f"[추적] 손목이 특이점 근처(J5 {j5:.1f}°)라 스트림을 멈추고 관절 이동으로 넘깁니다.")
+                robot.publish_servol(servo_target(tcp, tcp, params), params, 1.0)
+                return finish("NEAR_SINGULAR")
 
         got_good = False
         for obs in perception.poll():
@@ -664,6 +674,9 @@ class ServolStream:
 
     def read_flange(self):
         return self.robot.flange()
+
+    def read_joints(self):
+        return [float(v) for v in self.robot.request("joints").pos]
 
     def publish_servol(self, pose, params, scale=1.0):
         message = self.Message()

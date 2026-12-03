@@ -935,9 +935,10 @@ class LabMotion:
         print("[카드] 수납함 고정 상판 위에 놓았습니다.", flush=True)
 
     def grab_card(self, tracker, view, target, *, lift_mm=None):
-        """v5 카드 집기: MoveJ 접근 → 저속 진입 → RG2 닫기 → 카드 방향으로 들기 → 접근점 복귀(카드를 쥔 채 끝남).
+        """v5 카드 집기: MoveJ 접근(카드 따라가기) → 저속 진입 → RG2 닫기 → 들기 → 접근점 복귀(카드를 쥔 채 끝남).
 
-        lift_mm: 카드 방향(손끝 +Z 반대)으로 드는 거리. None 이면 v5 기본(LIFT_MM). 꽂이에서 뽑을 때는 더 길게.
+        lift_mm: 카드 방향(손끝 +Z 반대)으로 드는 거리. None 이면 v5 기본(LIFT_MM). 꽂이에서 뽑을 때(퇴근)는 더 길게 주고,
+        그때는 멈춰 있는 카드라 따라가기(servol)를 쓰지 않는다.
         """
         import numpy as np
         from track_card_v5 import GRIPPER_SETTLE_SECONDS, make_approach_plan

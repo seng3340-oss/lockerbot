@@ -422,6 +422,9 @@ class LabEntryFollowTests(unittest.TestCase):
         follow.assert_not_called()
 
     def test_aborted_follow_returns_to_the_view_and_raises(self):
+        for outcome in ("LOST_CARD", "NEAR_SINGULAR"):
+            value, motion, tracker, stream, follow = self.follow_card(outcome=outcome)
+            self.assertIsInstance(value, lab.CardRetry)
         value, motion, tracker, stream, follow = self.follow_card(outcome="LOST_CARD")
         self.assertIsInstance(value, RuntimeError)
         stream.end.assert_called_once()
@@ -499,6 +502,31 @@ class SingularityGuardTests(unittest.TestCase):
         result, _ = self.run_with_j5([80.])
         self.assertEqual(result.outcome, "ARRIVED")
 
-    def test_lab_entry_treats_near_singular_like_arrival(self):
-        source = Path(lab.__file__).read_text()
-        self.assertIn('result.outcome not in ("ARRIVED", "NEAR_SINGULAR")', source)
+    def test_store_badge_goes_back_says_so_and_retries_with_a_new_observation(self):
+        motion = object.__new__(lab.LabMotion)
+        motion.teaching, motion.robot, motion.card_user = {}, Mock(), "jihwan"
+        motion.card_holder = Mock()
+        motion.card_holder.slot.return_value = types.SimpleNamespace(pre_place=types.SimpleNamespace(posx=[0.] * 6))
+        motion.card_via_tray, motion.insert_card = Mock(), Mock()
+        motion.grab_card = Mock(side_effect=[lab.CardRetry("NEAR_SINGULAR"), None])
+        motion.say, new_target = Mock(), object()
+        motion.reacquire_card = Mock(return_value=new_target)
+        tracker = Mock()
+        tracker.tcp.return_value = ([1.] * 6, 2)
+        motion.store_badge(tracker, [0.] * 6, object(), 0.)
+        self.assertIn("다시 보여", motion.say.call_args.args[0])
+        self.assertIs(motion.grab_card.call_args.args[2], new_target)
+        motion.insert_card.assert_called_once()
+
+    def test_store_badge_gives_up_after_the_retry_limit(self):
+        motion = object.__new__(lab.LabMotion)
+        motion.teaching, motion.robot, motion.card_user = {}, Mock(), "jihwan"
+        motion.card_holder = Mock()
+        motion.card_holder.slot.return_value = types.SimpleNamespace(pre_place=types.SimpleNamespace(posx=[0.] * 6))
+        motion.grab_card = Mock(side_effect=lab.CardRetry("LOST_CARD"))
+        motion.say, motion.reacquire_card = Mock(), Mock()
+        tracker = Mock()
+        tracker.tcp.return_value = ([1.] * 6, 2)
+        with self.assertRaises(RuntimeError):
+            motion.store_badge(tracker, [0.] * 6, object(), 0.)
+        self.assertEqual(motion.grab_card.call_count, lab.CARD_RETRY_MAX)

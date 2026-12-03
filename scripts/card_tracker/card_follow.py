@@ -245,7 +245,7 @@ class Params:
     blind_mm: float = 100.0
     blind_limit_s: float = 3.0
     # 손목 특이점(J5≈0) 근처에서 servol 을 계속 보내면 컨트롤러가 J6 속도를 NaN 으로 계산해 보호 정지했다
-    # (실측 2026-12-03: 알람 1908 'velocity ff=-nan', 상태 3). J5 가 이 각도 안으로 들어오면 스트림을 멈추고 MoveJ 로 넘긴다.
+    # (실측 2026-12-03: 알람 1908 'velocity ff=-nan', 상태 3). J5 가 이 각도 안으로 들어오면 스트림을 멈춘다(lab_entry 가 관측 자세로 돌아가 다시 시도).
     singular_margin_deg: float = 15.0
     stage_mm: float = 0.0             # >0: 스트림은 손목을 돌리지 않고 카드 앞 접근점에서 이만큼 물러난 점까지, 나머지는 MoveJ
     follow_radius_mm: float = 150.0
@@ -408,7 +408,7 @@ def follow(robot, perception, view, first_card, calibration, params, clock, log,
         if read_joints is not None and not params.shadow and result.ticks:
             j5 = math.remainder(float(read_joints()[4]), 180.0)
             if abs(j5) < params.singular_margin_deg:
-                say(f"[추적] 손목이 특이점 근처(J5 {j5:.1f}°)라 스트림을 멈추고 관절 이동으로 넘깁니다.")
+                say(f"[추적] 손목이 특이점 근처(J5 {j5:.1f}°)라 스트림을 멈추고 카드 관측 자세로 돌아갑니다.")
                 robot.publish_servol(servo_target(tcp, tcp, params), params, 1.0)
                 return finish("NEAR_SINGULAR")
 

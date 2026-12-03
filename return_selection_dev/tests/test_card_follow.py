@@ -341,6 +341,7 @@ class LabEntryFollowTests(unittest.TestCase):
         motion = object.__new__(lab.LabMotion)
         motion.teaching, motion.robot = {}, Mock()
         motion.card_holder, motion.card_user = Mock(), "jihwan"
+        motion.card_holder.slot.return_value = types.SimpleNamespace(pre_place=types.SimpleNamespace(posx=[0.] * 6))
         motion.card_reach_mm, motion.soft_grip = 0., False
         motion.choose_card_route = Mock(return_value=(self.approach, self.grasp, self.retreat))
         motion.enter_card, motion.insert_card = Mock(), Mock()

@@ -10,6 +10,7 @@ PROJECT_ROOT = ROOT.parents[1]
 # The Korean streaming ASR model is downloaded by `bash scripts/lockerbot.sh setup` (too large for git).
 ASR_MODEL = PROJECT_ROOT / "models/sherpa-onnx-streaming-zipformer-korean-2024-06-16"
 WAKE_MODEL = ROOT / "hello_rokey_8332_32.tflite"
+TABLET_WAKE_THRESHOLD = 0.20
 FRAME_BYTES = 2560
 
 
@@ -41,7 +42,7 @@ class VoiceSession:
         samples = np.frombuffer(frame, dtype="<i2")
         if self.stream is None:
             scores = self.wake.predict(samples)
-            if scores[WAKE_MODEL.stem] > 0.3:
+            if scores[WAKE_MODEL.stem] > TABLET_WAKE_THRESHOLD:
                 self.stream = self.recognizer.create_stream()
                 return "wake", ""
             return None

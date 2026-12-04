@@ -21,6 +21,19 @@ def test_rules_defer_anything_with_items_negation_or_needs(text):
     assert rules_stage(text)[1] is False
 
 
+@pytest.mark.parametrize("text", ["나 퇴근할 거야 이어폰이랑 립밤 좀 줄 수 있어?", "립밤 좀 꺼내 주실 수 있나요?"])
+def test_a_request_phrased_as_a_question_is_not_a_status_query(text):
+    # real run: "…줄 수 있어?" matched the status-query rule ("있어?") and was trusted as QUERY
+    parsed, confident = rules_stage(text)
+    assert parsed["intent"] != "QUERY" and confident is False
+
+
+@pytest.mark.parametrize("text", ["내 립밤 어디 있어?", "차키 보관돼 있어?"])
+def test_a_plain_status_question_is_still_a_query(text):
+    parsed, confident = rules_stage(text)
+    assert confident and parsed["intent"] == "QUERY"
+
+
 def test_rules_short_yes_no_only_when_plain():
     assert rules_stage("응 그걸로 해", "lip") == ({"intent": "YES"}, True)
     assert rules_stage("응 근데 이어폰만", "lip")[1] is False

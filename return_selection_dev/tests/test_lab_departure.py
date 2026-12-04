@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -167,7 +168,7 @@ class PressSlideTests(unittest.TestCase):
         self.assertLess(calls.index(lift), calls.index(safe))
         self.assertLess(calls.index(safe), calls.index(reset))
         descent = self.activity.guarded.call_args
-        self.assertAlmostEqual(34. - lab.PRESS_EXTRA_MM, descent.args[0][2])
+        self.assertAlmostEqual(10. + lab.PRESS_FLOOR_GUARD_MM, descent.args[0][2])  # searched down to the floor guard
         self.assertAlmostEqual(lab.PRESS_FORCE_N, descent.kwargs["monitor"].limit_z)
 
     def test_on_contact_it_drags_in_strokes_at_the_contact_height(self):
@@ -182,7 +183,12 @@ class PressSlideTests(unittest.TestCase):
             self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
         strokes = [c.args[0] for c in self.activity.guarded.call_args_list[1:]]
         self.assertEqual(2, len(strokes))  # 20 mm in 10 mm strokes
-        self.assertTrue(all(abs(p[2] - 32.5) < 1e-9 for p in strokes))
+        drag_z = 32.5 + lab.PRESS_RELIEF_MM  # eased off the touch before dragging
+        self.assertTrue(all(abs(p[2] - drag_z) < 1e-9 for p in strokes))
+        relief = self.activity.line.call_args_list[0]
+        self.assertEqual([80., 13., drag_z, 0., 180., 0.], relief.args[0])
+        calls = [c[0] for c in self.activity.mock_calls]
+        self.assertLess(calls.index("line"), calls.index("calibrate", calls.index("line")))  # baseline after easing off
         self.assertAlmostEqual(33., strokes[-1][1])
         self.assertEqual(str(lab.RG2_IDLE_OPENING), self.activity.robot.gripper.call_args.args[0])
 
@@ -191,6 +197,35 @@ class PressSlideTests(unittest.TestCase):
             self.motion.press_slide(record(), self.slide, 14., [0., 180., 0.])  # a 4 mm flat item on a z = 10 floor
         lowest = self.activity.guarded.call_args.args[0][2]
         self.assertGreaterEqual(lowest, 10. + lab.PRESS_FLOOR_GUARD_MM - 1e-9)
+
+    def test_it_keeps_going_down_past_a_camera_top_that_is_too_high(self):
+        # real run: the camera top was ~10 mm above the real lip balm; stopping 4 mm below it never touched
+        contact = [80., 13., 25., 0., 180., 0.]  # 9 mm below the 34 mm the camera reported
+        def guard(target, *, speed, monitor):
+            if self.activity.guarded.call_count == 1:
+                self.assertLess(target[2], 25.)
+                monitor.peak_z = 3.5
+                raise PushForceExceeded("닿음")
+        self.activity.guarded.side_effect = guard
+        self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0),
+                                               ([80., 33., 25., 0., 180., 0.], 0)]
+        with patch("builtins.print"):
+            self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
+        self.assertTrue(all(abs(c.args[0][2] - 25. - lab.PRESS_RELIEF_MM) < 1e-9
+                            for c in self.activity.guarded.call_args_list[1:]))
+
+    def test_a_touch_just_above_the_floor_is_not_dragged(self):
+        from lab_push_force import SlideRecovered
+
+        contact = [80., 13., 10. + lab.PRESS_FLOOR_GUARD_MM + 1., 0., 180., 0.]
+        def guard(target, *, speed, monitor):
+            monitor.peak_z = 3.5
+            raise PushForceExceeded("닿음")
+        self.activity.guarded.side_effect = guard
+        self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0)]
+        with patch("builtins.print"), patch.object(dep.time, "sleep"), self.assertRaisesRegex(SlideRecovered, "바닥"):
+            self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
+        self.assertEqual(1, self.activity.guarded.call_count)  # no drag stroke
 
     def test_a_failed_drag_stroke_aborts_without_a_lift_or_gripper_command(self):
         contact = [80., 13., 32.5, 0., 180., 0.]
@@ -207,7 +242,8 @@ class PressSlideTests(unittest.TestCase):
         with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "자동 닫기 보류"):
             self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
         self.assertEqual(2, self.activity.guarded.call_count)
-        self.activity.line.assert_not_called()
+        self.activity.line.assert_called_once()  # only the small ease-off after the touch, no lift after the failure
+        self.assertAlmostEqual(32.5 + lab.PRESS_RELIEF_MM, self.activity.line.call_args.args[0][2])
         self.activity.robot.gripper.assert_called_once_with("c")
 
 
@@ -241,9 +277,9 @@ class CardTests(unittest.TestCase):
         motion.card_to_tray.assert_called_once()
         xy = motion.card_to_tray.call_args.args[0]
         self.assertTrue(200. <= xy[0] <= 500. and -100. <= xy[1] <= 100.)
-        raised, vertical = (c.args[0] for c in motion.line.call_args_list[:2])
-        self.assertAlmostEqual(300. + dep.CARD_RAISE_MM, raised[2])  # straight up first
-        self.assertEqual(raised[:3], vertical[:3])
+        self.assertEqual(1, motion.line.call_count)  # no extra straight raise after the pull (singularity)
+        vertical = motion.line.call_args.args[0]
+        self.assertEqual(motion.robot.tcp.return_value[0][:3], vertical[:3])  # turned where the pull ended
         self.assertEqual(180., vertical[4])  # then the tool turned straight down
         self.assertFalse(motion.card_to_tray.call_args.kwargs["via_tray_scan"])  # carried vertical to the tray
         self.assertEqual(1, motion.joint.call_count)  # only the holder view before looking; none after the grab
@@ -519,17 +555,116 @@ class ReturnItemTests(unittest.TestCase):
         calls = [c[0] for c in motion.mock_calls]
         self.assertLess(calls.index("grip_item"), calls.index("lower_to_place"))
 
+    def test_the_tray_map_marks_where_the_item_really_lies_and_the_next_one_avoids_it(self):
+        # real run: items from the same departure were put partly on top of each other. The map held only the planned
+        # polygon; the item really lay ~2 cm off it (grasp offset, smaller top-face outline).
+        tray, _ = dep.tray_occupancy(TEACHING)
+        lip = space.ItemShape("lip_balm", box(-36, 36, -10, 10), 42., 90., 20.)
+        placement, _ = space.plan_slot(tray, lip)
+        actual = (placement.xy[0] + 22., placement.xy[1] + 18.)
+        real_outline = tuple(map(tuple, box(-40, 40, -13, 13)))  # wider than the drawer top face
+        found = ItemDetection("lip_balm", (*actual, 20.), 26., 90., real_outline)
+        other = ItemDetection("candy_can", (450., 60., 30.), 60., None, tuple(map(tuple, box(-30, 30, -30, 30))))
+        with patch("builtins.print"):
+            dep.Departure.mark_tray(tray, placement, "lip_balm", 20., found, [found, other])
+        cell = lambda xy: tuple(np.round(tray.grid.to_px(np.array([xy]))[0]).astype(int))
+        col, row = cell((actual[0] + 39., actual[1]))  # inside the real outline, outside the planned one
+        self.assertTrue(tray.occupied[row, col])
+        col, row = cell((450., 60.))
+        self.assertTrue(tray.occupied[row, col])  # another item seen in the same scan is blocked where it is now
+        nxt, _ = space.plan_slot(tray, space.ItemShape("ear_phone_case", box(-23, 23, -28, 28), 68., 0., 46.))
+        real = tray.grid.fill(box(-40, 40, -13, 13) + np.array(actual)) > 0
+        self.assertFalse((tray.grid.fill(nxt.polygon) > 0)[real].any())
+
+    def test_items_on_the_tray_keep_a_wider_gap_than_in_the_drawer(self):
+        import cv2
+        tray, _ = dep.tray_occupancy(TEACHING)
+        self.assertEqual(dep.TRAY_ITEM_CLEARANCE_MM, tray.item_clearance_mm)
+        self.assertEqual(space.ITEM_CLEARANCE_MM, occupancy([box(60, 100, 40, 60)], ["car_key"]).item_clearance_mm)
+        first, _ = space.plan_slot(tray, space.ItemShape("lip_balm", box(-36, 36, -10, 10), 42., 90., 20.))
+        tray.add_item(first.polygon, "lip_balm", 20.)
+        second, _ = space.plan_slot(tray, space.ItemShape("car_key", box(-35, 35, -17, 17), 57., 90., 35.))
+        a = (tray.grid.fill(first.polygon) == 0).astype(np.uint8)
+        gap = cv2.distanceTransform(a, cv2.DIST_L2, 5) * tray.grid.step
+        self.assertGreaterEqual(float(gap[tray.grid.fill(second.polygon) > 0].min()),
+                                dep.TRAY_ITEM_CLEARANCE_MM - 2. * tray.grid.step)
+
+    def test_without_a_scanned_outline_the_planned_polygon_is_kept(self):
+        tray, _ = dep.tray_occupancy(TEACHING)
+        placement, _ = space.plan_slot(tray, space.ItemShape("car_key", box(-20, 20, -10, 10), 42., 90., 20.))
+        found = ItemDetection("car_key", (*placement.xy, 20.), 20., 0., ())
+        with patch("builtins.print"):
+            dep.Departure.mark_tray(tray, placement, "car_key", 20., found, [found])
+        self.assertTrue((tray.occupied & (tray.grid.fill(placement.polygon) > 0)).any())
+
     def test_an_item_against_the_wall_is_pressed_toward_the_middle_then_looked_at_again(self):
-        looks = [observation([box(60, 100, 3, 23)], ["car_key"]), observation([box(60, 100, 25, 45)], ["car_key"])]
-        motion, vision, placed = self.run_item(looks)
+        # lip balm: never taken across its length, so a wall on its short side means press-and-drag
+        looks = [observation([box(60, 100, 3, 23)], ["lip_balm"]), observation([box(60, 100, 25, 45)], ["lip_balm"])]
+        motion, vision, placed = self.run_item(looks, "lip_balm")
         motion.press_slide.assert_called_once()
         slide = motion.press_slide.call_args.args[1]
         self.assertGreater(slide.direction[1], 0.)
-        self.assertEqual(180., motion.press_slide.call_args.args[3][1])  # pressed with the tool straight down
-        self.assertAlmostEqual(0., math.sin(math.radians(motion.press_slide.call_args.args[3][0])))  # fingers along BASE X
+        angles = motion.press_slide.call_args.args[3]
+        tool = Rotation.from_euler("ZYZ", angles, degrees=True)
+        self.assertAlmostEqual(0., tool.apply([1., 0., 0.])[1], places=6)  # fingers along BASE X (parallel to the Y wall)
+        self.assertLess(tool.apply([0., 0., 1.])[1], 0.)  # leaned: the body moves away from the y = 0 wall
         self.assertEqual(2, vision.observe_drawer.call_count)  # looked again before picking
         pick = next(c.args[0] for c in motion.line.call_args_list if c.kwargs.get("speed") == 25.)
         self.assertAlmostEqual(35., pick[1], delta=2.)  # picked where it is after the drag
+
+    def test_an_item_against_a_left_right_wall_is_pressed_with_the_fingers_along_that_wall(self):
+        # real run: pressing with the fingers along BASE X put the finger joints into the left/right (X) wall
+        looks = [observation([box(3, 23, 30, 70)], ["lip_balm"]), observation([box(25, 45, 30, 70)], ["lip_balm"])]
+        motion, vision, placed = self.run_item(looks, "lip_balm")
+        motion.press_slide.assert_called_once()
+        self.assertGreater(motion.press_slide.call_args.args[1].direction[0], 0.)  # dragged away from the x = 0 wall
+        tool = Rotation.from_euler("ZYZ", motion.press_slide.call_args.args[3], degrees=True)
+        self.assertAlmostEqual(0., tool.apply([1., 0., 0.])[0], places=6)  # fingers along BASE Y (parallel to the X wall)
+        self.assertLess(tool.apply([0., 0., 1.])[0], 0.)  # leaned: the body moves away from the x = 0 wall
+
+    def test_the_press_tool_leans_away_from_the_wall_by_the_tilt_angle(self):
+        for closing, direction in ((90., (1., 0.)), (0., (0., 1.)), (-90., (-1., 0.)), (0., (0.6, 0.8))):
+            vertical = [math.remainder(closing - 180., 360.), 180., 0.]
+            before = Rotation.from_euler("ZYZ", vertical, degrees=True)
+            after = Rotation.from_euler("ZYZ", dep.tilt_away_from_wall(vertical, direction), degrees=True)
+            z = after.apply([0., 0., 1.])
+            self.assertAlmostEqual(dep.PRESS_TILT_DEG, math.degrees(math.acos(-z[2])), places=6)
+            flange = -z[:2]  # the body above the fingertips
+            self.assertAlmostEqual(1., float(flange @ direction) / float(np.linalg.norm(flange)), places=6)  # toward the drag
+            self.assertTrue(np.allclose(before.apply([1., 0., 0.])[:2], after.apply([1., 0., 0.])[:2], atol=0.02))
+
+    def test_the_lean_points_away_from_the_walls_seen_in_the_map(self):
+        cases = [(box(60, 100, 3, 23), (0., 1.)),       # against y = 0
+                 (box(3, 23, 30, 70), (1., 0.)),        # against x = 0
+                 (box(137, 157, 30, 70), (-1., 0.)),    # against x = 160
+                 (box(60, 100, 78, 98), (0., -1.)),     # against y = 100
+                 (box(2, 42, 2, 22), (0.7071, 0.7071))]  # in the x = 0 / y = 0 corner: the diagonal
+        for outline, expected in cases:
+            occ = occupancy([outline], ["car_key"])
+            away, walls = dep.away_from_walls(record(), occ, 0)
+            self.assertIsNotNone(away, outline)
+            self.assertTrue(np.allclose(away, expected, atol=1e-3), (outline, away, walls))
+        free = occupancy([box(60, 100, 40, 60)], ["car_key"])
+        self.assertEqual((None, ""), dep.away_from_walls(record(), free, 0))
+
+    def test_the_lean_follows_the_wall_not_the_drag(self):
+        # against the x = 0 wall but dragged along it (+Y): the body must still lean away from x = 0
+        looks = [observation([box(3, 23, 30, 70)], ["lip_balm"]), observation([box(25, 45, 30, 70)], ["lip_balm"])]
+        along = space.Slide(0, "lip_balm", (0., 1.), 20., (13., 50.), (13., 70.))
+        with patch.object(space, "plan_center_slide", return_value=(along, "")):
+            motion, vision, placed = self.run_item(looks, "lip_balm")
+        tool = Rotation.from_euler("ZYZ", motion.press_slide.call_args.args[3], degrees=True)
+        z = tool.apply([0., 0., 1.])
+        self.assertLess(z[0], 0.)                 # body toward +X, away from the wall
+        self.assertAlmostEqual(0., z[1], places=6)  # not toward the drag
+
+    def test_press_direction_follows_the_nearest_wall(self):
+        near_y = occupancy([box(60, 100, 3, 23)], ["car_key"])
+        near_x = occupancy([box(3, 23, 30, 70)], ["car_key"])
+        self.assertEqual(0., dep.press_closing_deg(near_y, 0, 10.))
+        self.assertEqual(180., dep.press_closing_deg(near_y, 0, 170.))
+        self.assertEqual(90., dep.press_closing_deg(near_x, 0, 80.))
+        self.assertEqual(-90., dep.press_closing_deg(near_x, 0, -100.))
 
     def test_candy_can_uses_a_clear_grasp_angle_before_dragging(self):
         looks = [observation([box(60, 100, 3, 23)], ["candy_can"]),
@@ -539,11 +674,68 @@ class ReturnItemTests(unittest.TestCase):
         motion.grip_item.assert_called_once_with("candy_can")
         self.assertEqual(1, vision.observe_drawer.call_count)
 
+    def _alternate_axes(self, label, outline, clear):
+        """Axes alternate_grasp tries for `label` with `outline`; `clear(closing, plan_closing)` decides room."""
+        occ = occupancy([outline], [label])
+        motion = Mock()
+        motion.teaching = TEACHING
+        motion.pose_reachable = lambda pose: True
+        departure = dep.Departure(motion, Mock(), np.eye(4), {1: record()}, correction=-10.)
+        departure.floor_offset[1] = -10.
+        first = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10., label=label, floor_offset=-10.)
+        tried = []
+
+        def clearance(occupancy, index, opening, closing, width, center=None):
+            tried.append(closing)
+            return None if clear(closing, first["closing"]) else "blocked"
+
+        with patch.object(space, "grasp_clearance", side_effect=clearance):
+            result = departure.alternate_grasp(1, occ, 0, first["closing"], first["width"])
+        return first, result, tried
+
+    def test_candy_can_and_car_key_try_the_short_side_then_the_long_side(self):
+        for label in ("candy_can", "car_key"):
+            off = lambda c, first: abs(math.remainder(c - first, 180.))
+            # short side blocked (and its +-10 deg), long side clear -> the long side
+            first, result, tried = self._alternate_axes(label, box(40, 110, 30, 60), lambda c, f: off(c, f) > 45.)
+            self.assertIsNotNone(result, label)
+            self.assertAlmostEqual(90., off(result["closing"], first["closing"]), delta=dep.SIDE_ALT_TOLERANCE_DEG + 0.5)
+            self.assertGreater(result["width"], first["width"] * dep.ALT_GRASP_WIDTH_FACTOR)  # 70 mm side, wider than 1.4x
+            near = [c for c in tried if off(c, first["closing"]) <= dep.SIDE_ALT_TOLERANCE_DEG + 0.5]
+            self.assertEqual(near, tried[:len(near)])  # the short side was tried first
+
+    def test_candy_can_is_not_round_no_oblique_axis(self):
+        # only oblique axes would have room: no alternate, so the caller presses and drags
+        first, result, tried = self._alternate_axes(
+            "candy_can", box(40, 110, 30, 60),
+            lambda c, f: abs(math.remainder(c - f, 90.)) > dep.SIDE_ALT_TOLERANCE_DEG)
+        self.assertIsNone(result)
+        self.assertTrue(all(abs(math.remainder(c - first["closing"], 90.)) <= dep.SIDE_ALT_TOLERANCE_DEG + 0.5 for c in tried))
+
+    def test_a_car_key_against_the_wall_is_taken_across_its_long_side_before_any_press(self):
+        looks = [observation([box(60, 100, 3, 23)], ["car_key"])]  # 40 x 20 mm, the short side blocked by the wall
+        motion, vision, _ = self.run_item(looks, "car_key")
+        motion.press_slide.assert_not_called()
+        motion.grip_item.assert_called_once_with("car_key")
+        self.assertEqual(1, vision.observe_drawer.call_count)
+
     def test_failure_before_dragging_still_requires_the_operator_to_check(self):
-        looks = [observation([box(60, 100, 3, 23)], ["car_key"])]
+        looks = [observation([box(60, 100, 3, 23)], ["lip_balm"])]
         with self.assertRaises(dep.ItemMotionError) as caught:
-            self.run_item(looks, slide_error=RuntimeError("도착 확인 실패"))
+            self.run_item(looks, "lip_balm", slide_error=RuntimeError("도착 확인 실패"))
         self.assertEqual("UNKNOWN", caught.exception.outcome)
+
+    def test_the_grasp_force_baseline_is_taken_at_the_pick_pose(self):
+        # real run (1F): baseline taken 80 mm higher -> stopped at exactly 3 N with nothing touched
+        motion = Mock()
+        departure = dep.Departure(motion, None, None, {1: record()}, correction=0.)
+        plan = {"pick": [80., 50., 10., 0., 180., 0.], "lower_pick": [80., 50., 0., 0., 180., 0.],
+                "above": [80., 50., 100., 0., 180., 0.]}
+        departure.lower_for_grasp(plan)
+        calls = [c[0] for c in motion.mock_calls]
+        self.assertEqual(["line", "calibrate_force", "guarded_line"], [c for c in calls if c in
+                                                                        ("line", "calibrate_force", "guarded_line")])
+        self.assertEqual(plan["pick"], motion.line.call_args.args[0])
 
     def test_extra_descent_retracts_if_it_hits_something(self):
         motion = Mock()
@@ -845,9 +1037,33 @@ class GraspPlacementTests(unittest.TestCase):
         alternate = departure.alternate_grasp(1, occ, 0, first["closing"], first["width"])
         self.assertIsNotNone(alternate)
         self.assertGreater(alternate["width"], first["width"])  # across the longer side instead
+        self.assertLessEqual(abs(math.remainder(alternate["closing"] - first["closing"], 90.)), dep.SIDE_ALT_TOLERANCE_DEG)
         self.assertLessEqual(alternate["width"], first["width"] * dep.ALT_GRASP_WIDTH_FACTOR)
         self.assertIsNone(space.grasp_clearance(occ, 0, alternate["opening"] / 10., alternate["closing"],
                                                 alternate["width"], center=alternate["center"]))
+
+    def test_a_square_item_is_never_taken_across_its_diagonal(self):
+        # real run: the earphone case blocked at 0 deg (wall) was taken at 45 deg (width 61 mm < 46 x 1.4) and the
+        # fingers came down on its rounded corner. Only the sides may be tried; with both blocked, no alternate.
+        occ = occupancy([box(40, 60, 86, 116)], ["ear_phone_case"])
+        motion = Mock()
+        motion.teaching = TEACHING
+        motion.pose_reachable = lambda pose: True
+        departure = dep.Departure(motion, Mock(), np.eye(4), {1: record()}, correction=-10.)
+        departure.floor_offset[1] = -10.
+        plan = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10., label="ear_phone_case", floor_offset=-10.)
+        tried = []
+
+        def clearance(occupancy, index, opening, closing, width, center=None):
+            tried.append(closing)
+            near_side = abs(math.remainder(closing - plan["closing"], 90.)) <= dep.SIDE_ALT_TOLERANCE_DEG
+            return "blocked" if near_side else None  # only the diagonals would have room
+
+        with patch.object(space, "grasp_clearance", side_effect=clearance):
+            self.assertIsNone(departure.alternate_grasp(1, occ, 0, plan["closing"], plan["width"]))
+        self.assertTrue(tried)
+        self.assertTrue(all(abs(math.remainder(c - plan["closing"], 90.)) <= dep.SIDE_ALT_TOLERANCE_DEG + 0.5
+                            for c in tried))
 
     def test_a_long_thin_item_is_never_taken_across_its_length(self):
         occ = occupancy([box(8, 80, 40, 60)], ["lip_balm"])  # 72 x 20 mm against the wall: only the short axis is sensible
@@ -924,6 +1140,32 @@ class WallMergeTests(unittest.TestCase):
         slide, why = space.plan_center_slide(occ, 0, width + 22., axis, width)
         self.assertIsNotNone(slide, why)
         self.assertLess(slide.direction[1], 0.)  # away from the wall
+
+
+    def test_a_real_lip_balm_jammed_against_a_slanted_wall_is_dragged_away_not_stopped_at_0_mm(self):
+        # real run (2F): the outline reached past the slightly slanted +Y wall. Counting every newly covered cell of the
+        # wall band stopped the drag at 0 mm (one 2 mm cell at its end) although it moved AWAY from the wall.
+        import json
+        data = np.load(Path(__file__).with_name("data_lip_balm_against_slanted_wall_2F.npz"), allow_pickle=True)
+        floor = json.loads(str(data["floor"]))
+        observation = space.DrawerObservation(data["points"].astype(float), [np.asarray(p, float) for p in data["polygons"]],
+                                              0, 0, list(data["labels"]))
+        occ = space.build_occupancy(floor, observation, unknown_blocks=False)
+        index = dep.find_object(occ, "lip_balm")
+        plan = dep.drawer_pick(floor, occ.objects[index], TEACHING, -10., label="lip_balm", floor_offset=-10.)
+        self.assertIsNotNone(space.grasp_clearance(occ, index, plan["opening"] / 10., plan["closing"], plan["width"]))
+        slide, why = space.plan_center_slide(occ, index, plan["opening"] / 10., plan["closing"], plan["width"])
+        self.assertIsNotNone(slide, why)
+        self.assertLess(slide.direction[1], -0.9)  # away from the +Y wall
+        self.assertEqual(180., abs(dep.press_closing_deg(occ, index, plan["closing"])))  # fingers along that wall
+
+    def test_a_drag_into_a_wall_is_still_not_planned(self):
+        occ = occupancy([box(60, 100, 10, 30)], ["car_key"])  # 10 mm from the y = 0 wall
+        obj = occ.objects[0]
+        with patch.object(space, "drawer_center_mm", return_value=np.array([80., -40.])):  # "middle" behind the wall
+            slide, why = space.plan_center_slide(occ, 0, 40., 90., 20.)
+        self.assertIsNone(slide)
+        self.assertIn("막힘", why)
 
 
 class PerUserItemTests(unittest.TestCase):

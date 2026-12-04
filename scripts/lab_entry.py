@@ -100,8 +100,9 @@ PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 DRAWER_ZONE_MARGIN_MM = 40.  # 서랍 바닥 영역에서 이만큼 바깥까지, 바닥 위 DRAWER_ZONE_MIN_Z_MM 이상이면 '서랍 위 작업 구역'
 DRAWER_ZONE_MIN_Z_MM = 30.
 PRESS_FORCE_N = 3.  # 벽쪽 물품을 위에서 누를 때: 수직 외력이 이만큼 변하면 닿은 것으로 보고 멈춘다(2층 서랍 보호)
-PRESS_EXTRA_MM = 4.  # 측정한 윗면보다 이만큼 아래까지만 내려가 본다(닿지 않으면 허공이므로 끌지 않음)
-PRESS_FLOOR_GUARD_MM = 3.  # 누르는 손끝은 서랍 바닥 위 이 높이 아래로 내려가지 않는다
+PRESS_FLOOR_GUARD_MM = 3.  # 누르는 손끝은 서랍 바닥 위 이 높이까지 닿는 곳을 찾으며 내려간다(그 아래로는 안 감)
+PRESS_MIN_CONTACT_MM = 6.  # 바닥 위 이 높이보다 낮은 접촉은 물품이 아니라 바닥으로 보고 끌지 않는다
+PRESS_RELIEF_MM = 1.5  # 윗면에 닿아 멈춘 뒤 이만큼 들어 누르는 힘을 빼고 그 높이로 끈다(멈출 때 더 눌려 세게 누른 채 끌던 문제)
 PRESS_SPEED_MM_S = 5.
 GUARDED_STALL_SECONDS = 1.5  # a watched move whose position has not changed for this long has stopped
 GUARDED_ARRIVE_MM = 1.5
@@ -1417,10 +1418,12 @@ class LabMotion:
         """Take room for the fingers: press the item's top with the closed, vertical gripper and drag it toward the
         middle of the drawer (it slides with the fingertips by friction).
 
-        1) above the top-face centre (depth outline centre), 2) slow descent watched by the force sensor: it must
-        touch (vertical change PRESS_FORCE_N) before PRESS_EXTRA_MM below the measured top -- no contact means the
-        fingertips would only sweep air, so nothing is dragged, 3) drag in SLIDE_STROKE_MM strokes at the contact
-        height, stopping on a sideways jam or harder pressing, 4) straight up. Raises on any failed stage.
+        1) above the top-face centre (depth outline centre), 2) slow descent watched by the force sensor until it
+        touches (vertical change PRESS_FORCE_N), searching down to PRESS_FLOOR_GUARD_MM above the floor: the camera
+        top was up to ~10 mm too high on the real robot, so stopping a few mm below it never reached the item. No
+        contact, or a contact lower than PRESS_MIN_CONTACT_MM above the floor (the floor, not the item), means nothing
+        is dragged, 3) ease off PRESS_RELIEF_MM above the contact, then drag in SLIDE_STROKE_MM strokes at that height,
+        stopping on a sideways jam or harder pressing, 4) straight up. Raises on any failed stage.
         """
         import numpy as np
         import lab_drawer_space as space
@@ -1429,7 +1432,7 @@ class LabMotion:
         a, b, c = space.floor_plane(floor)
         sx, sy = slide.start_xy
         floor_z = a * sx + b * sy + c + floor_offset
-        bottom = max(top_z - PRESS_EXTRA_MM, floor_z + PRESS_FLOOR_GUARD_MM)
+        bottom = floor_z + PRESS_FLOOR_GUARD_MM
         if bottom >= top_z:
             raise RuntimeError(f"{slide.label}: 물품이 너무 낮아 위에서 누를 수 없습니다.")
         above = [sx, sy, top_z + 20., *angles]
@@ -1438,7 +1441,8 @@ class LabMotion:
         if not all(self.pose_reachable(p) for p in (above, lowest, [ex, ey, bottom, *angles])):
             raise RuntimeError(f"{slide.label}: 누르기·끌기 자세에 도달할 수 없습니다.")
         print(f"[누르고 끌기] {slide.label}: 윗면 Z {top_z:.1f} mm 를 위에서 눌러 {slide.direction} 방향으로 "
-              f"{slide.distance_mm:.0f} mm 끕니다(접촉 {PRESS_FORCE_N:g} N, 최저 Z {bottom:.1f} mm).", flush=True)
+              f"{slide.distance_mm:.0f} mm 끕니다(접촉 {PRESS_FORCE_N:g} N, 닿을 때까지 최저 Z {bottom:.1f} mm = 바닥 + "
+              f"{PRESS_FLOOR_GUARD_MM:g} mm).", flush=True)
         if self.soft_grip:
             self.robot.gripper(str(RG2_IDLE_OPENING))
             self.set_grip_force(PUSH_GRIP_FORCE_N)
@@ -1462,15 +1466,23 @@ class LabMotion:
             contact, _ = self.robot.tcp()
             if not bottom - 2. <= contact[2] <= top_z + 2.:
                 raise RuntimeError(f"물품 윗면 높이 범위 밖에서 접촉했습니다(Z {contact[2]:.1f} mm).")
-            print(f"[누르고 끌기] 윗면에 닿았습니다(Z {contact[2]:.1f} mm, 수직 {press.peak_z:.1f} N). 끌기 시작.", flush=True)
+            if contact[2] < floor_z + PRESS_MIN_CONTACT_MM:
+                raise RuntimeError(f"바닥 바로 위(Z {contact[2]:.1f} mm, 바닥 {floor_z:.1f} mm)에서 닿았습니다. "
+                                   "물품이 아니라 바닥일 수 있어 끌지 않습니다.")
+            # The stop after the 3 N touch overshoots a little: on a hard item that is several newtons more. Ease off
+            # before measuring the drag baseline so the fingertips only rest on the item while dragging.
+            drag_z = contact[2] + PRESS_RELIEF_MM
+            print(f"[누르고 끌기] 윗면에 닿았습니다(Z {contact[2]:.1f} mm, 수직 {press.peak_z:.1f} N). "
+                  f"{PRESS_RELIEF_MM:g} mm 들어 힘을 빼고 Z {drag_z:.1f} mm 에서 끕니다.", flush=True)
+            self.line([*contact[:2], drag_z, *angles], speed=PRESS_SPEED_MM_S)
             drag = ForceMonitor(PUSH_FORCE_LIMIT_N, down_ratio=SLIDE_EXTRA_DOWN_N / PUSH_FORCE_LIMIT_N)
-            self.calibrate_force(drag)  # baseline includes the press: only extra resistance counts
+            self.calibrate_force(drag)  # baseline includes the light press: only extra resistance counts
             start = np.asarray(contact[:2])
             end = np.array(slide.end_xy) + (start - np.array(slide.start_xy))
             steps = max(1, int(math.ceil(slide.distance_mm / SLIDE_STROKE_MM)))
             for index in range(1, steps + 1):
                 xy = start + (end - start) * index / steps
-                self.guarded_line([*xy.tolist(), contact[2], *angles], speed=SLIDE_SPEED_MM_S, monitor=drag)
+                self.guarded_line([*xy.tolist(), drag_z, *angles], speed=SLIDE_SPEED_MM_S, monitor=drag)
             current, _ = self.robot.tcp()
             self.line([*current[:2], max(current[2], top_z) + 30., *current[3:]], speed=30.)
             self.robot.gripper(str(RG2_IDLE_OPENING))

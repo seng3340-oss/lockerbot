@@ -30,8 +30,12 @@ CANDY_GRASP_STEP_DEG = 5
 REFINE_MATCH_MM = 25.  # the close look must find the item within this of the drawer-wide estimate
 REFINE_MAX_SHIFT_MM = 15.  # a larger correction than this means something is wrong: stop instead of picking
 ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the item is at most this much wider across it
+SIDE_ALT_TOLERANCE_DEG = 10.  # earphone case, candy can, car key: only across a pair of sides (+-this), never diagonally
+SIDES_THEN_LONG_LABELS = ("candy_can", "car_key")  # short side first, then the long side, then press-and-drag
 GRASP_LATERAL_SHIFT_MM = 0.  # constant shift of the pick point along the closing direction (tool +X), for a measured offset
 DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
+TRAY_ITEM_CLEARANCE_MM = 20.  # tray: gap between items (drawers keep 8 mm). Absorbs the item sitting 1-2 cm off the
+#   planned grasp point in the fingers, which the tray camera cannot see before the release
 TRAY_CONFIRM_MM = 30.  # a scanned item this close to where it was placed confirms the placement
 CARD_TAUGHT_TOLERANCE_MM = 25.  # the vision grasp point must be this close (XY) to the taught card_pick pose
 DRAWER_FLOOR_OFFSET_MM = -10.  # the camera reads the drawer floor ~10 mm too high (check-in's placement drops from ~10 mm up):
@@ -42,7 +46,8 @@ FLOOR_PROBE_DOWN_MM = 14.  # look this far below the camera's floor estimate; no
 FLOOR_PROBE_ABOVE_MM = 40.
 FLOOR_PROBE_FREE_RADIUS_MM = 24.  # the probe spot must have this much free floor around it
 FLOOR_OFFSET_RANGE_MM = (-14., 4.)  # a believable difference between the touched floor and the camera estimate
-CARD_RAISE_MM = 60.  # after pulling the card out: straight up this much before turning the tool vertical
+PRESS_TILT_DEG = 10.  # press-and-drag: the gripper leans this much away from the wall (fingertips stay on the item)
+PRESS_NEAR_WALL_MM = 15.  # a wall this close to the item's outline is one the gripper must lean away from
 CARD_FALL_MM = 90.  # a released card tips over: keep this much tray room on both sides of the release point
 
 
@@ -149,6 +154,71 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.
             "lower_pick": lower_pick, "center": (cx, cy), "outline": outline - center}
 
 
+def press_closing_deg(occupancy, index, grasp_closing_deg):
+    """Closing direction (BASE deg) of the closed gripper that presses and drags item `index`.
+
+    The finger joints and the gripper body are widest along the closing axis, so that axis is laid parallel to the
+    wall the item is nearest to: along BASE X for a front/back (Y) wall, along BASE Y for a left/right (X) wall.
+    (Always pressing along BASE X put the finger joints into the left/right walls on the real robot.)
+    Of the two signs the one nearer the grasp axis is used, so the wrist turns least.
+    """
+    import lab_drawer_space as space
+
+    polygon = occupancy.objects[index].polygon
+    gap_x = min(space.wall_gap_mm(occupancy, polygon, d) for d in ((1., 0.), (-1., 0.)))
+    gap_y = min(space.wall_gap_mm(occupancy, polygon, d) for d in ((0., 1.), (0., -1.)))
+    radians = math.radians(grasp_closing_deg)
+    if gap_x < gap_y:  # nearest wall is a left/right one: fingers along BASE Y
+        return 90. if math.sin(radians) >= 0. else -90.
+    return 0. if math.cos(radians) >= 0. else 180.
+
+
+def away_from_walls(floor, occupancy, index, near_mm=None):
+    """Unit BASE XY direction pointing away from the drawer walls item `index` lies against, from the observed map.
+
+    The walls are the four edges of the taught drawer floor (they may be slightly slanted in BASE). For each edge the
+    distance from the item's observed outline is measured (negative when the outline reaches past it); every edge within
+    `near_mm` adds its inward normal, so an item in a corner gets the diagonal.
+    Returns (direction, description) or (None, "") when no wall is that close.
+    """
+    near = PRESS_NEAR_WALL_MM if near_mm is None else near_mm
+    corners = np.asarray(floor["corners_base_mm"], dtype=float)[:, :2]
+    middle = corners.mean(axis=0)
+    polygon = np.asarray(occupancy.objects[index].polygon, dtype=float)
+    away, touching = np.zeros(2), []
+    for a, b in zip(corners, np.roll(corners, -1, axis=0)):
+        edge = (b - a) / np.linalg.norm(b - a)
+        inward = np.array([-edge[1], edge[0]])
+        if (middle - a) @ inward < 0.:
+            inward = -inward
+        gap = float(((polygon - a) @ inward).min())
+        if gap <= near:
+            away += inward
+            side = ("+X" if inward[0] < 0 else "-X") if abs(inward[0]) > abs(inward[1]) else ("+Y" if inward[1] < 0 else "-Y")
+            touching.append(f"{side} 벽 {gap:.0f} mm")
+    norm = float(np.linalg.norm(away))
+    if norm < 1e-9:
+        return None, ""
+    return tuple(float(v) for v in away / norm), ", ".join(touching)
+
+
+def tilt_away_from_wall(angles, direction, tilt_deg=None):
+    """ZYZ angles of the pressing tool leaned `tilt_deg` toward `direction` (away from the wall, see away_from_walls).
+
+    The TCP (fingertips) stays where it is; the gripper body above it moves toward `direction`, so the tool Z
+    (flange -> fingertips) gains a horizontal part pointing back toward the wall. Straight down, the finger joints and
+    the body still touched the side wall on the real robot.
+    """
+    from scipy.spatial.transform import Rotation
+
+    tilt = PRESS_TILT_DEG if tilt_deg is None else tilt_deg
+    d = np.array([float(direction[0]), float(direction[1]), 0.])
+    d /= np.linalg.norm(d)
+    axis = np.array([-d[1], d[0], 0.])  # rotating tool Z (down) about this axis tips it toward -direction
+    tilted = Rotation.from_rotvec(axis * math.radians(tilt)) * Rotation.from_euler("ZYZ", angles, degrees=True)
+    return [float(v) for v in tilted.as_euler("ZYZ", degrees=True)]
+
+
 def _tool_x(angles):
     from scipy.spatial.transform import Rotation
 
@@ -196,7 +266,8 @@ def tray_occupancy(teaching, detections=()):
     corners = np.array([[left, front, z], [right, front, z], [right, back, z], [left, back, z]])
     grid = space.make_grid(corners[:, :2])
     quad = grid.fill(corners[:, :2])
-    occupancy = space.Occupancy(grid, quad, np.zeros_like(quad, dtype=bool), 1., True, "반환 트레이")
+    occupancy = space.Occupancy(grid, quad, np.zeros_like(quad, dtype=bool), 1., True, "반환 트레이",
+                                item_clearance_mm=TRAY_ITEM_CLEARANCE_MM)
     for item in detections:
         if len(item.footprint) >= 3:
             occupancy.add_item(np.asarray(item.footprint, dtype=float) + item.xyz[:2])
@@ -324,23 +395,31 @@ class Departure:
     def alternate_grasp(self, level, occupancy, index, closing_deg, width_mm):
         """Find the closest clear, reachable closing axis for an item whose first choice has no room for the fingers.
 
-        A candy can (round) may close across any axis. Any other item only across axes where it is not much wider than
-        its first choice (an earphone case 46 x 56 mm may be taken across its 56 mm side when the wall is on the 46 mm
-        side; a 20 x 72 mm lip balm never across its length).
+        The axes are tried nearest the first choice (the short side) first, in CANDY_GRASP_STEP_DEG steps.
+        - candy can, car key (elongated): near the short side, then across the LONG side (90 deg from it), each within
+          SIDE_ALT_TOLERANCE_DEG; no width limit, the gripper range decides. Never an oblique axis. If neither has room,
+          the caller presses and drags. (The candy can used to count as round and could close across any axis.)
+        - earphone case (square): the same pair of sides only, never the diagonal (its rounded corners make the
+          diagonal only ~1.3x wider, so the width limit alone let 45 deg through).
+        - lip balm (20 x 72 mm): any axis where it is at most ALT_GRASP_WIDTH_FACTOR wider, so never across its length.
         """
         import lab_drawer_space as space
+        from lab_entry_vision import SQUARE_LABELS
 
         obj = occupancy.objects[index]
-        round_item = obj.label == "candy_can"
+        sides_only = obj.label in SQUARE_LABELS or obj.label in SIDES_THEN_LONG_LABELS
+        width_limited = obj.label not in SIDES_THEN_LONG_LABELS
         axes = sorted(range(0, 180, CANDY_GRASP_STEP_DEG),
                       key=lambda axis: abs(math.remainder(axis - closing_deg, 180.)))
         for axis in axes:
+            if sides_only and abs(math.remainder(axis - closing_deg, 90.)) > SIDE_ALT_TOLERANCE_DEG:
+                continue  # oblique or diagonal
             try:
                 plan = drawer_pick(self.floors[level], obj, self.motion.teaching, self.correction,
                                    floor_offset=self.floor_offset[level], closing_deg=axis)
             except ItemMotionError:
                 continue  # projected width plus opening margin exceeds the gripper range
-            if not round_item and plan["width"] > width_mm * ALT_GRASP_WIDTH_FACTOR:
+            if width_limited and plan["width"] > width_mm * ALT_GRASP_WIDTH_FACTOR:
                 continue
             if space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"],
                                      plan["width"], center=plan["center"]) is None and all(
@@ -383,12 +462,16 @@ class Departure:
                 if slide is None:
                     raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
                 print(f"[반환] {label}: {reason} → 위에서 눌러 가운데 쪽으로 {slide.distance_mm:.0f} mm 끕니다.", flush=True)
-                # press with the fingers lined up along BASE X: their thickness and the finger joints then never reach
-                # toward the Y walls of the drawer (0 deg or 180 deg, whichever is closer to the grasp axis)
-                press_closing = 0. if math.cos(math.radians(plan["closing"])) >= 0. else 180.
+                press_closing = press_closing_deg(occupancy, index, plan["closing"])
                 vertical = [math.remainder(press_closing - 180., 360.), 180., 0.]
+                away, walls = away_from_walls(floor, occupancy, index)
+                if away is None:  # no wall nearby (blocked by another item): lean along the drag
+                    away, walls = slide.direction, "가까운 벽 없음, 끄는 방향"
+                tilted = tilt_away_from_wall(vertical, away)
+                print(f"[누르고 끌기] 그리퍼를 ({away[0]:+.2f}, {away[1]:+.2f}) 쪽으로 {PRESS_TILT_DEG:g}° 기울여 누릅니다"
+                      f"({walls}).", flush=True)
                 try:
-                    m.press_slide(floor, slide, plan["top"], vertical, floor_offset=self.floor_offset[level])
+                    m.press_slide(floor, slide, plan["top"], tilted, floor_offset=self.floor_offset[level])
                 except SlideRecovered as error:
                     raise ItemMotionError(f"누르고 끌기 중단: {error}", "UNKNOWN", drawer_safe=True) from error
                 except Exception as error:
@@ -434,12 +517,12 @@ class Departure:
             m.line(hover)
             m.robot.gripper(str(lab.RG2_IDLE_OPENING))
             m.taught("tray_scan")
-            seen = [d for d in self.vision.scan_items(m.robot, self.calibration, finger_opening_mm=lab.RG2_IDLE_OPENING / 10.,
-                                           max_base_z_mm=lab.tray_ceiling(m.teaching))
-                    if d.label == label and math.dist(d.xyz[:2], place[:2]) <= TRAY_CONFIRM_MM]
+            scanned = self.vision.scan_items(m.robot, self.calibration, finger_opening_mm=lab.RG2_IDLE_OPENING / 10.,
+                                             max_base_z_mm=lab.tray_ceiling(m.teaching))
+            seen = [d for d in scanned if d.label == label and math.dist(d.xyz[:2], place[:2]) <= TRAY_CONFIRM_MM]
             if len(seen) != 1:
                 raise RuntimeError(f"{label}: 트레이에 놓은 물품을 다시 확인하지 못했습니다.")
-            tray.add_item(placement.polygon, label, plan["top"] - plan["bottom"])
+            self.mark_tray(tray, placement, label, plan["top"] - plan["bottom"], seen[0], scanned)
             print(f"[반환] {label} 을(를) 트레이에 놓았습니다.", flush=True)
         except ItemMotionError as error:
             if touched and error.outcome == "FAILED_UNCHANGED":
@@ -447,6 +530,32 @@ class Departure:
             raise
         except Exception as error:
             raise ItemMotionError(str(error), "UNKNOWN" if touched else "FAILED_UNCHANGED") from error
+
+    @staticmethod
+    def mark_tray(tray, placement, label, height_mm, found, scanned):
+        """Block on the tray map where the item REALLY lies, from the confirmation scan right after placing it.
+
+        The planned polygon alone was not enough: the item sits in the fingers a little off the planned grasp point
+        (only the closing direction is centred) and the drawer outline is its smaller top face, so the next item was
+        put partly on top of it. Every other item seen in the same scan is blocked where it is now too (one that
+        rolled after its release). Without a usable outline the planned polygon is kept.
+        """
+        planned = np.asarray(placement.xy, dtype=float)
+        actual = np.asarray(found.xyz[:2], dtype=float)
+        shift = actual - planned
+        if len(found.footprint) >= 3:
+            tray.add_item(np.asarray(found.footprint, dtype=float) + actual, label, height_mm)
+            source = "스캔한 실제 윤곽"
+        else:
+            tray.add_item(placement.polygon, label, height_mm)
+            source = "계획 윤곽(스캔 윤곽 없음)"
+        others = 0
+        for item in scanned:
+            if item is not found and len(item.footprint) >= 3:
+                tray.add_item(np.asarray(item.footprint, dtype=float) + np.asarray(item.xyz[:2], dtype=float))
+                others += 1
+        print(f"[반환 트레이] {label}: 계획 ({planned[0]:.0f}, {planned[1]:.0f}) → 실제 ({actual[0]:.0f}, {actual[1]:.0f}) "
+              f"[{shift[0]:+.0f}, {shift[1]:+.0f}] mm · 지도에 {source}, 다른 물품 {others}개도 지금 위치로 표시", flush=True)
 
     def refine_pick(self, level, occupancy, index, plan):
         """Exact centre with the check-in item scan (scan_items), taken from the drawer observation pose itself.
@@ -482,8 +591,9 @@ class Departure:
         return refined
 
     def hang_card_vertical(self):
-        """Card pulled out along its own axis -> raise it -> turn the tool straight down (card hanging under the fingers).
+        """Card pulled out along its own axis -> turn the tool straight down right there (card hanging under the fingers).
 
+        No extra straight raise after the pull: that line ran into a singularity on the real robot.
         Carried like this to the tray the card stays inside the gripper's footprint and cannot swing into the cards
         still in the holder. The closing direction (tool X) is kept, so the card does not twist.
         """
@@ -491,14 +601,12 @@ class Departure:
 
         m = self.motion
         current, _ = m.robot.tcp()
-        raised = [*current[:2], current[2] + CARD_RAISE_MM, *current[3:]]
         x_axis = Rotation.from_euler("ZYZ", current[3:], degrees=True).apply([1., 0., 0.])
         closing = math.degrees(math.atan2(x_axis[1], x_axis[0]))
-        vertical = [*raised[:3], math.remainder(closing - 180., 360.), 180., 0.]
-        if not all(m.pose_reachable(p) for p in (raised, vertical)):
-            raise RuntimeError("카드를 든 채 위로 올리거나 손끝을 수직으로 세울 자세에 도달할 수 없습니다.")
-        print(f"[카드 회수] 카드를 {CARD_RAISE_MM:g} mm 올린 뒤 그리퍼를 수직으로 세워 들고 갑니다.", flush=True)
-        m.line(raised, speed=30.)
+        vertical = [*current[:3], math.remainder(closing - 180., 360.), 180., 0.]
+        if not m.pose_reachable(vertical):
+            raise RuntimeError("카드를 든 채 손끝을 수직으로 세울 자세에 도달할 수 없습니다.")
+        print("[카드 회수] 뽑은 자리에서 그리퍼를 수직으로 세워 들고 갑니다.", flush=True)
         m.line(vertical, speed=20.)
 
     def lower_for_grasp(self, plan):
@@ -507,8 +615,10 @@ class Departure:
 
         motion = self.motion
         monitor = ForceMonitor(FLOOR_PROBE_FORCE_N / 0.7)
-        motion.calibrate_force(monitor)
         motion.line(plan["pick"], speed=25.)
+        # Baseline at the pick pose itself: the controller's force estimate (from joint torques) shifts by a few newtons
+        # with the arm posture, and taking it 80 mm higher stopped a 1F pick at exactly 3 N with nothing touched.
+        motion.calibrate_force(monitor)
         try:
             motion.guarded_line(plan["lower_pick"], speed=PRESS_SPEED_MM_S, monitor=monitor)
         except (PushForceExceeded, MoveStoppedShort):

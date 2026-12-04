@@ -28,11 +28,25 @@ bash docker/lab/run.sh                                         # 컨테이너 �
 bash docker/lab/run.sh bash scripts/lockerbot.sh               # 바로 시연
 ```
 
+### 테스트 반복: 기준 DB 불러오기
+
+DB(`lab.sqlite3`)와 서랍 관측 결과는 호스트 `~/.local/state/lockerbot/`에 저장됩니다. 호스트 실행과 같은 DB라서 컨테이너를 꺼도 남습니다.
+실패한 테스트가 남긴 기록(위치 미확정, 미완료 표시)을 하나씩 고치지 않도록 "테스트 시작 상태"를 저장해 두고 매번 불러옵니다.
+
+```bash
+bash docker/lab/run.sh --save-db                                # 지금 DB 를 기준 DB(lab.sqlite3.baseline)로 저장
+bash docker/lab/run.sh --restore-db bash scripts/lockerbot.sh   # 기준 DB 로 되돌린 뒤 시연
+```
+
+`--restore-db`는 DB 기록만 되돌립니다. **실물(서랍 속 물품, 출입증)도 기준 상태와 같은 자리에 먼저 놓아 주세요.**
+되돌리기 전 DB는 `lab.sqlite3.bak-<시각>`으로 남습니다.
+
 `run.sh`가 연결하는 것:
 
 | 대상 | 방법 |
 | --- | --- |
-| 저장소 | `-v <저장소>:/workspace/lockerbot` (로그·DB·교시 파일도 여기에 저장) |
+| 저장소 | `-v <저장소>:/workspace/lockerbot` (로그·교시 파일도 여기에 저장) |
+| DB·서랍 관측 결과 | `-v ~/.local/state/lockerbot:…/.local/state/lockerbot` (호스트와 같은 DB, 컨테이너를 꺼도 남음) |
 | 로봇(192.168.1.100)·그리퍼(192.168.1.1)·ROS | `--network host --ipc host` |
 | D435i 카메라 | `--privileged -v /dev:/dev` |
 | 마이크·스피커 | 호스트 PulseAudio/PipeWire 소켓 (`/run/user/<uid>/pulse`) |

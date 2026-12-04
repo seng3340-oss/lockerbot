@@ -283,6 +283,7 @@ class Occupancy:
     push_directions: tuple = None  # allowed push directions (default: PUSH_DIRECTIONS); the caller limits it to the drawer's sides
     hole_mm2: float = 0.  # floor area (inside the wall margin) with no valid depth at all, e.g. a lamp reflection
     specks: int = 0  # tiny tall patches ignored as depth noise
+    item_clearance_mm: float = ITEM_CLEARANCE_MM  # item outline to a neighbouring item when planning a slot here
 
     def add_item(self, polygon, label="", height_mm=20.):
         self.grid.fill(polygon, self.occupied.view(np.uint8))
@@ -299,7 +300,7 @@ class Occupancy:
         copy = Occupancy(self.grid, self.quad, self.occupied.copy(), self.coverage, self.trusted, self.detail,
                          [DrawerObject(o.label, o.polygon.copy(), o.height_mm, o.mask_polygon,
                                        None if o.center is None else o.center.copy()) for o in self.objects],
-                         self.push_directions, self.hole_mm2, self.specks)
+                         self.push_directions, self.hole_mm2, self.specks, self.item_clearance_mm)
         obj = copy.objects[index]
         copy._erase(obj.polygon)
         obj.polygon = obj.polygon + np.asarray(shift, dtype=float)
@@ -511,7 +512,8 @@ def _blocked_overlap(blocked, kernel, half):
 def _maps(occupancy):
     occupied = occupancy.occupied.astype(np.uint8)
     quad = occupancy.quad
-    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | (cv2.dilate(occupied, _disc(ITEM_CLEARANCE_MM)) > 0)
+    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | \
+                   (cv2.dilate(occupied, _disc(occupancy.item_clearance_mm)) > 0)
     finger_blocked = (cv2.erode(quad, _disc(FINGER_WALL_MARGIN_MM)) == 0) | \
                      (cv2.dilate(occupied, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0)
     return item_blocked.astype(np.float32), finger_blocked.astype(np.float32)
@@ -917,16 +919,28 @@ def plan_center_slide(occupancy, index, opening_mm, closing_deg, width_mm):
             unit[axis] = math.copysign(1., delta[axis])
             directions.append(unit)
     others = others_mask(occupancy, index)
-    blocked = _blocked_by_walls(occupancy, SLIDE_CLEARANCE_MM) | (cv2.dilate(others, _disc(SLIDE_CLEARANCE_MM)) > 0)
-    # an item already against a wall starts inside the wall clearance: only cells it NEWLY covers count, so moving it
-    # away from the wall is allowed while moving into a wall or a neighbour is not
+    near_items = cv2.dilate(others, _disc(SLIDE_CLEARANCE_MM)) > 0
+    # Walls: the item may not come CLOSER to a wall than it already is (or than SLIDE_CLEARANCE_MM, whichever is less),
+    # with one raster cell of tolerance. Counting every newly covered cell of the wall band instead stopped the drag
+    # of an item lying against a slightly slanted wall at 0 mm: one 2 mm cell along its end, while moving AWAY.
+    wall_mm = cv2.distanceTransform((occupancy.quad > 0).astype(np.uint8), cv2.DIST_L2, 5) * occupancy.grid.step
     start_cells = occupancy.grid.fill(obj.polygon).astype(bool)
+    start_wall = float(wall_mm[start_cells].min()) if start_cells.any() else 0.
+    allowed_wall = min(SLIDE_CLEARANCE_MM, start_wall) - occupancy.grid.step
+
+    def blocked_at(shift):
+        cells = occupancy.grid.fill(obj.polygon + shift).astype(bool)
+        if not cells.any():
+            return True
+        # neighbours: an item already beside another starts inside its clearance; only cells it NEWLY covers count
+        return float(wall_mm[cells].min()) < allowed_wall or bool((cells & near_items & ~start_cells).any())
+
     best, reasons = None, []
     for direction in directions:
         limit = min(SLIDE_MAX_MM, float(abs(delta @ direction)))
         for distance in np.arange(SLIDE_STEP_MM, limit + 1e-9, SLIDE_STEP_MM):
             shift = direction * distance
-            if (occupancy.grid.fill(obj.polygon + shift).astype(bool) & blocked & ~start_cells).any():
+            if blocked_at(shift):
                 reasons.append(f"{tuple(round(float(v), 2) for v in direction)} 방향은 {distance - SLIDE_STEP_MM:.0f} mm 에서 막힘")
                 break
             if distance < SLIDE_MIN_MM:

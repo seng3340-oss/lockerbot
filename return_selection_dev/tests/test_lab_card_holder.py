@@ -97,6 +97,7 @@ class InsertCardTests(unittest.TestCase):
             call.robot.gripper(str(lab.CARD_RELEASE_OPENING)),
             call.line(pre, speed=lab.CARD_RETREAT_SPEED_MM_S),
             call.line(raised, speed=lab.CARD_APPROACH_SPEED_MM_S),
+            call.robot.gripper(str(lab.RG2_IDLE_OPENING)),
         ], self.activity.mock_calls)
         self.assertLess(lab.CARD_RELEASE_OPENING, 1100)  # never a full open next to the neighbouring holders
         self.assertLess(lab.CARD_INSERT_SPEED_MM_S, lab.CARD_RETREAT_SPEED_MM_S)

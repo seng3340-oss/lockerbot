@@ -66,6 +66,7 @@ class Dialog:
         self._prewarm_ok = runner is None  # a test double has no real microphone process to warm up
         self._runner = runner or self._subprocess
         self._mic_failed = False
+        self.last_task = None
         self._listener = None
         atexit.register(self.close)
 
@@ -225,6 +226,7 @@ class Dialog:
                 self.say("출근하시는 건가요, 아니면 외출하고 돌아오신 건가요?")
                 continue
             if intent in TASK_INTENTS:
+                self.last_task = {"text": text, "parsed": parsed}  # 외출·퇴근에서 함께 말한 물품 조건
                 return intent
             self.say("죄송해요, 잘 이해하지 못했어요. 출근, 외출, 복귀, 퇴근 중에 어떤 일이신지 말씀해 주세요.")
         return None

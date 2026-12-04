@@ -52,6 +52,8 @@ DRAWER_SLOT_OFFSETS = {
 }
 ITEM_OPENING_MARGIN_MM = 22.  # 물품 폭에 더하는 RG2 벌림 여유(좌우 합계)
 RG2_MAX_OPENING_MM = 110.
+TRAY_ITEM_MAX_HEIGHT_MM = 100.  # 트레이에 놓인 물품(가장 높은 사탕캔 약 40 mm)의 윗면은 테이블 위 이 높이를 넘지 않는다
+RG2_IDLE_OPENING = 550  # 0.1 mm units, for empty-gripper travel
 ITEM_GRASP_DEPTH_MIN_MM = 12.  # 윗면에서 내려가 잡는 깊이 범위(높이의 절반을 이 안으로 제한)
 ITEM_GRASP_DEPTH_MAX_MM = 30.
 ITEM_EXTRA_GRASP_DEPTH_MM = 15.
@@ -98,6 +100,18 @@ PUSH_CONTACT_MAX_MM = 18.
 PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 DRAWER_ZONE_MARGIN_MM = 40.  # 서랍 바닥 영역에서 이만큼 바깥까지, 바닥 위 DRAWER_ZONE_MIN_Z_MM 이상이면 '서랍 위 작업 구역'
 DRAWER_ZONE_MIN_Z_MM = 30.
+PRESS_FORCE_N = 3.  # 벽쪽 물품을 위에서 누를 때: 수직 외력이 이만큼 변하면 닿은 것으로 보고 멈춘다(2층 서랍 보호)
+PRESS_FLOOR_GUARD_MM = 3.  # 누르는 손끝은 서랍 바닥 위 이 높이까지 닿는 곳을 찾으며 내려간다(그 아래로는 안 감)
+PRESS_MIN_CONTACT_MM = 6.  # 바닥 위 이 높이보다 낮은 접촉은 물품이 아니라 바닥으로 보고 끌지 않는다
+PRESS_SPEED_MM_S = 5.
+GUARDED_STALL_SECONDS = 1.5  # a watched move whose position has not changed for this long has stopped
+GUARDED_ARRIVE_MM = 1.5
+PRESS_LIFT_SPEED_MM_S = 30.  # straight up after a press stage went wrong (the slow 5 mm/s is only for coming down onto the item)
+SLIDE_SPEED_MM_S = 8.
+SLIDE_STROKE_MM = 10.  # 끌기를 이 거리씩 끊어 외력을 확인한다
+SLIDE_EXTRA_DOWN_N = 5.  # 끄는 동안 누르는 힘이 처음보다 이만큼 더 커지면 멈춘다
+CARD_PULL_MM = 70.  # 꽂이에서 카드를 뽑을 때 카드 방향으로 드는 거리(꽂이 깊이 약 40 mm + 여유)
+CARD_TRAY_CLEAR_MM = 60.  # 트레이 위 카드 놓기 접근 높이(카드 아래 끝 기준)
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
 PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
 MAX_PUSHES_PER_LEVEL = 3
@@ -137,19 +151,17 @@ def announce(text):
 def voice_worker():
     sys.path.insert(0, str(VOICE))
     import numpy as np
-    import sounddevice
     from openwakeword.model import Model
     from voice_input import FRAME_BYTES, WAKE_MODEL
 
+    from contextlib import closing
+    import lab_mic
+
     wake = Model(wakeword_models=[str(WAKE_MODEL)], inference_framework="tflite")
-    device = os.environ.get("VOICE_MIC_DEVICE")
-    if device is not None and device.isdecimal():
-        device = int(device)
+    device, _, _ = lab_mic.resolve()  # VOICE_MIC_DEVICE (set by main from --mic), default: C270 if plugged in
     print("[마이크] Hello ROKEY 대기", file=sys.stderr)
-    with sounddevice.RawInputStream(samplerate=16000, channels=1, dtype="int16", device=device,
-                                    blocksize=FRAME_BYTES // 2) as stream:
-        while True:
-            raw, overflow = stream.read(FRAME_BYTES // 2)
+    with closing(lab_mic.frames(FRAME_BYTES, device)) as stream:  # 16 kHz frames, C270 decimated from 48 kHz
+        for raw, overflow in stream:
             if overflow:
                 wake.reset()
                 continue
@@ -235,7 +247,7 @@ def new_dialog(args):
 
 
 UNSUPPORTED_TASK_TEXT = {
-    "GO_OUT": "외출", "CHECK_OUT": "퇴근", "RETURN": "물품 반환", "NEED": "물품 반환",
+    "RETURN": "물품 반환", "NEED": "물품 반환",
 }
 
 
@@ -257,6 +269,33 @@ def ready_local_mic(device, level):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"[UI] 마이크 감도 {level}/16" + ("" if done.returncode == 0 else " 설정 실패(현재 값 유지)"), flush=True)
     return device
+
+
+def prepare_terminal_mic(args):
+    """UI-less runs: pick the microphone once (C270 when plugged in) for the wake-word and listening subprocesses.
+
+    The choice is handed down in VOICE_MIC_DEVICE / LOCKERBOT_MIC_GAIN (and PULSE_SOURCE in Docker); the C270's
+    capture level is set like the tablet-UI path (PR #26, --ui-mic-level).
+    """
+    try:
+        import lab_mic
+    except ImportError as error:
+        print(f"[마이크] 마이크 선택을 건너뜁니다: {error}", flush=True)
+        return
+    if args.mic is not None:
+        os.environ["VOICE_MIC_DEVICE"] = args.mic
+    try:
+        device, what, name = lab_mic.resolve()
+    except RuntimeError as error:
+        print("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+              f"[마이크] {error}\n[마이크] 이번 실행은 기본 마이크로 듣습니다.\n"
+              "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n", file=sys.stderr, flush=True)
+        device, what, name = None, "기본 마이크", None
+    os.environ["VOICE_MIC_DEVICE"] = "default" if device is None else ("pulse" if device == "pulse" else name or str(device))
+    os.environ["LOCKERBOT_MIC_GAIN"] = str(args.mic_gain)
+    level = lab_mic.set_level(name, args.ui_mic_level)
+    print(f"[마이크] {what}" + ("" if level is None else f" · 감도 {args.ui_mic_level}/16" + ("" if level else " 설정 실패"))
+          + (f" · 증폭 x{args.mic_gain:g}" if args.mic_gain != 1. else ""), flush=True)
 
 
 def operator(prompt):
@@ -328,14 +367,19 @@ def require_vertical_teaching(teaching, names, *, level=None):
     return above, release
 
 
-def scan_with_retries(vision, robot, calibration, attempts=4):
+def tray_ceiling(teaching):
+    """BASE Z above which a tray scan detection cannot be an item lying on the tray."""
+    return min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b")) + TRAY_ITEM_MAX_HEIGHT_MM
+
+
+def scan_with_retries(vision, robot, calibration, attempts=4, *, max_z_mm=None):
     """이동 직후에는 깊이 영상이 불안정할 수 있어, 잠시 안정시킨 뒤 일시적 실패만 다시 시도한다."""
     from lab_entry_vision import LabVisionError, LabVisionTimeout
 
     time.sleep(1.5)  # 도착 직후 자동 노출·깊이 안정화
     for attempt in range(1, attempts + 1):
         try:
-            return vision.scan_items(robot, calibration)
+            return vision.scan_items(robot, calibration, finger_opening_mm=RG2_IDLE_OPENING / 10., max_base_z_mm=max_z_mm)
         except (LabVisionError, LabVisionTimeout) as error:
             if attempt == attempts:
                 raise
@@ -399,8 +443,7 @@ def open_robot(args):
     robot = HandoverRobot(args.prefix)
     try:
         robot.require_standby()
-        if robot.request("tcp_name").info != "grip":
-            raise RuntimeError("활성 TCP를 펜던트에서 grip으로 지정해 주세요.")
+        robot.select_grip_tcp()  # grip 이 아니면 grip 으로 지정하고 확인한다(드라이버를 새로 켜면 풀린다)
         current, _ = robot.tcp()
         if angular_error(robot.flange(), current) > 2.:
             raise RuntimeError("활성 grip TCP의 회전축이 저장된 v5 조건과 다릅니다.")
@@ -910,6 +953,7 @@ class LabMotion:
         time.sleep(CARD_RELEASE_SETTLE_SECONDS)
         self.line(pre, speed=CARD_RETREAT_SPEED_MM_S)  # 곧게 올라가기
         self.line(raised, speed=CARD_APPROACH_SPEED_MM_S)
+        self.robot.gripper(str(RG2_IDLE_OPENING))
         print(f"[카드] {slot.name} 카드 꽂이에 꽂았습니다.", flush=True)
         if self.visit_card_holder_view:
             self.joint("카드 꽂이 관측 자세", list(self.card_holder.view.posj))
@@ -948,13 +992,17 @@ class LabMotion:
         print("[카드] 파지 완료. 수납함 고정 상판으로 이동합니다.", flush=True)
         self.taught("card_drop_above")
         self.line(release, speed=25.)
-        self.robot.gripper("o")
+        self.robot.gripper(str(RG2_IDLE_OPENING))
         time.sleep(1.)
         self.line(above, speed=25.)
         print("[카드] 수납함 고정 상판 위에 놓았습니다.", flush=True)
 
-    def grab_card(self, tracker, view, target):
-        """v5 카드 집기: MoveJ 접근(카드 따라가기) → 저속 진입 → RG2 닫기 → 들기 → 접근점 복귀(카드를 쥔 채 끝남)."""
+    def grab_card(self, tracker, view, target, *, lift_mm=None):
+        """v5 카드 집기: MoveJ 접근(카드 따라가기) → 저속 진입 → RG2 닫기 → 들기 → 접근점 복귀(카드를 쥔 채 끝남).
+
+        lift_mm: 카드 방향(손끝 +Z 반대)으로 드는 거리. None 이면 v5 기본(LIFT_MM). 꽂이에서 뽑을 때(퇴근)는 더 길게 주고,
+        그때는 멈춰 있는 카드라 따라가기(servol)를 쓰지 않는다.
+        """
         import numpy as np
         from track_card_v5 import GRIPPER_SETTLE_SECONDS, make_approach_plan
 
@@ -963,15 +1011,19 @@ class LabMotion:
             raise RuntimeError("카드 집기점이 v5 접근 범위 밖입니다.")
         # v5는 접촉 보정 없이 계획 자세를 그대로 쓴다(correction 0).
         if self.soft_grip:
-            self.robot.gripper("o")
+            self.robot.gripper(str(RG2_IDLE_OPENING))
             self.set_grip_force(CARD_GRIP_FORCE_N)  # 카드는 검증된 최대 힘(이전 물품 파지로 낮아진 힘을 되돌린다)
         approach, grasp, retreat = self.choose_card_route(tracker, view, plan, 0.)
         start = view
-        if self.card_follow:
+        if self.card_follow and lift_mm is None:  # 손에 든 카드만 따라간다. 꽂이의 카드는 멈춰 있다
             followed = self.follow_card(tracker, view, target, plan, approach)
             if followed is not None:
                 approach, grasp, retreat = followed
                 start, _ = tracker.tcp()
+        if lift_mm is not None:
+            from scipy.spatial.transform import Rotation
+            axis = Rotation.from_euler("ZYZ", grasp[3:], degrees=True).apply([0., 0., 1.])  # 카드 안쪽 방향
+            retreat = [*(float(v) for v in (np.asarray(grasp[:3]) - axis * lift_mm)), *grasp[3:]]
         if self.card_reach_mm:
             # grip TCP를 J6 쪽으로 card_reach_mm 짧게 잡은 것과 같다: 접근점은 그대로 두고 진입점과 들기점만 더 깊이.
             from scipy.spatial.transform import Rotation
@@ -979,7 +1031,7 @@ class LabMotion:
             grasp = [*(float(v) for v in (grasp[:3] + axis * self.card_reach_mm)), *grasp[3:]]
             retreat = [*(float(v) for v in (retreat[:3] + axis * self.card_reach_mm)), *retreat[3:]]
             print(f"[집기] 손끝을 카드 쪽으로 {self.card_reach_mm:g} mm 더 깊이 넣습니다.", flush=True)
-        self.robot.gripper("o")
+        self.robot.gripper(str(RG2_IDLE_OPENING))
         tracker.move_camera_view(start, approach)
         try:
             checked = tracker.check_segments(approach, (grasp, retreat, approach),
@@ -1120,9 +1172,10 @@ class LabMotion:
             if dx or dy:
                 self.line(slot_above, speed=40.)
             self.line(slot_place, speed=25.)
-            self.robot.gripper("o")
+            self.robot.gripper(str(opening))
             time.sleep(1.)
             self.line(slot_above)
+            self.robot.gripper(str(RG2_IDLE_OPENING))
             operator(f"{label} 물품이 서랍 안 ({dx:+.0f}, {dy:+.0f}) mm 칸에 놓였습니다.")
         operator("서랍이 닫히는 경로가 비었습니다.")
         self.drawer(level, False)
@@ -1290,24 +1343,46 @@ class LabMotion:
         print(f"[MoveL] 외력 감시 이동 {speed:.0f} mm/s(한계 수평 {monitor.limit_xy:g} N · 수직 {monitor.limit_z:g} N).", flush=True)
         self.robot.request("move", timeout=5., pos=list(target), vel=[speed, ROTATION_SPEED], acc=list(ACCELERATION),
                            radius=0., ref=0, mode=0, blend_type=0, sync_type=1)
-        began, seen_moving = time.monotonic(), False
+        began, seen_moving, idle_reads, last_state = time.monotonic(), False, 0, None
+        history = []  # (time, tcp xyz): the robot's own position, not just its state flag, says whether it is still moving
         try:
             while True:
                 reason = monitor.update(self.tool_force())
                 if reason:
                     raise PushForceExceeded(reason)
-                state = self.robot.request("state", timeout=0.8).robot_state
+                state = last_state = self.robot.request("state", timeout=0.8).robot_state
+                now = time.monotonic()
+                tcp = self.robot.tcp()[0]
+                history = [(t, p) for t, p in history if now - t <= GUARDED_STALL_SECONDS] + [(now, tcp[:3])]
                 if state == MOVING:
-                    seen_moving = True
-                elif seen_moving or time.monotonic() - began > 1.:
-                    break
-                if time.monotonic() > limit:
+                    seen_moving, idle_reads = True, 0
+                else:
+                    idle_reads += 1
+                if math.dist(tcp[:3], target[:3]) <= GUARDED_ARRIVE_MM and idle_reads >= 2:
+                    break  # arrived
+                stalled = (now - began > GUARDED_STALL_SECONDS and now - history[0][0] >= GUARDED_STALL_SECONDS * 0.9
+                           and math.dist(history[0][1], tcp[:3]) < 0.3)
+                if idle_reads >= 3 and stalled:
+                    break  # no longer moving and not at the target: stopped short
+                if now > limit:
                     raise RuntimeError("외력 감시 이동이 제시간에 끝나지 않아 정지했습니다.")
                 time.sleep(0.03)
         except BaseException:
             self.stop_motion()
             raise
-        verify_move_arrival(self.robot, target)
+        try:
+            verify_move_arrival(self.robot, target)
+        except RuntimeError as error:
+            from lab_push_force import MoveStoppedShort
+
+            self.stop_motion()  # never leave a half-finished move running without the force watch
+            stopped_at = self.robot.tcp()[0]
+            if math.dist(stopped_at[:3], target[:3]) > 2.:
+                raise MoveStoppedShort(f"{error} (로봇 상태 {last_state}, 이동 시작 후 {time.monotonic() - began:.1f}초, "
+                                       f"수직 외력 최대 {monitor.peak_z:.1f} N)") from error  # stopped on its own
+            raise MoveStoppedShort(f"{error} (로봇 상태 {last_state}, 이동 시작 후 {time.monotonic() - began:.1f}초, "
+                                       f"수직 외력 최대 {monitor.peak_z:.1f} N)") from error  # stopped on its own
+            raise
 
     def in_drawer_zone(self, floor, tcp):
         """True when the tool is already above the open drawer (e.g. at its observation pose): no detour is needed."""
@@ -1335,7 +1410,7 @@ class LabMotion:
               f"(기울기 {PUSH_TILT_DEG:g}°, 접촉 높이 {poses['start'][2]:.0f} mm, 외력 한계 {self.push_force_n:g} N).", flush=True)
         monitor = ForceMonitor(self.push_force_n)
         if self.soft_grip:
-            self.robot.gripper("o")
+            self.robot.gripper(str(RG2_IDLE_OPENING))
             self.set_grip_force(PUSH_GRIP_FORCE_N)
         self.robot.gripper("c")
         time.sleep(1.)
@@ -1348,7 +1423,7 @@ class LabMotion:
             self.calibrate_force(monitor)
         except (ValueError, RuntimeError) as error:
             print(f"[밀기 취소] {error} 외력을 확인할 수 없어 밀지 않습니다.", flush=True)
-            self.robot.gripper("o")
+            self.robot.gripper(str(RG2_IDLE_OPENING))
             return False
         start, end = np.asarray(poses["start"][:3]), np.asarray(poses["end"][:3])
         above = [*poses["start"][:2], poses["start"][2] + PUSH_DESCENT_GUARD_MM, *poses["start"][3:]]
@@ -1365,7 +1440,7 @@ class LabMotion:
             print(f"[밀기 중단] {error}", flush=True)
         current, _ = self.robot.tcp()
         self.line([*current[:2], current[2] + PUSH_CLEAR_Z_MM, *current[3:]], speed=30.)
-        self.robot.gripper("o")
+        self.robot.gripper(str(RG2_IDLE_OPENING))
         print(f"[밀기] 최대 외력 수평 {monitor.peak_xy:.1f} N · 수직 {monitor.peak_z:.1f} N"
               + ("" if monitor.touched else " — 접촉이 감지되지 않았습니다(물품 위로 지나갔을 수 있음. 접촉 높이는 PUSH_CONTACT_* 상수)."),
               flush=True)
@@ -1375,7 +1450,7 @@ class LabMotion:
         """Slow final descent of a placement. With a negative place gap the target is below the floor estimate, so the
         external force is watched and the descent stops (and the item is released) the moment the floor is touched.
         Without a usable force reading a negative gap is cut back to 0 (never press into the floor blindly)."""
-        from lab_push_force import DOWN_FORCE_RATIO, ForceMonitor, PushForceExceeded
+        from lab_push_force import DOWN_FORCE_RATIO, ForceMonitor, MoveStoppedShort, PushForceExceeded
 
         if self.place_gap_mm >= 0.:
             self.line(target, speed=PLACE_FINAL_SPEED_MM_S)
@@ -1390,8 +1465,153 @@ class LabMotion:
         try:
             self.guarded_line(target, speed=PLACE_FINAL_SPEED_MM_S, monitor=monitor)
             print(f"[놓기] 목표 높이까지 내려갔습니다(최대 수직 외력 {monitor.peak_z:.1f} N).", flush=True)
-        except PushForceExceeded:
+        except (PushForceExceeded, MoveStoppedShort):
             print(f"[놓기] 바닥에 닿아 그 자리에서 놓습니다(수직 외력 {monitor.peak_z:.1f} N).", flush=True)
+
+    def press_slide(self, floor, slide, top_z, angles, floor_offset=0.):
+        """Take room for the fingers: press the item's top with the closed, vertical gripper and drag it toward the
+        middle of the drawer (it slides with the fingertips by friction).
+
+        1) above the top-face centre (depth outline centre), 2) slow descent watched by the force sensor until it
+        touches (vertical change PRESS_FORCE_N), searching down to PRESS_FLOOR_GUARD_MM above the floor: the camera
+        top was up to ~10 mm too high on the real robot, so stopping a few mm below it never reached the item. No
+        contact, or a contact lower than PRESS_MIN_CONTACT_MM above the floor (the floor, not the item), means nothing
+        is dragged, 3) drag in SLIDE_STROKE_MM strokes at the contact height itself (easing off 1.5 mm first left the
+        fingertips floating above the item, so nothing moved), stopping on a sideways jam or harder pressing,
+        4) straight up. Raises on any failed stage.
+        """
+        import numpy as np
+        import lab_drawer_space as space
+        from lab_push_force import ForceMonitor, PushForceExceeded, SlideRecovered
+
+        a, b, c = space.floor_plane(floor)
+        sx, sy = slide.start_xy
+        floor_z = a * sx + b * sy + c + floor_offset
+        bottom = floor_z + PRESS_FLOOR_GUARD_MM
+        if bottom >= top_z:
+            raise RuntimeError(f"{slide.label}: 물품이 너무 낮아 위에서 누를 수 없습니다.")
+        above = [sx, sy, top_z + 20., *angles]
+        lowest = [sx, sy, bottom, *angles]
+        ex, ey = slide.end_xy
+        if not all(self.pose_reachable(p) for p in (above, lowest, [ex, ey, bottom, *angles])):
+            raise RuntimeError(f"{slide.label}: 누르기·끌기 자세에 도달할 수 없습니다.")
+        print(f"[누르고 끌기] {slide.label}: 윗면 Z {top_z:.1f} mm 를 위에서 눌러 {slide.direction} 방향으로 "
+              f"{slide.distance_mm:.0f} mm 끕니다(접촉 {PRESS_FORCE_N:g} N, 닿을 때까지 최저 Z {bottom:.1f} mm = 바닥 + "
+              f"{PRESS_FLOOR_GUARD_MM:g} mm).", flush=True)
+        if self.soft_grip:
+            self.robot.gripper(str(RG2_IDLE_OPENING))
+            self.set_grip_force(PUSH_GRIP_FORCE_N)
+        self.robot.gripper("c")
+        time.sleep(1.)
+        current, _ = self.robot.tcp()
+        if not self.in_drawer_zone(floor, current):
+            self.joint("서랍 Safe Point", SAFE)
+            current, _ = self.robot.tcp()
+        self.robot.move_camera_view(current, above)
+        try:
+            press = ForceMonitor(PRESS_FORCE_N / 0.7)  # vertical limit = PRESS_FORCE_N
+            self.calibrate_force(press)
+            try:
+                self.guarded_line(lowest, speed=PRESS_SPEED_MM_S, monitor=press)
+            except PushForceExceeded:
+                if press.peak_z <= press.limit_z or press.peak_xy > press.limit_xy:
+                    raise
+            else:
+                raise RuntimeError(f"누르기 목표까지 물품 윗면 접촉을 확인하지 못했습니다(수직 {press.peak_z:.1f} N).")
+            contact, _ = self.robot.tcp()
+            if not bottom - 2. <= contact[2] <= top_z + 2.:
+                raise RuntimeError(f"물품 윗면 높이 범위 밖에서 접촉했습니다(Z {contact[2]:.1f} mm).")
+            if contact[2] < floor_z + PRESS_MIN_CONTACT_MM:
+                raise RuntimeError(f"바닥 바로 위(Z {contact[2]:.1f} mm, 바닥 {floor_z:.1f} mm)에서 닿았습니다. "
+                                   "물품이 아니라 바닥일 수 있어 끌지 않습니다.")
+            # Drag right where it touched, without lifting: easing off 1.5 mm left the fingertips floating above the
+            # item on the real robot and nothing was dragged.
+            drag_z = contact[2]
+            print(f"[누르고 끌기] 윗면에 닿았습니다(Z {contact[2]:.1f} mm, 수직 {press.peak_z:.1f} N). "
+                  "들어 올리지 않고 그 높이로 끕니다.", flush=True)
+            drag = ForceMonitor(PUSH_FORCE_LIMIT_N, down_ratio=SLIDE_EXTRA_DOWN_N / PUSH_FORCE_LIMIT_N)
+            self.calibrate_force(drag)  # baseline includes the press: only extra resistance counts
+            start = np.asarray(contact[:2])
+            end = np.array(slide.end_xy) + (start - np.array(slide.start_xy))
+            steps = max(1, int(math.ceil(slide.distance_mm / SLIDE_STROKE_MM)))
+            for index in range(1, steps + 1):
+                xy = start + (end - start) * index / steps
+                self.guarded_line([*xy.tolist(), drag_z, *angles], speed=SLIDE_SPEED_MM_S, monitor=drag)
+            current, _ = self.robot.tcp()
+            self.line([*current[:2], max(current[2], top_z) + 30., *current[3:]], speed=30.)
+            self.robot.gripper(str(RG2_IDLE_OPENING))
+        except Exception as error:
+            try:
+                self.recover_press_slide(floor, slide, top_z, bottom, angles)
+            except Exception as recovery_error:
+                raise RuntimeError(f"{error} · 서랍 자동 닫기 보류: {recovery_error}") from recovery_error
+            raise SlideRecovered(str(error)) from error
+
+    def recover_press_slide(self, floor, slide, top_z, bottom, angles):
+        # Leave the drawer vertically before moving to its handle.
+        import numpy as np
+        from track_card import angular_error
+
+        self.robot.require_standby()
+        current, _ = self.robot.tcp()
+        start = np.asarray(slide.start_xy, dtype=float)
+        travel = np.asarray(slide.end_xy, dtype=float) - start
+        fraction = np.clip((np.asarray(current[:2]) - start) @ travel / (travel @ travel), 0., 1.)
+        nearest = start + fraction * travel
+        if (math.dist(current[:2], nearest) > 3. or current[2] < bottom - 2.
+                or angular_error(current, [*current[:3], *angles]) > 1.):
+            raise RuntimeError("끌기 경로 안에서 정지한 자세를 확인할 수 없습니다.")
+        clear_z = max(current[2], top_z + 80., floor["observe_tcp"][2])
+        if clear_z > current[2]:
+            self.line([*current[:2], clear_z, *current[3:]], speed=PRESS_LIFT_SPEED_MM_S)
+        self.joint("서랍 Safe Point", SAFE)
+        self.robot.gripper(str(RG2_IDLE_OPENING))
+        time.sleep(1.)
+        self.robot.require_standby()
+        print("[누르고 끌기 복구] 안전 자세에서 그리퍼를 기본 폭으로 열었습니다.", flush=True)
+
+    def card_to_tray(self, slot_xy, rotation_deg, tray_z, *, via_tray_scan=True):
+        """Lower the hanging card (gripped by its top edge) onto the tray and let it go; the card tips over flat.
+
+        Called right after grab_card (the card hangs below the fingertips along the tool Z). The tool is turned straight
+        down keeping its closing direction; the descent is watched and stops when the card's lower edge touches.
+        """
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        from lab_push_force import ForceMonitor, PushForceExceeded
+        from lab_card_geometry import CARD_LONG_MM
+        from track_card_v3 import BITE_MM
+
+        current, _ = self.robot.tcp()
+        x_axis = Rotation.from_euler("ZYZ", current[3:], degrees=True).apply([1., 0., 0.])
+        closing = math.degrees(math.atan2(x_axis[1], x_axis[0])) + rotation_deg
+        angles = [math.remainder(closing - 180., 360.), 180., 0.]
+        hang = CARD_LONG_MM - BITE_MM - self.card_reach_mm  # card below the fingertips
+        contact_z = tray_z + hang
+        hover = [*slot_xy, contact_z + CARD_TRAY_CLEAR_MM, *angles]
+        lowest = [*slot_xy, contact_z - 8., *angles]
+        if not all(self.pose_reachable(p) for p in (hover, lowest)):
+            raise RuntimeError("트레이 위 카드 놓기 자세에 도달할 수 없습니다.")
+        print(f"[카드] 트레이 ({slot_xy[0]:.0f}, {slot_xy[1]:.0f}) 에 내려놓습니다(카드 아래 끝 = 손끝 아래 {hang:.0f} mm).", flush=True)
+        if via_tray_scan:
+            self.taught("tray_scan")
+        self.robot.move_camera_view(self.robot.tcp()[0], hover)
+        monitor = ForceMonitor(PLACE_CONTACT_FORCE_N / 0.7)
+        try:
+            self.calibrate_force(monitor)
+            self.guarded_line(lowest, speed=PLACE_FINAL_SPEED_MM_S, monitor=monitor)
+        except PushForceExceeded:
+            print(f"[카드] 트레이에 닿아 놓습니다(수직 {monitor.peak_z:.1f} N).", flush=True)
+        except (ValueError, RuntimeError) as error:
+            print(f"[카드] 외력을 읽지 못해({error}) 예상 접촉 높이까지만 내려갑니다.", flush=True)
+            self.line([*slot_xy, contact_z + 2., *angles], speed=PLACE_FINAL_SPEED_MM_S)
+        time.sleep(PLACE_SETTLE_SECONDS)
+        self.robot.gripper(str(CARD_RELEASE_OPENING))
+        time.sleep(CARD_RELEASE_SETTLE_SECONDS)
+        current, _ = self.robot.tcp()
+        self.line([*current[:2], current[2] + CARD_TRAY_CLEAR_MM, *current[3:]], speed=30.)
+        self.robot.gripper(str(RG2_IDLE_OPENING))
+        return angles
 
     def report_push_result(self, space, occupancy):
         """After a push: how far the item really moved, compared with the plan, and how far it still is from the wall."""
@@ -1544,6 +1764,7 @@ class LabMotion:
                     self.robot.gripper(str(pick["opening"]))
                     time.sleep(PLACE_SETTLE_SECONDS)
                     self.line(slot_above)
+                    self.robot.gripper(str(RG2_IDLE_OPENING))
                     placed_here.append(pick)
                 todo = [pick for pick in current_picks if not any(pick is done for done in placed_here)]
                 if not pushed:
@@ -1575,10 +1796,13 @@ def open_storage(path, user_id, display_name):
     return storage
 
 
-def record_store(storage, user_id, item_id, kind, location):
+def record_store(storage, user_id, label, kind, location):
+    """STORE result for one of this user's items. A belonging's item_id is per user (jihwan_car_key): every member can
+    own a car key; its name stays the vision class (car_key). A card's class is already per user (soeun_card)."""
+    item_id = label if kind == "ACCESS_CARD" else f"{user_id}_{label}"
     rows = {row["item_id"]: row for row in storage.list_items(user_id)}
     if item_id not in rows:
-        storage.register_item(item_id, user_id, item_id, kind)
+        storage.register_item(item_id, user_id, label, kind)
         rows = {row["item_id"]: row for row in storage.list_items(user_id)}
     storage.record_item_result(user_id, item_id, "STORE", outcome="SUCCESS",
                                target_location=location, event_id=str(uuid4()),
@@ -1619,7 +1843,7 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
         from track_card_v5 import prepare_handover
 
         def restore_waiting():
-            prepare_handover(robot, poses)
+            prepare_handover(robot, poses, opening=str(RG2_IDLE_OPENING))
             robot.require_path_start(poses["waiting"])
 
         def inspect(level, action):
@@ -1636,6 +1860,26 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
     if intent is None:
         dialog.say("용건을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
         raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
+    if intent in ("GO_OUT", "CHECK_OUT"):
+        from lab_departure import run_departure
+
+        if floors is None:  # 반환은 서랍 바닥 교시로 물품 위치를 다시 잡아야 한다
+            import lab_drawer_space as space
+
+            floors = space.load_space(args.space_file)
+        if intent == "CHECK_OUT" and holder is None:
+            raise RuntimeError("퇴근 카드 회수에는 카드 꽂이 교시 좌표가 필요합니다(--card-drop-top 으로는 퇴근할 수 없습니다).")
+        if panel:
+            panel.update(task=intent)
+        session = AuthenticatedSession(str(uuid4()), user, datetime.now(timezone.utc) + timedelta(minutes=10), True)
+        storage = open_storage(args.db, user, display)
+        run_departure(storage, session, intent, dialog, motion, vision, calibration, floors,
+                      correction=args.contact_z, holder=holder)
+        dialog.say_during(f"{display}님, 다녀오세요." if intent == "GO_OUT" else f"{display}님, 오늘도 수고하셨어요.",
+                          lambda: robot.move_camera_view(robot.tcp()[0], poses["waiting"]))
+        if panel:
+            panel.update(phase="done", step=None)
+        return
     if intent in UNSUPPORTED_TASK_TEXT:
         dialog.say(f"{UNSUPPORTED_TASK_TEXT[intent]} 업무는 아직 이 시연에 연결되지 않았어요. "
                    "출근하실 때 다시 불러 주세요.")
@@ -1707,7 +1951,7 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
     tell(f"맡길 물품이 있다면 {surface}에 놓아 주세요.")
     operator(f"{surface}에 물품을 배치했고 작업 공간에서 손을 뺐습니다.")
     motion.taught("tray_scan")
-    detections = scan_with_retries(vision, robot, calibration)
+    detections = scan_with_retries(vision, robot, calibration, max_z_mm=tray_ceiling(teaching))
     print(f"[{surface} 스캔 · BASE mm] {detections}", flush=True)
     save = lambda label, kind, location: record_store(storage, user, label, kind, location)
     if panel and detections:
@@ -1756,8 +2000,7 @@ def run(args):
     try:
         robot = HandoverRobot(args.prefix)
         robot.require_standby()
-        if robot.request("tcp_name").info != "grip":
-            raise RuntimeError("활성 TCP를 펜던트에서 grip으로 지정해 주세요.")
+        robot.select_grip_tcp()  # grip 이 아니면 grip 으로 지정하고 확인한다(드라이버를 새로 켜면 풀린다)
         current, _ = robot.tcp()
         if angular_error(robot.flange(), current) > 2.:
             raise RuntimeError("활성 grip TCP의 회전축이 저장된 v5 조건과 다릅니다.")
@@ -1770,7 +2013,7 @@ def run(args):
         operator("시연 구역이 비어 있고 비상정지 담당자가 대기 중입니다. 확인 후 그리퍼를 열고 고개를 내린 대기 자세로 이동합니다.")
         # v5와 같은 시작 준비: RG2를 열고 저장한 대기 자세(고개 숙임)로 먼저 간다.
         # 이미 대기 자세면 이동하지 않는다. 모델 좌표는 이 자세의 관절 구성을 기준으로 계산한다.
-        prepare_handover(robot, poses)
+        prepare_handover(robot, poses, opening=str(RG2_IDLE_OPENING))
         robot.require_path_start(poses["waiting"])
         if args.model_layout:
             teaching = model_teaching(robot, poses["card_view"], calibration, MODEL_ANCHOR_LEVEL,
@@ -1794,7 +2037,7 @@ def run(args):
                 break
             time.sleep(3)
             panel.update(phase="starting", user=None, task=None, message="", speech="", step=None, active_level=None)
-            prepare_handover(robot, poses)
+            prepare_handover(robot, poses, opening=str(RG2_IDLE_OPENING))
             robot.require_path_start(poses["waiting"])
     except BaseException:
         if robot is not None:
@@ -1839,6 +2082,11 @@ def main():
                         help="C270 마이크 감도(ALSA Mic 단계). 손에 들고 말하는 시연 기준 12, -1이면 건드리지 않음")
     parser.add_argument("--ui-mic-gain", type=float, default=1., metavar="X",
                         help="--ui-mic 소리를 소프트웨어로 키우는 배수(기본 1, 장치 감도가 최대인데도 작을 때 2~3)")
+    parser.add_argument("--mic", default=None, metavar="DEVICE",
+                        help="UI 없이 실행할 때 마이크. 기본: 로지텍 C270이 꽂혀 있으면 C270, 없으면 기본 마이크. "
+                             "장치 이름 일부·번호, 또는 default(기본 마이크)")
+    parser.add_argument("--mic-gain", type=float, default=1., metavar="X",
+                        help="--mic 소리를 소프트웨어로 키우는 배수(기본 1). 감도는 --ui-mic-level 과 같은 값을 씀")
     parser.add_argument("--ui-admin", action=argparse.BooleanOptionalAction, default=True,
                         help="실행 노트북의 /admin 에서 서랍 확인 버튼 허용(기본 켜짐, 끄려면 --no-ui-admin)")
     parser.add_argument("--no-voice", action="store_true", help="음성 안내(TTS) 끄기. 화면 출력만")
@@ -1898,6 +2146,8 @@ def main():
     if args.voice_worker:
         voice_worker()
         return
+    if not args.ui and not args.typed_input:
+        prepare_terminal_mic(args)
     configure_imports()
     if args.execute or args.observe:
         DIALOG = new_dialog(args)

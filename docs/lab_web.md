@@ -32,6 +32,7 @@ bash scripts/lockerbot.sh run --ui --ui-host 0.0.0.0 --ui-port 8765 \
 ```bash
 bash scripts/lockerbot.sh run --ui-mic --ui-host 0.0.0.0 --ui-port 8765 --ui-admin
 # 다른 장치: --ui-mic "장치 이름 일부" 또는 --ui-mic 6 (sounddevice 번호)
+# 장치 감도(amixer -c <카드> sset Mic 16)를 최대로 해도 작으면: --ui-mic-gain 2
 ```
 
 - `--ui-mic`만 줘도 `--ui`가 켜진다. 실행 로그에 `[UI] 노트북 마이크 사용: …`이 찍힌다.

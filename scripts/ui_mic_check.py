@@ -1,6 +1,6 @@
 """--ui-mic 진단: 로봇 없이 노트북 마이크(C270)의 호출어 점수와 용건 받아쓰기를 확인한다.
 
-    .venv/bin/python scripts/ui_mic_check.py [장치]      # 기본 C270, Ctrl+C로 종료
+    .venv/bin/python scripts/ui_mic_check.py [장치] [증폭배수]    # 기본 C270, Ctrl+C로 종료
 """
 import os
 import sys
@@ -17,7 +17,9 @@ import voice_input  # noqa: E402
 
 def main():
     panel = lab_web.Panel(local_mic=True)
-    print("장치:", panel.start_local_mic(sys.argv[1] if len(sys.argv) > 1 else "C270"))
+    device = sys.argv[1] if len(sys.argv) > 1 else "C270"
+    gain = float(sys.argv[2]) if len(sys.argv) > 2 else 1.
+    print("장치:", panel.start_local_mic(device, gain))
     voice = voice_input.VoiceSession()
     key = voice_input.WAKE_MODEL.stem
     while True:

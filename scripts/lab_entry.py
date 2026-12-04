@@ -1805,6 +1805,8 @@ def main():
     parser.add_argument("--ui-key", type=Path)
     parser.add_argument("--ui-mic", nargs="?", const="C270", default=None, metavar="DEVICE",
                         help="태블릿 마이크 대신 실행 노트북의 마이크로 듣기(기본 장치 이름 C270, 번호도 가능)")
+    parser.add_argument("--ui-mic-gain", type=float, default=1., metavar="X",
+                        help="--ui-mic 소리를 소프트웨어로 키우는 배수(기본 1, 장치 감도가 최대인데도 작을 때 2~3)")
     parser.add_argument("--ui-admin", action="store_true", help="실행 노트북에서 서랍 확인 버튼 허용")
     parser.add_argument("--no-voice", action="store_true", help="음성 안내(TTS) 끄기. 화면 출력만")
     parser.add_argument("--typed-input", action="store_true", help="마이크 대신 키보드로 대답 입력")
@@ -1987,7 +1989,7 @@ def main():
         sys.path.insert(0, str(VOICE))
         args.web_panel = Panel(args.db, admin=args.ui_admin, local_mic=args.ui_mic is not None)
         if args.ui_mic is not None:
-            print(f"[UI] 노트북 마이크 사용: {args.web_panel.start_local_mic(args.ui_mic)}", flush=True)
+            print(f"[UI] 노트북 마이크 사용: {args.web_panel.start_local_mic(args.ui_mic, args.ui_mic_gain)}", flush=True)
         with serve(args.web_panel, args.ui_host, args.ui_port, args.ui_cert, args.ui_key):
             try:
                 run(args)

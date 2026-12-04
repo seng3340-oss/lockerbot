@@ -272,7 +272,7 @@ class Panel:
             self.frames.extend(body[i:i+FRAME_BYTES] for i in range(0, len(body), FRAME_BYTES))
             self.condition.notify_all()
 
-    def start_local_mic(self, device=None):
+    def start_local_mic(self, device=None, gain=1.):
         """Feed a microphone on the running laptop (e.g. a USB webcam mic) into the same listen() path.
 
         USB webcam mics such as the C270 fail when ALSA is asked for 16 kHz directly, so the stream
@@ -302,8 +302,10 @@ class Panel:
                     samples = np.frombuffer(raw, dtype="<i2")
                     if step > 1:
                         filtered, state = lfilter(taps, 1., samples.astype(np.float32), zi=state)
-                        samples = np.clip(filtered[phase::step], -32768, 32767).astype("<i2")
-                        phase = (phase - len(filtered)) % step
+                        phase_next = (phase - len(filtered)) % step
+                        samples, phase = filtered[phase::step], phase_next
+                    if step > 1 or gain != 1.:
+                        samples = np.clip(np.asarray(samples, np.float32) * gain, -32768, 32767).astype("<i2")
                     pending = np.concatenate((pending, samples))
                     whole = len(pending) // (FRAME_BYTES // 2) * (FRAME_BYTES // 2)
                     body, pending = pending[:whole], pending[whole:]
@@ -311,7 +313,7 @@ class Panel:
                         self.receive(body.tobytes(), local=True)
 
         Thread(target=capture, name="local-mic", daemon=True).start()
-        return f"{info['name']} ({rate} Hz → 16000 Hz)"
+        return f"{info['name']} ({rate} Hz → 16000 Hz, 증폭 x{gain:g})"
 
     def listen(self, mode, timeout, inspect=None):
         from voice_input import VoiceSession

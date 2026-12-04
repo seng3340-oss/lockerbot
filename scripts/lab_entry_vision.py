@@ -256,6 +256,14 @@ def pixel_to_base(depth_mm, intr, pixel, flange, calibration, transform, *, half
     return np.asarray(transform(camera, flange, calibration), dtype=float), z
 
 
+def item_input(image, *, grayscale):
+    """Match item-model training input while keeping the BGR image layout."""
+    if grayscale:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    return image
+
+
 class LabVision:
     """Face / badge / item recognition on one shared RealSense pipeline.
 
@@ -266,11 +274,12 @@ class LabVision:
                   None = defaults next to training/face_recognition_test/face_test.py.
     card_weights: YOLO-seg .pt with the team card classes.
     item_weights: YOLO-seg .pt with the item classes.
+    item_grayscale: use three-channel grayscale input for the item model only.
     """
 
     def __init__(self, face_models, card_weights, item_weights, *, camera_size=CAMERA_SIZE,
                  device=None, imgsz=640, any_card_as=None,
-                 preview=False, load_face=True):
+                 preview=False, load_face=True, item_grayscale=False):
         # any_card_as: explicit classroom test only. When set, exactly one card of ANY
         # trained class (lower confidence) is reported as this badge class.
         self._any_card_as = any_card_as
@@ -284,6 +293,7 @@ class LabVision:
         self._source = None
         self._closed = False
         self._device, self._imgsz = device, imgsz
+        self._item_grayscale = item_grayscale
         self._import_tracker()
         try:
             if load_face:
@@ -892,7 +902,7 @@ class LabVision:
                     & (base[:, 1] >= low[1]) & (base[:, 1] <= high[1]))
             base = base[keep]
             polygons, labels, unprojected, shown = [], [], 0, []
-            for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz, device=self._device):
+            for item in self._predict_items(image, conf=conf):
                 mask = item["mask"]
                 shown.append((mask, f"{item['label']} {item['conf']:.2f}"))
                 footprint = None
@@ -921,6 +931,10 @@ class LabVision:
             return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 
     # ------------------------------------------------------------------ items
+    def _predict_items(self, image, *, conf):
+        model_input = item_input(image, grayscale=self._item_grayscale)
+        return _predict(self._item_model, model_input, conf=conf, imgsz=self._imgsz, device=self._device)
+
     def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,
                    conf=0.6, labels=None, min_depth_mm=150.0, max_depth_mm=1000.0,
                    merge_mm=30.0):
@@ -960,8 +974,7 @@ class LabVision:
                 taken += 1
                 seen = set()
                 shown = []
-                for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz,
-                                     device=self._device):
+                for item in self._predict_items(image, conf=conf):
                     if item["label"] not in wanted:
                         continue
                     shown.append((item["mask"], f"{item['label']} {item['conf']:.2f}"))

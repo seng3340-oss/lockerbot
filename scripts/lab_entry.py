@@ -438,7 +438,8 @@ def teach_floor(args):
 
     calibration = load_calibration(args.calibration)
     robot = None
-    vision = LabVision(face_settings(args), args.card_weights, args.item_weights, load_face=False, preview=False)
+    vision = LabVision(face_settings(args), args.card_weights, args.item_weights, load_face=False,
+                       preview=False, item_grayscale=args.item_grayscale)
     try:
         robot = open_robot(args)
         motion = LabMotion(robot, teaching, args.drawer_io)
@@ -1746,7 +1747,7 @@ def run(args):
         floors = space.load_space(args.space_file)
     vision = LabVision(face_settings(args), args.card_weights, args.item_weights,
                        any_card_as="pending" if args.accept_any_card else None,
-                       preview=not args.no_preview)
+                       preview=not args.no_preview, item_grayscale=args.item_grayscale)
     panel = getattr(args, "web_panel", None)
     if panel:
         vision.start_tablet(panel)
@@ -1883,6 +1884,8 @@ def main():
     parser.add_argument("--face-models", type=Path, default=FACE_MODELS)
     parser.add_argument("--card-weights", type=Path, default=CARD_WEIGHTS)
     parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
+    parser.add_argument("--item-grayscale", action="store_true",
+                        help="흑백으로 학습한 물품 모델용 입력 전처리")
     args = parser.parse_args()
     args.prefix = args.prefix.rstrip("/")
     args.ui = args.ui or args.ui_mic is not None
@@ -1966,7 +1969,7 @@ def main():
 
         with LabVision(face_settings(args), args.card_weights, args.item_weights,
                        any_card_as="pending" if args.accept_any_card else None,
-                       preview=not args.no_preview) as vision:
+                       preview=not args.no_preview, item_grayscale=args.item_grayscale) as vision:
             import lab_dialog
             import lab_world
 

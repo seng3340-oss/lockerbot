@@ -2,6 +2,7 @@
 
     .venv/bin/python scripts/ui_mic_check.py [장치]      # 기본 C270, Ctrl+C로 종료
 """
+import os
 import sys
 import time
 from pathlib import Path
@@ -60,4 +61,4 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        pass
+        os._exit(0)  # skip the capture thread's PortAudio error while the interpreter shuts down

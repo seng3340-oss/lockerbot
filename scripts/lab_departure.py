@@ -219,6 +219,16 @@ def tilt_away_from_wall(angles, direction, tilt_deg=None):
     return [float(v) for v in tilted.as_euler("ZYZ", degrees=True)]
 
 
+def refine_room(refined, plan):
+    """The grasp a drag must make room for after the close look said "no room": its (wider) width, made wider still by
+    twice the centre correction, because the drag is planned around the drawer-wide centre."""
+    import lab_entry as lab
+
+    shift = float(np.linalg.norm(np.subtract(refined["center"], plan["center"])))
+    width = max(refined["width"], plan["width"]) + 2. * shift
+    return {**refined, "width": width, "opening": math.ceil((width + lab.ITEM_OPENING_MARGIN_MM) * 10.)}
+
+
 def _tool_x(angles):
     from scipy.spatial.transform import Rotation
 
@@ -392,7 +402,7 @@ class Departure:
         return self.tray
 
     # ------------------------------------------------------------------ belongings
-    def alternate_grasp(self, level, occupancy, index, closing_deg, width_mm):
+    def alternate_grasp(self, level, occupancy, index, closing_deg, width_mm, *, skip_deg=None):
         """Find the closest clear, reachable closing axis for an item whose first choice has no room for the fingers.
 
         The axes are tried nearest the first choice (the short side) first, in CANDY_GRASP_STEP_DEG steps.
@@ -414,6 +424,8 @@ class Departure:
         for axis in axes:
             if sides_only and abs(math.remainder(axis - closing_deg, 90.)) > SIDE_ALT_TOLERANCE_DEG:
                 continue  # oblique or diagonal
+            if skip_deg is not None and abs(math.remainder(axis - skip_deg, 180.)) < CANDY_GRASP_STEP_DEG / 2.:
+                continue  # this axis already failed at the refined position
             try:
                 plan = drawer_pick(self.floors[level], obj, self.motion.teaching, self.correction,
                                    floor_offset=self.floor_offset[level], closing_deg=axis)
@@ -446,19 +458,32 @@ class Departure:
                         self.floor_offset[level] = DRAWER_FLOOR_OFFSET_MM
                 plan = drawer_pick(floor, obj, m.teaching, self.correction, label=label,
                                    floor_offset=self.floor_offset[level])
+                room = plan  # the grasp the drag must make room for
                 reason = space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
+                skip = None
                 if reason is None:
-                    break
+                    refined, why = self.refine_pick(level, occupancy, index, plan)  # still at the observation pose
+                    if why is None:
+                        plan = refined
+                        break
+                    # the close look moved/widened it into the wall or a neighbour: recover instead of giving up
+                    reason, skip = f"다시 본 위치에서는 {why}", plan["closing"]
+                    room = refine_room(refined, plan)
                 # try another closing axis before pressing anything
-                alternate = self.alternate_grasp(level, occupancy, index, plan["closing"], plan["width"])
+                alternate = self.alternate_grasp(level, occupancy, index, plan["closing"], plan["width"], skip_deg=skip)
                 if alternate is not None:
-                    print(f"[반환] {label}: {reason} → 집기 각도 {plan['closing'] % 180.:.1f}°(폭 {plan['width']:.0f} mm)에서 "
-                          f"{alternate['closing'] % 180.:.1f}°(폭 {alternate['width']:.0f} mm)로 바꿔 누르지 않고 집습니다.", flush=True)
-                    plan = alternate
-                    break
+                    refined, why = self.refine_pick(level, occupancy, index, alternate)
+                    if why is None:
+                        print(f"[반환] {label}: {reason} → 집기 각도 {plan['closing'] % 180.:.1f}°(폭 {plan['width']:.0f} mm)에서 "
+                              f"{refined['closing'] % 180.:.1f}°(폭 {refined['width']:.0f} mm)로 바꿔 누르지 않고 집습니다.",
+                              flush=True)
+                        plan = refined
+                        break
+                    print(f"[반환] {label}: 다른 집기 각도 {alternate['closing'] % 180.:.1f}°도 다시 본 위치에서는 {why}",
+                          flush=True)
                 if attempt == MAX_SLIDES_PER_ITEM:
                     raise RuntimeError(f"{label}: {MAX_SLIDES_PER_ITEM}번 끌어도 손가락 자리가 없습니다: {reason}")
-                slide, why = space.plan_center_slide(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
+                slide, why = space.plan_center_slide(occupancy, index, room["opening"] / 10., room["closing"], room["width"])
                 if slide is None:
                     raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
                 print(f"[반환] {label}: {reason} → 위에서 눌러 가운데 쪽으로 {slide.distance_mm:.0f} mm 끕니다.", flush=True)
@@ -477,7 +502,6 @@ class Departure:
                 except Exception as error:
                     raise ItemMotionError(f"누르고 끌기 중단: {error}", "UNKNOWN") from error
                 touched = True
-            plan = self.refine_pick(level, occupancy, index, plan)  # still at the drawer observation pose
             tray, tray_z = self.prepare_tray()
             shape = space.ItemShape(label, plan["outline"], plan["opening"] / 10., plan["closing"], plan["width"])
 
@@ -563,6 +587,10 @@ class Departure:
         Check-in scans the tray from one fixed pose; here the arm stays where the drawer was just observed (looking
         straight down). The drawer-wide observation decides which item and whether the fingers have room; the centre
         and width come from scan_items: mask centre + median depth, footprint on the item's top.
+
+        Returns (refined plan, None) or (refined plan, why the fingers have no room there): a few millimetres of
+        correction can turn a borderline "room" into "a finger hits the wall"; the caller then tries another axis
+        or presses and drags, like after the drawer-wide look. A missing item or a large jump still stops here.
         """
         import lab_drawer_space as space
         import lab_entry as lab
@@ -586,9 +614,7 @@ class Departure:
             raise ItemMotionError(f"{obj.label}: 다시 본 위치가 {np.linalg.norm(shift):.0f} mm 달라 집지 않습니다.", "FAILED_UNCHANGED")
         reason = space.grasp_clearance(occupancy, index, refined["opening"] / 10., refined["closing"], refined["width"],
                                        center=refined["center"])
-        if reason is not None:
-            raise ItemMotionError(f"{obj.label}: 다시 본 위치에서는 손가락 자리가 없습니다: {reason}", "FAILED_UNCHANGED")
-        return refined
+        return refined, reason  # reason: no room for the fingers at the refined position -> the caller recovers
 
     def lower_for_grasp(self, plan):
         from lab_entry import PRESS_SPEED_MM_S

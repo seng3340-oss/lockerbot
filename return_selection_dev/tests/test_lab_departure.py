@@ -499,7 +499,7 @@ class NoRefine:
     """The close re-look has its own tests (RefinePickTests); flow tests keep the drawer-wide plan."""
     def setUp(self):
         super().setUp()
-        refine = patch.object(dep.Departure, "refine_pick", lambda self, level, occupancy, index, plan: plan)
+        refine = patch.object(dep.Departure, "refine_pick", lambda self, level, occupancy, index, plan: (plan, None))
         refine.start()
         self.addCleanup(refine.stop)
 
@@ -509,7 +509,7 @@ class ReturnItemTests(unittest.TestCase):
         patcher = patch.object(dep, "PROBE_FLOOR", True)  # these tests drive the touch-the-floor measurement
         patcher.start()
         self.addCleanup(patcher.stop)
-        refine = patch.object(dep.Departure, "refine_pick", lambda self, level, occupancy, index, plan: plan)
+        refine = patch.object(dep.Departure, "refine_pick", lambda self, level, occupancy, index, plan: (plan, None))
         refine.start()  # the close re-look has its own tests (RefinePickTests)
         self.addCleanup(refine.stop)
 
@@ -713,6 +713,52 @@ class ReturnItemTests(unittest.TestCase):
         motion.press_slide.assert_not_called()
         motion.grip_item.assert_called_once_with("car_key")
         self.assertEqual(1, vision.observe_drawer.call_count)
+
+    def refine_says(self, *answers):
+        """refine_pick answering in turn: None = room, text = no room for the fingers at the refined position."""
+        answers, calls = list(answers), []
+
+        def refine(departure, level, occupancy, index, plan):
+            calls.append(plan["closing"])
+            why = answers.pop(0) if answers else None
+            return {**plan, "center": (plan["center"][0], plan["center"][1] + 3.)}, why
+        return patch.object(dep.Departure, "refine_pick", refine), calls
+
+    def test_no_room_at_the_close_look_tries_another_axis_before_pressing(self):
+        # real run: room at the drawer-wide look, the close look (+3 mm, 50 -> 54 mm) put a finger on the wall,
+        # and the item was given up. Now: another axis at the close look first.
+        patcher, calls = self.refine_says("손가락 1이 서랍 벽(여유 2 mm)에 닿습니다", None)
+        with patcher:
+            motion, vision, _ = self.run_item([observation([box(60, 100, 30, 50)], ["candy_can"])], "candy_can")
+        self.assertEqual(2, len(calls))
+        self.assertGreater(abs(math.remainder(calls[1] - calls[0], 180.)), 1.)  # not the same axis again
+        motion.press_slide.assert_not_called()
+        motion.grip_item.assert_called_once_with("candy_can")
+
+    def test_no_room_at_the_close_look_and_no_other_axis_presses_drags_and_looks_again(self):
+        no_room = "손가락 1이 서랍 벽(여유 2 mm)에 닿습니다"
+        looks = [observation([box(60, 100, 3, 23)], ["lip_balm"]), observation([box(60, 100, 25, 45)], ["lip_balm"])]
+        with patch.object(dep.Departure, "alternate_grasp", return_value=None), patch.object(
+                space, "grasp_clearance", side_effect=lambda *a, **k: None):  # the drawer-wide look always says room
+            patcher, calls = self.refine_says(no_room, None)
+            with patcher, patch.object(space, "plan_center_slide",
+                                       return_value=(space.Slide(0, "lip_balm", (0., 1.), 10., (80., 13.), (80., 23.)), "")) as plan_slide:
+                motion, vision, _ = self.run_item(looks, "lip_balm")
+        motion.press_slide.assert_called_once()  # pressed and dragged instead of giving up
+        self.assertEqual(2, vision.observe_drawer.call_count)  # looked again after the drag
+        motion.grip_item.assert_called_once_with("lip_balm")
+        room_width = plan_slide.call_args.args[4]
+        self.assertGreater(room_width, 20. + 2. * 3. - 0.5)  # the drag makes room for the wider, shifted grasp
+
+    def test_no_room_at_the_close_look_every_time_gives_up_after_the_drag_limit(self):
+        looks = [observation([box(60, 100, 3, 23)], ["lip_balm"])] * (dep.MAX_SLIDES_PER_ITEM + 1)
+        with patch.object(dep.Departure, "alternate_grasp", return_value=None), patch.object(
+                space, "grasp_clearance", side_effect=lambda *a, **k: None):
+            patcher, _ = self.refine_says(*["손가락 1이 서랍 벽에 닿습니다"] * (dep.MAX_SLIDES_PER_ITEM + 1))
+            with patcher, patch.object(space, "plan_center_slide",
+                                       return_value=(space.Slide(0, "lip_balm", (0., 1.), 10., (80., 13.), (80., 23.)), "")):
+                with self.assertRaisesRegex(dep.ItemMotionError, "끌어도 손가락 자리가 없습니다"):
+                    self.run_item(looks, "lip_balm")
 
     def test_failure_before_dragging_still_requires_the_operator_to_check(self):
         looks = [observation([box(60, 100, 3, 23)], ["lip_balm"])]
@@ -1100,7 +1146,9 @@ class RefinePickTests(unittest.TestCase):
     def run_refine(self, detections):
         departure, occ, plan = self.departure(detections)
         with patch("builtins.print"), patch.object(dep.time, "sleep"), patch.object(lab.time, "sleep"):
-            return departure.refine_pick(1, occ, 0, plan), plan, departure
+            refined, why = departure.refine_pick(1, occ, 0, plan)
+            self.assertIsNone(why)
+            return refined, plan, departure
 
     def test_the_close_look_moves_the_pick_to_where_the_item_scan_sees_it(self):
         seen = ItemDetection("car_key", (77., 50., 20.), 20., 90., self.footprint(57, 97, 40, 60, 77., 50.))

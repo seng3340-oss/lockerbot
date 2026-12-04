@@ -17,12 +17,14 @@ image="${LOCKERBOT_IMAGE:-soeun0127/lockerbot-lab:jazzy}"
 name="${LOCKERBOT_CONTAINER_NAME:-lockerbot_lab}"
 uid="$(id -u)" gid="$(id -g)"
 state="$HOME/.local/state/lockerbot"
+faces="$HOME/.insightface"           # 얼굴 인식 모델(buffalo_l, 약 280 MB): 한 번 받으면 다시 받지 않는다
+voice_cache="$HOME/.cache/lockerbot" # 로봇 음성(TTS) 캐시: 같은 문장은 다시 만들지 않는다
 db="$state/lab.sqlite3"
 baseline="$db.baseline"
 
 die() { printf '오류: %s\n' "$*" >&2; exit 2; }
 
-mkdir -p "$state"
+mkdir -p "$state" "$faces" "$voice_cache"
 case "${1:-}" in
     --save-db)
         [[ -f "$db" ]] || die "DB 가 없습니다: $db"
@@ -48,7 +50,9 @@ args=(run --rm "${tty[@]}" --init --name "$name"
       --user "$uid:$gid" --group-add audio --group-add video
       -e HOME=/tmp/lockerbot_home
       -v "$root:/workspace/lockerbot" -w /workspace/lockerbot
-      -v "$state:/tmp/lockerbot_state")   # DB·관측 결과를 호스트에 남긴다(아래에서 HOME 안으로 링크)
+      -v "$state:/tmp/lockerbot_state"          # DB·관측 결과를 호스트에 남긴다(아래에서 HOME 안으로 링크)
+      -v "$faces:/tmp/lockerbot_insightface"    # 얼굴 인식 모델(호스트 ~/.insightface 그대로)
+      -v "$voice_cache:/tmp/lockerbot_cache")   # 음성 캐시(호스트 ~/.cache/lockerbot 그대로)
 
 # 화면(OpenCV 미리보기): X11. Wayland 데스크톱도 XWayland 로 동작한다.
 if [[ -n "$DISPLAY" && -d /tmp/.X11-unix ]]; then
@@ -73,5 +77,9 @@ done
 
 # HOME 안에 바로 마운트하면 Docker 가 HOME 을 root 소유로 만들어 ~/.ros 를 못 쓴다(드라이버 spawner 가 죽음).
 # 그래서 HOME 밖(/tmp/lockerbot_state)에 마운트하고, 시작할 때 사용자 권한으로 ~/.local/state/lockerbot 링크를 만든다.
-link='mkdir -p "$HOME/.local/state" && ln -sfn /tmp/lockerbot_state "$HOME/.local/state/lockerbot" && exec "$@"'
+# 얼굴 인식 모델·음성 캐시도 같은 방법으로 호스트 폴더를 쓴다(컨테이너를 켤 때마다 280 MB 를 다시 받던 문제).
+link='mkdir -p "$HOME/.local/state" "$HOME/.cache" \
+  && ln -sfn /tmp/lockerbot_state "$HOME/.local/state/lockerbot" \
+  && ln -sfn /tmp/lockerbot_insightface "$HOME/.insightface" \
+  && ln -sfn /tmp/lockerbot_cache "$HOME/.cache/lockerbot" && exec "$@"'
 exec docker "${args[@]}" "$image" bash -c "$link" lockerbot "${@:-bash}"

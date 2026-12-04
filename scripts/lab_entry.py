@@ -150,19 +150,17 @@ def announce(text):
 def voice_worker():
     sys.path.insert(0, str(VOICE))
     import numpy as np
-    import sounddevice
     from openwakeword.model import Model
     from voice_input import FRAME_BYTES, WAKE_MODEL
 
+    from contextlib import closing
+    import lab_mic
+
     wake = Model(wakeword_models=[str(WAKE_MODEL)], inference_framework="tflite")
-    device = os.environ.get("VOICE_MIC_DEVICE")
-    if device is not None and device.isdecimal():
-        device = int(device)
+    device, _, _ = lab_mic.resolve()  # VOICE_MIC_DEVICE (set by main from --mic), default: C270 if plugged in
     print("[마이크] Hello ROKEY 대기", file=sys.stderr)
-    with sounddevice.RawInputStream(samplerate=16000, channels=1, dtype="int16", device=device,
-                                    blocksize=FRAME_BYTES // 2) as stream:
-        while True:
-            raw, overflow = stream.read(FRAME_BYTES // 2)
+    with closing(lab_mic.frames(FRAME_BYTES, device)) as stream:  # 16 kHz frames, C270 decimated from 48 kHz
+        for raw, overflow in stream:
             if overflow:
                 wake.reset()
                 continue
@@ -270,6 +268,33 @@ def ready_local_mic(device, level):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"[UI] 마이크 감도 {level}/16" + ("" if done.returncode == 0 else " 설정 실패(현재 값 유지)"), flush=True)
     return device
+
+
+def prepare_terminal_mic(args):
+    """UI-less runs: pick the microphone once (C270 when plugged in) for the wake-word and listening subprocesses.
+
+    The choice is handed down in VOICE_MIC_DEVICE / LOCKERBOT_MIC_GAIN (and PULSE_SOURCE in Docker); the C270's
+    capture level is set like the tablet-UI path (PR #26, --ui-mic-level).
+    """
+    try:
+        import lab_mic
+    except ImportError as error:
+        print(f"[마이크] 마이크 선택을 건너뜁니다: {error}", flush=True)
+        return
+    if args.mic is not None:
+        os.environ["VOICE_MIC_DEVICE"] = args.mic
+    try:
+        device, what, name = lab_mic.resolve()
+    except RuntimeError as error:
+        print("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+              f"[마이크] {error}\n[마이크] 이번 실행은 기본 마이크로 듣습니다.\n"
+              "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n", file=sys.stderr, flush=True)
+        device, what, name = None, "기본 마이크", None
+    os.environ["VOICE_MIC_DEVICE"] = "default" if device is None else ("pulse" if device == "pulse" else name or str(device))
+    os.environ["LOCKERBOT_MIC_GAIN"] = str(args.mic_gain)
+    level = lab_mic.set_level(name, args.ui_mic_level)
+    print(f"[마이크] {what}" + ("" if level is None else f" · 감도 {args.ui_mic_level}/16" + ("" if level else " 설정 실패"))
+          + (f" · 증폭 x{args.mic_gain:g}" if args.mic_gain != 1. else ""), flush=True)
 
 
 def operator(prompt):
@@ -2047,6 +2072,11 @@ def main():
                         help="C270 마이크 감도(ALSA Mic 단계). 손에 들고 말하는 시연 기준 12, -1이면 건드리지 않음")
     parser.add_argument("--ui-mic-gain", type=float, default=1., metavar="X",
                         help="--ui-mic 소리를 소프트웨어로 키우는 배수(기본 1, 장치 감도가 최대인데도 작을 때 2~3)")
+    parser.add_argument("--mic", default=None, metavar="DEVICE",
+                        help="UI 없이 실행할 때 마이크. 기본: 로지텍 C270이 꽂혀 있으면 C270, 없으면 기본 마이크. "
+                             "장치 이름 일부·번호, 또는 default(기본 마이크)")
+    parser.add_argument("--mic-gain", type=float, default=1., metavar="X",
+                        help="--mic 소리를 소프트웨어로 키우는 배수(기본 1). 감도는 --ui-mic-level 과 같은 값을 씀")
     parser.add_argument("--ui-admin", action=argparse.BooleanOptionalAction, default=True,
                         help="실행 노트북의 /admin 에서 서랍 확인 버튼 허용(기본 켜짐, 끄려면 --no-ui-admin)")
     parser.add_argument("--no-voice", action="store_true", help="음성 안내(TTS) 끄기. 화면 출력만")
@@ -2106,6 +2136,8 @@ def main():
     if args.voice_worker:
         voice_worker()
         return
+    if not args.ui and not args.typed_input:
+        prepare_terminal_mic(args)
     configure_imports()
     if args.execute or args.observe:
         DIALOG = new_dialog(args)

@@ -47,6 +47,8 @@ bash docker/lab/run.sh --restore-db bash scripts/lockerbot.sh   # 기준 DB 로 
 | --- | --- |
 | 저장소 | `-v <저장소>:/workspace/lockerbot` (로그·교시 파일도 여기에 저장) |
 | DB·서랍 관측 결과 | `-v ~/.local/state/lockerbot:…/.local/state/lockerbot` (호스트와 같은 DB, 컨테이너를 꺼도 남음) |
+| 얼굴 인식 모델 | 호스트 `~/.insightface` (buffalo_l 약 280 MB, 처음 한 번만 받고 다시 받지 않음) |
+| 로봇 음성 캐시 | 호스트 `~/.cache/lockerbot` (같은 문장은 음성을 다시 만들지 않음) |
 | 로봇(192.168.1.100)·그리퍼(192.168.1.1)·ROS | `--network host --ipc host` |
 | D435i 카메라 | `--privileged -v /dev:/dev` |
 | 마이크·스피커 | 호스트 PulseAudio/PipeWire 소켓 (`/run/user/<uid>/pulse`) |

@@ -145,6 +145,19 @@ class FaceDecisionTests(unittest.TestCase):
         self.assertIn("face too small or low score", text)
         self.assertIn("best detector score 0.90", text)
 
+    def test_closest_central_face_stays_selected_when_a_bystander_moves_closer(self):
+        presenter = {**self.face("jihwan"), "bbox": [210, 100, 290, 200]}
+        bystander = {**self.face("soeun"), "bbox": [325, 100, 405, 200]}
+        vision = self.make([[presenter, bystander]] * 3)
+        image = np.zeros((300, 500, 3), np.uint8)
+        first = np.full(image.shape[:2], 600.)
+        first[100:200, 325:405] = 1000.
+        later = first.copy()
+        later[100:200, 325:405] = 400.
+        frames = iter([first, later, later])
+        vision._read = lambda: (image, next(frames))
+        self.assertEqual("jihwan", vision.get_face(timeout=2))
+
     def test_several_genuine_faces_in_view_are_not_decided(self):
         vision = self.make([[self.face("jihwan"), self.face("soeun")]])
         with self.assertRaises(vm.LabVisionTimeout) as caught:

@@ -17,6 +17,7 @@ camera silhouette, and the grasp depth uses the same correction as check-in (--c
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import math
 import re
@@ -30,8 +31,9 @@ CANDY_GRASP_STEP_DEG = 5
 REFINE_MATCH_MM = 25.  # the close look must find the item within this of the drawer-wide estimate
 REFINE_MAX_SHIFT_MM = 15.  # a larger correction than this means something is wrong: stop instead of picking
 ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the item is at most this much wider across it
-SIDE_ALT_TOLERANCE_DEG = 10.  # earphone case, candy can, car key: only across a pair of sides (+-this), never diagonally
-SIDES_THEN_LONG_LABELS = ("candy_can", "car_key")  # short side first, then the long side, then press-and-drag
+SIDE_ALT_TOLERANCE_DEG = 10.
+SHORT_AXIS_LABELS = ("lip_balm", "candy_can", "car_key")
+RESCAN_SLIDE_MM = 20.
 GRASP_LATERAL_SHIFT_MM = 0.  # constant shift of the pick point along the closing direction (tool +X), for a measured offset
 DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
 TRAY_ITEM_CLEARANCE_MM = 20.  # tray: gap between items (drawers keep 8 mm). Absorbs the item sitting 1-2 cm off the
@@ -58,6 +60,10 @@ class ItemMotionError(RuntimeError):
         super().__init__(message)
         self.outcome = outcome
         self.drawer_safe = drawer_safe
+
+
+class GraspSpaceUnavailable(ItemMotionError):
+    """The item did not move; another requested item may clear space."""
 
 
 def now():
@@ -118,7 +124,12 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.
     center = np.asarray(obj.center, dtype=float)
     outline = np.asarray(obj.polygon, dtype=float)
     if closing_deg is None:
-        width, axis, period = space.object_grasp(obj, label)
+        if (label or obj.label) in SHORT_AXIS_LABELS:
+            axis = 90. - space.long_axis_to_x(outline)
+            side = np.array([math.cos(math.radians(axis)), math.sin(math.radians(axis))])
+            width, period = float(np.ptp(outline @ side)), 180.
+        else:
+            width, axis, period = space.object_grasp(obj, label)
     else:
         axis, period = closing_deg, 180.
         radians = math.radians(axis)
@@ -407,26 +418,16 @@ class Departure:
 
     # ------------------------------------------------------------------ belongings
     def alternate_grasp(self, level, occupancy, index, closing_deg, width_mm, *, skip_deg=None):
-        """Find the closest clear, reachable closing axis for an item whose first choice has no room for the fingers.
-
-        The axes are tried nearest the first choice (the short side) first, in CANDY_GRASP_STEP_DEG steps.
-        - candy can, car key (elongated): near the short side, then across the LONG side (90 deg from it), each within
-          SIDE_ALT_TOLERANCE_DEG; no width limit, the gripper range decides. Never an oblique axis. If neither has room,
-          the caller presses and drags. (The candy can used to count as round and could close across any axis.)
-        - earphone case (square): the same pair of sides only, never the diagonal (its rounded corners make the
-          diagonal only ~1.3x wider, so the width limit alone let 45 deg through).
-        - lip balm (20 x 72 mm): any axis where it is at most ALT_GRASP_WIDTH_FACTOR wider, so never across its length.
-        """
+        """Try another short-side angle before making room by moving the item."""
         import lab_drawer_space as space
         from lab_entry_vision import SQUARE_LABELS
 
         obj = occupancy.objects[index]
-        sides_only = obj.label in SQUARE_LABELS or obj.label in SIDES_THEN_LONG_LABELS
-        width_limited = obj.label not in SIDES_THEN_LONG_LABELS
+        axis_period = 180. if obj.label in SHORT_AXIS_LABELS else 90. if obj.label in SQUARE_LABELS else None
         axes = sorted(range(0, 180, CANDY_GRASP_STEP_DEG),
                       key=lambda axis: abs(math.remainder(axis - closing_deg, 180.)))
         for axis in axes:
-            if sides_only and abs(math.remainder(axis - closing_deg, 90.)) > SIDE_ALT_TOLERANCE_DEG:
+            if axis_period and abs(math.remainder(axis - closing_deg, axis_period)) > SIDE_ALT_TOLERANCE_DEG:
                 continue  # oblique or diagonal
             if skip_deg is not None and abs(math.remainder(axis - skip_deg, 180.)) < CANDY_GRASP_STEP_DEG / 2.:
                 continue  # this axis already failed at the refined position
@@ -435,7 +436,7 @@ class Departure:
                                    floor_offset=self.floor_offset[level], closing_deg=axis)
             except ItemMotionError:
                 continue  # projected width plus opening margin exceeds the gripper range
-            if width_limited and plan["width"] > width_mm * ALT_GRASP_WIDTH_FACTOR:
+            if plan["width"] > width_mm * ALT_GRASP_WIDTH_FACTOR:
                 continue
             if space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"],
                                      plan["width"], center=plan["center"]) is None and all(
@@ -455,6 +456,9 @@ class Departure:
                 occupancy = self.observe(level)
                 index = find_object(occupancy, label)
                 obj = occupancy.objects[index]
+                # The item may have moved on the drawer floor, but its recorded storage
+                # location is the same again once the new observation confirms it.
+                touched = False
                 if level not in self.floor_offset:
                     if PROBE_FLOOR:
                         self.probe_floor(level, occupancy)
@@ -486,29 +490,26 @@ class Departure:
                     print(f"[반환] {label}: 다른 집기 각도 {alternate['closing'] % 180.:.1f}°도 다시 본 위치에서는 {why}",
                           flush=True)
                 if attempt == MAX_SLIDES_PER_ITEM:
-                    raise RuntimeError(f"{label}: {MAX_SLIDES_PER_ITEM}번 끌어도 손가락 자리가 없습니다: {reason}")
-                # slide, why = space.plan_center_slide(occupancy, index, room["opening"] / 10., room["closing"], room["width"])
-                # if slide is None:
-                #     raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
-                # print(f"[반환] {label}: {reason} → 위에서 눌러 가운데 쪽으로 {slide.distance_mm:.0f} mm 끕니다.", flush=True)
+                    raise GraspSpaceUnavailable(
+                        f"{label}: {MAX_SLIDES_PER_ITEM}번 끌어도 손가락 자리가 없습니다: {reason}", "FAILED_UNCHANGED")
                 press_closing = press_closing_deg(occupancy, index, plan["closing"])
                 vertical = [math.remainder(press_closing - 180., 360.), 180., 0.]
                 wall_away, walls = away_from_walls(floor, occupancy, index)
 
                 def press_angles(slide):
-                    # no wall nearby (blocked by another item): lean along the drag
                     return tilt_away_from_wall(vertical, wall_away if wall_away is not None else slide.direction)
 
                 def reachable(slide):
                     angles = press_angles(slide)
-                    return all(m.pose_reachable([*xy, plan["top"], *angles]) for xy in (slide.start_xy, slide.end_xy))
+                    return all(m.pose_reachable([*xy, plan["top"], *angles])
+                               for xy in (slide.start_xy, slide.end_xy))
 
-                # not a fixed drag length: the place in this drawer where the fingers get the most room, reachable by
-                # one straight drag that keeps clear of the other items (lab_drawer_space.plan_best_slide)
-                slide, why = space.plan_best_slide(occupancy, index, room["opening"] / 10., room["closing"], room["width"],
-                                                   accept=reachable)
+                slide, why = space.plan_best_slide(
+                    occupancy, index, room["opening"] / 10., room["closing"], room["width"], accept=reachable,
+                )
                 if slide is None:
-                    raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
+                    raise GraspSpaceUnavailable(
+                        f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}", "FAILED_UNCHANGED")
                 room_text = "" if slide.room_mm is None else f"(그 자리 손가락 여유 {slide.room_mm:.0f} mm)"
                 print(f"[반환] {label}: {reason} → 손가락 여유가 가장 큰 자리 ({slide.end_xy[0]:.0f}, {slide.end_xy[1]:.0f})로 "
                       f"위에서 눌러 {slide.distance_mm:.0f} mm 끕니다{room_text}.", flush=True)
@@ -632,7 +633,8 @@ class Departure:
         center = np.asarray(found.xyz[:2], dtype=float)
         close = space.DrawerObject(obj.label, np.asarray(found.footprint, dtype=float) + center, obj.height_mm, None, center)
         refined = drawer_pick(floor, close, m.teaching, self.correction, label=obj.label,
-                              floor_offset=self.floor_offset[level], closing_deg=plan["closing"])
+                              floor_offset=self.floor_offset[level],
+                              closing_deg=None if obj.label in SHORT_AXIS_LABELS else plan["closing"])
         shift = np.subtract(refined["center"], plan["center"])
         print(f"[반환 정밀 위치] {obj.label}: 서랍 관측 자세에서 물품 스캔 → 중심 "
               f"({shift[0]:+.1f}, {shift[1]:+.1f}) mm 보정, 폭 {plan['width']:.1f} → {refined['width']:.1f} mm", flush=True)
@@ -759,23 +761,35 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
     for position, level in enumerate(levels):
         motion.drawer(level, True)
         stopped = None
-        for item, label in grouped[level]:
+        pending = list(grouped[level])
+        deferred = []
+        while pending:
+            item, label = pending.pop(0)
             try:
                 departure.return_item(level, label)
                 record(item, None, "tray:1")
+                pending.extend((blocked_item, blocked_label) for blocked_item, blocked_label, _ in deferred)
+                deferred.clear()
+            except GraspSpaceUnavailable as error:
+                deferred.append((item, label, error))
             except ItemMotionError as error:
                 print(f"[반환 실패] {label}: {error} ({error.outcome})", flush=True)
                 record(item, error, "tray:1")
                 failures.append(label)
                 if error.outcome == "UNKNOWN":
-                    stopped = error
+                    stopped = (label, error)
                     break
+        for item, label, error in deferred:
+            print(f"[반환 실패] {label}: {error} ({error.outcome})", flush=True)
+            record(item, error, "tray:1")
+            failures.append(label)
         if stopped is not None:
+            stopped_label, stopped_error = stopped
             storage.set_departure_pending(task_id, session.user_id, f"{level}층 반환 중 위치 미확정: 실물 확인 필요")
-            if stopped.drawer_safe:
+            if stopped_error.drawer_safe:
                 motion.drawer(level, False)
             dialog.say("물품을 옮기다 문제가 생겼어요. 서랍과 트레이를 확인해 주세요.")
-            raise RuntimeError(f"{level}층 반환 중 물품 위치를 확인할 수 없습니다: {failures[-1]}")
+            raise RuntimeError(f"{level}층 반환 중 물품 위치를 확인할 수 없습니다: {stopped_label}")
         motion.drawer(level, False, chain_next=position < len(levels) - 1)
     if intent == "CHECK_OUT":
         try:

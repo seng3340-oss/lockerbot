@@ -201,6 +201,7 @@ class PlannedStoreTests(unittest.TestCase):
         motion.teaching = {
             "tray_corner_a": {"tcp": [200., -100., 0.]}, "tray_corner_b": {"tcp": [500., 100., 0.]},
             "tray_pick_axis": {"tcp": [0., 0., 0., 0., 180., 0.]},
+            "tray_scan": {"joints": [0.] * 6},
         }
         motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
         motion.line, motion.robot = self.activity.line, self.activity.robot
@@ -209,6 +210,7 @@ class PlannedStoreTests(unittest.TestCase):
         motion.save_observation = Mock()
         motion.save_occupancy_image = Mock()  # never overwrite the operator's real occupancy pictures
         motion.robot.tcp.return_value = ([0.] * 6, 0)
+        motion.robot.camera_target_joints.side_effect = lambda pose, current, solution: np.zeros(6)
         self.motion = motion
         self.floors = {1: floor(1), 2: floor(2)}
         self.record = self.activity.record

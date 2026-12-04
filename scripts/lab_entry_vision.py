@@ -638,51 +638,75 @@ class LabVision:
 
     FACE_WINDOW_SECONDS = 2.5  # frames older than this no longer count towards a decision
 
-    def get_face(self, timeout=10.0, *, confirm_frames=3, min_det_score=0.6, min_face_px=60):
-        """Name of the one person in view, or face_test.UNKNOWN ('Unknown').
+    @staticmethod
+    def _face_target(results, depth, image_shape, tracked):
+        """Pick a central, nearby face, then keep its screen position for this attempt."""
+        if depth is None:
+            return results[0] if tracked is None and len(results) == 1 else None
+        height, width = image_shape[:2]
+        candidates = []
+        for result in results:
+            x1, y1, x2, y2 = result["bbox"]
+            x, y = (x1 + x2) / 2, (y1 + y2) / 2
+            centrality = math.hypot(x / width - .5, y / height - .5)
+            if not (.25 <= x / width <= .75 and .15 <= y / height <= .85):
+                continue
+            rx, ry = max(1, int((x2 - x1) / 6)), max(1, int((y2 - y1) / 6))
+            sample = depth[max(0, int(y) - ry):int(y) + ry + 1, max(0, int(x) - rx):int(x) + rx + 1]
+            valid = sample[np.isfinite(sample) & (sample > 0)]
+            if valid.size < 5:
+                continue
+            z = float(np.median(valid))
+            if tracked is None:
+                candidates.append((z + 400. * centrality, result, (x, y, z)))
+            else:
+                dx, dy = x - tracked[0], y - tracked[1]
+                dz = abs(z - tracked[2])
+                if math.hypot(dx, dy) <= max(width, height) * .12 and dz <= 250.:
+                    candidates.append((math.hypot(dx, dy) + dz * .25, result, (x, y, z)))
+        candidates.sort(key=lambda candidate: candidate[0])
+        if not candidates:
+            return None
+        ambiguity = 45. if tracked is None else 15.
+        if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < ambiguity:
+            return None
+        return candidates[0][1], candidates[0][2]
 
-        Every frame is judged on its own (nothing carries over from a frame without a face). A decision needs
-        `confirm_frames` frames with exactly one genuine face (detector score and size) agreeing on the same name
-        inside the last FACE_WINDOW_SECONDS: a single flickering or blurred frame no longer restarts the count.
-        If two different registered people alternate in the window the decision waits. Nothing usable until the
-        deadline raises LabVisionTimeout (with a count of why frames were rejected); that case is never turned
-        into 'Unknown'.
-        """
+    def get_face(self, timeout=10.0, *, confirm_frames=3, min_det_score=0.6, min_face_px=60):
+        """Confirm one central face tracked across frames. Never choose a known name over a closer face."""
         with self._lock:
             started = time.monotonic()
             deadline = started + timeout
-            recent = []  # (time, name) of frames with exactly one genuine face
+            recent, tracked = [], None
             rejected, frames, best_seen = Counter(), 0, 0.
             while time.monotonic() < deadline:
-                # image, _ = self._read()
-                image = self._read_face()  # the face webcam when --face-camera is set, else the RealSense
+                if getattr(self, "_face_camera_spec", None) is None:
+                    image, depth = self._read()
+                else:
+                    image, depth = self._read_face(), None
                 frames += 1
                 seen = self._analyze_faces(image)
                 if seen:
                     best_seen = max(best_seen, max(r["score"] for r in seen))
-                results = [
-                    r for r in seen
-                    if r["score"] >= min_det_score and r["bbox"][2] - r["bbox"][0] >= min_face_px
-                ]
+                results = [r for r in seen if r["score"] >= min_det_score
+                           and r["bbox"][2] - r["bbox"][0] >= min_face_px]
+                target = self._face_target(results, depth, image.shape, tracked)
+                if target is not None and depth is not None:
+                    target, tracked = target
                 if getattr(self, "_tablet", None):
-                    self._tablet.publish(image, results)
-                self._preview(image, ["FACE ID", f"faces: {len(seen)} (need exactly 1)"],
+                    self._tablet.publish(image, [target] if target is not None else [])
+                self._preview(image, ["FACE ID", f"faces: {len(seen)}"],
                               boxes=[(r["bbox"], f"{r['name']} {r['score']:.2f}"
-                                      + ("" if r in results else " (small/low)")) for r in seen])
-                if len(results) != 1:
-                    if not seen:
-                        rejected["no face"] += 1
-                    elif not results:
-                        rejected["face too small or low score"] += 1
-                    else:
-                        rejected[f"{len(results)} faces"] += 1
+                                      + (" (selected)" if r is target else "")) for r in seen])
+                if target is None:
+                    reason = ("no face" if not seen else "face too small or low score" if not results
+                              else f"{len(results)} faces: no unambiguous central target")
+                    rejected[reason] += 1
                     continue
                 now = time.monotonic()
-                # the window is at least the last few judged frames: on a busy PC one frame can take several
-                # seconds, and a fixed 2.5 s window would then never hold 3 frames
-                window = max(self.FACE_WINDOW_SECONDS, (now - started) / max(frames, 1) * (confirm_frames + 1))
+                window = max(self.FACE_WINDOW_SECONDS, (now - started) / frames * (confirm_frames + 1))
                 recent = [(t, n) for t, n in recent if now - t <= window]
-                recent.append((now, results[0]["name"]))
+                recent.append((now, target["name"]))
                 registered = {n for _, n in recent if n != self._face_test.UNKNOWN}
                 if len(registered) > 1:
                     rejected["two registered names alternate"] += 1
@@ -692,7 +716,7 @@ class LabVision:
                         return name
             average = (time.monotonic() - started) / max(frames, 1)
             why = ", ".join(f"{reason} {count}" for reason, count in rejected.most_common()) or "-"
-            raise LabVisionTimeout(f"stable single face not seen within {timeout:.1f}s: {frames} frames "
+            raise LabVisionTimeout(f"stable central face not seen within {timeout:.1f}s: {frames} frames "
                                    f"({average:.2f} s each), rejected: {why}; best detector score {best_seen:.2f}")
 
     # ------------------------------------------------------------------ badge

@@ -189,6 +189,21 @@ class PlannerTests(unittest.TestCase):
         self.assertIsNone(none)
         self.assertIn("도달", reason)
 
+    def test_aligned_items_choose_the_lower_wrist_cost_and_reserve_retrieval_space(self):
+        occupancy = self.occupancy()
+        occupancy.item_clearance_mm = 20.
+        outline = space.rotate(np.asarray(box(48, 20), dtype=float), 32.)
+        alignment = space.long_axis_to_x(outline)
+        rotations = (alignment, alignment + 180.)
+        shapes = [space.ItemShape(label, outline, 42., 122., 20., rotations) for label in ("a", "b")]
+        placed, failed = space.plan_items(occupancy, shapes, rotation_cost=lambda _, p: abs(p.rotation_deg - rotations[1]))
+        self.assertEqual(2, len(placed), failed)
+        for placement in placed.values():
+            self.assertAlmostEqual(rotations[1], placement.rotation_deg)
+            self.assertAlmostEqual(48., float(np.ptp(placement.polygon[:, 0])), places=4)
+            self.assertAlmostEqual(20., float(np.ptp(placement.polygon[:, 1])), places=4)
+        self.assertTrue(occupancy.retrieval_reserved.any())
+
     def test_items_are_packed_toward_the_back_corner_so_three_fit_where_centering_would_fit_two(self):
         wide = QUAD * [0.95, 0.67, 1.]  # 190 x 100 mm floor
         wide_record = space.floor_record(1, wide, [[1, 1]] * 4, [0.] * 6, [0.] * 6, [0.] * 6, (848, 480), "x")

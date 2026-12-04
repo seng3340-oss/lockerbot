@@ -261,11 +261,11 @@ function renderFeed(m) {
   // speech path: show when the robot is listening, and warn when the tablet microphone is off
   const talk = $("talk");
   const listening = m.listening === "reply";
-  talk.hidden = !listening;
-  talk.className = "talk" + (listening && !mic ? " warn" : "");
-  if (!same("talk", [listening, Boolean(mic)])) {
-    talk.replaceChildren(...(listening ? [h("span", {class: "bars", "aria-hidden": "true"}, ...Array.from({length: 14}, (_, i) => h("i", {style: `--d:${(-(i * .41) % 1.8).toFixed(2)}s`}))),
-      h("span", {}, mic ? "말씀을 듣는 중" : LOCAL_MIC() ? "소리를 켜야 안내가 끝난 뒤 대답을 들어요 (처음 화면의 ‘소리 켜기’)" : "마이크를 켜야 대답을 들을 수 있어요 (처음 화면의 ‘마이크 켜기’)")] : []));
+  // The slot always takes its space (fixed height); only its visibility changes, so nothing below it moves.
+  talk.className = "talk" + (listening ? " on" : "") + (listening && !mic ? " warn" : "");
+  if (listening && !same("talk", [listening, Boolean(mic)])) {
+    talk.replaceChildren(...([h("span", {class: "bars", "aria-hidden": "true"}, ...Array.from({length: 14}, (_, i) => h("i", {style: `--d:${(-(i * .41) % 1.8).toFixed(2)}s`}))),
+      h("span", {}, mic ? "지금 말씀하세요" : LOCAL_MIC() ? "‘소리 켜기’를 눌러 주세요" : "‘마이크 켜기’를 눌러 주세요")]));
   }
   const say = $("say");
   say.hidden = !m.message || phase === "intent";

@@ -1,6 +1,7 @@
 """One on-site Lockerbot check-in or return, using the trained local models."""
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -913,6 +914,11 @@ class LabMotion:
         if self.visit_card_holder_view:
             self.joint("카드 꽂이 관측 자세", list(self.card_holder.view.posj))
 
+    def card_retry_view(self):
+        """태블릿이 있으면 카드를 다시 찾는 동안 카메라 화면으로 바꿨다가 작업 화면으로 되돌린다."""
+        panel = getattr(self, "web_panel", None)
+        return panel.card_search() if panel else nullcontext()
+
     def store_badge(self, tracker, view, target, correction):
         # 집기 순서는 scripts/card_tracker/track_card_v5.py 의 execute_card_grasp 와 같다:
         # MoveJ 접근 → 직선 구간 IK 사전 검사 → 저속 MoveJ 진입(특이점 회피) → RG2 닫기 → 들기 → 접근점 복귀.
@@ -928,9 +934,12 @@ class LabMotion:
             except CardRetry as retry:
                 if attempt == CARD_RETRY_MAX or self.reacquire_card is None:
                     raise RuntimeError(f"카드를 {attempt}번 시도했지만 집지 못했습니다({retry}).") from retry
-                (self.say or announce)(CARD_RETRY_TEXT.get(str(retry), CARD_RETRY_DEFAULT_TEXT))
-                print(f"[카드] 다시 시도 {attempt + 1}/{CARD_RETRY_MAX} ({retry})", flush=True)
-                target = self.reacquire_card()
+                # 카메라 화면을 먼저 띄운 채 안내하고 다시 찾는다. 안내가 끝나길 기다렸다가 화면을 바꾸면
+                # 사용자는 무슨 일인지 모른 채 작업 화면만 보게 된다.
+                with self.card_retry_view():
+                    (self.say or announce)(CARD_RETRY_TEXT.get(str(retry), CARD_RETRY_DEFAULT_TEXT))
+                    print(f"[카드] 다시 시도 {attempt + 1}/{CARD_RETRY_MAX} ({retry})", flush=True)
+                    target = self.reacquire_card()
                 view, _ = tracker.tcp()
         if slot is not None:
             self.card_via_tray(list(slot.pre_place.posx))
@@ -1042,7 +1051,8 @@ class LabMotion:
             # 특이점 근처(NEAR_SINGULAR: 계속 가면 보호 정지)·카드 놓침 등: 서보를 끄는 대신 카드 관측 자세로 돌아가
             # 카드를 다시 보여 달라고 하고 처음부터 다시 한다(store_badge 가 재시도).
             current, _ = tracker.tcp()
-            tracker.move_camera_view(current, view)
+            with self.card_retry_view():  # 손이 관측 자세로 돌아오는 동안에도 카메라 화면을 보여 준다
+                tracker.move_camera_view(current, view)
             raise CardRetry(result.outcome)
         return self.choose_card_route(tracker, view, result.plan, 0.)
 

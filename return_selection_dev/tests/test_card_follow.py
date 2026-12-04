@@ -518,6 +518,28 @@ class SingularityGuardTests(unittest.TestCase):
         self.assertIs(motion.grab_card.call_args.args[2], new_target)
         motion.insert_card.assert_called_once()
 
+    def test_retry_shows_the_camera_while_announcing_and_searching(self):
+        import lab_web
+
+        panel = lab_web.Panel()
+        panel.update(phase="working", step="badge")
+        seen = []
+        motion = object.__new__(lab.LabMotion)
+        motion.teaching, motion.robot, motion.card_user = {}, Mock(), "jihwan"
+        motion.web_panel = panel
+        motion.card_holder = Mock()
+        motion.card_holder.slot.return_value = types.SimpleNamespace(pre_place=types.SimpleNamespace(posx=[0.] * 6))
+        motion.card_via_tray, motion.insert_card = Mock(), Mock()
+        motion.grab_card = Mock(side_effect=[lab.CardRetry("LOST_CARD"), None])
+        motion.say = lambda text: seen.append(("say", panel.snapshot()["phase"]))
+        motion.reacquire_card = lambda: seen.append(("search", panel.snapshot()["phase"]))
+        tracker = Mock()
+        tracker.tcp.return_value = ([1.] * 6, 2)
+        motion.store_badge(tracker, [0.] * 6, object(), 0.)
+        # 안내 음성이 끝나길 기다리는 동안에도 사용자는 카메라 화면을 보고 있어야 한다
+        self.assertEqual(seen, [("say", "card_retry"), ("search", "card_retry")])
+        self.assertEqual(panel.snapshot()["phase"], "working")
+
     def test_store_badge_gives_up_after_the_retry_limit(self):
         motion = object.__new__(lab.LabMotion)
         motion.teaching, motion.robot, motion.card_user = {}, Mock(), "jihwan"

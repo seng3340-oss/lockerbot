@@ -30,7 +30,7 @@ bash scripts/lockerbot.sh run --ui --ui-host 0.0.0.0 --ui-port 8765 \
 시연에서는 C270을 무전기처럼 손에 들고 말한다. 화면과 안내 음성은 그대로 태블릿에서 나온다.
 
 ```bash
-bash scripts/lockerbot.sh run --ui --ui-host 0.0.0.0 --ui-port 8765 --ui-admin
+bash scripts/lockerbot.sh run --ui     # -ui 도 된다. 태블릿 접속·HMI·C270 마이크가 기본
 ```
 
 - 실행할 때 C270 감도를 **12/16(+24 dB)**으로 맞춘다. 손에 들고 한 뼘 거리에서 말할 때 잘리지 않는 값이다.

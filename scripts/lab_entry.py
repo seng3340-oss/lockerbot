@@ -1818,8 +1818,8 @@ def main():
     parser.add_argument("--test-unknown-face", action="store_true",
                         help="교육장 시험 전용: 등록되지 않은 얼굴을 --test-user 로 처리(기본은 등록된 얼굴만 허용)")
     parser.add_argument("--test-user", default="jihwan", help="--test-unknown-face 일 때 사용할 사용자 ID")
-    parser.add_argument("--ui", action="store_true", help="실행 노트북에서 태블릿 웹 UI 제공")
-    parser.add_argument("--ui-host", default="127.0.0.1")
+    parser.add_argument("--ui", "-ui", action="store_true", help="실행 노트북에서 태블릿 웹 UI 제공(같은 Wi-Fi 태블릿 접속, HMI 포함)")
+    parser.add_argument("--ui-host", default="0.0.0.0")
     parser.add_argument("--ui-port", type=int, default=8765)
     parser.add_argument("--ui-cert", type=Path)
     parser.add_argument("--ui-key", type=Path)
@@ -1829,7 +1829,8 @@ def main():
                         help="C270 마이크 감도(ALSA Mic 단계). 손에 들고 말하는 시연 기준 12, -1이면 건드리지 않음")
     parser.add_argument("--ui-mic-gain", type=float, default=1., metavar="X",
                         help="--ui-mic 소리를 소프트웨어로 키우는 배수(기본 1, 장치 감도가 최대인데도 작을 때 2~3)")
-    parser.add_argument("--ui-admin", action="store_true", help="실행 노트북에서 서랍 확인 버튼 허용")
+    parser.add_argument("--ui-admin", action=argparse.BooleanOptionalAction, default=True,
+                        help="실행 노트북의 /admin 에서 서랍 확인 버튼 허용(기본 켜짐, 끄려면 --no-ui-admin)")
     parser.add_argument("--no-voice", action="store_true", help="음성 안내(TTS) 끄기. 화면 출력만")
     parser.add_argument("--typed-input", action="store_true", help="마이크 대신 키보드로 대답 입력")
     parser.add_argument("--card-reach-mm", type=float, default=CARD_REACH_MM, metavar="MM",

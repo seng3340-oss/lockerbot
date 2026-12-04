@@ -252,6 +252,26 @@ UNSUPPORTED_TASK_TEXT = {
 }
 
 
+def ready_local_mic(device, level):
+    """Find the laptop microphone and set its capture level; fall back to the tablet mic when it is missing."""
+    import sounddevice
+
+    try:
+        name = sounddevice.query_devices(int(device) if device.isdecimal() else device, "input")["name"]
+    except (ValueError, sounddevice.PortAudioError):
+        print("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+              f"[UI] 노트북 마이크 '{device}'를 찾지 못했어요. USB 연결을 확인하세요.\n"
+              "[UI] 이번 실행은 태블릿 마이크로 듣습니다.\n"
+              "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n", file=sys.stderr, flush=True)
+        return None
+    card = re.search(r"\(hw:(\d+),", name)
+    if level >= 0 and card:
+        done = subprocess.run(["amixer", "-q", "-c", card[1], "sset", "Mic", str(level)], check=False,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"[UI] 마이크 감도 {level}/16" + ("" if done.returncode == 0 else " 설정 실패(현재 값 유지)"), flush=True)
+    return device
+
+
 def operator(prompt):
     """Log each step without waiting for a confirmation keystroke."""
     print(f"[자동 진행] {prompt}", flush=True)
@@ -2016,12 +2036,19 @@ def main():
     parser.add_argument("--test-unknown-face", action="store_true",
                         help="교육장 시험 전용: 등록되지 않은 얼굴을 --test-user 로 처리(기본은 등록된 얼굴만 허용)")
     parser.add_argument("--test-user", default="jihwan", help="--test-unknown-face 일 때 사용할 사용자 ID")
-    parser.add_argument("--ui", action="store_true", help="실행 노트북에서 태블릿 웹 UI 제공")
-    parser.add_argument("--ui-host", default="127.0.0.1")
+    parser.add_argument("--ui", "-ui", action="store_true", help="실행 노트북에서 태블릿 웹 UI 제공(같은 Wi-Fi 태블릿 접속, HMI 포함)")
+    parser.add_argument("--ui-host", default="0.0.0.0")
     parser.add_argument("--ui-port", type=int, default=8765)
     parser.add_argument("--ui-cert", type=Path)
     parser.add_argument("--ui-key", type=Path)
-    parser.add_argument("--ui-admin", action="store_true", help="실행 노트북에서 서랍 확인 버튼 허용")
+    parser.add_argument("--ui-mic", nargs="?", const="C270", default=None, metavar="DEVICE",
+                        help="--ui 음성 입력. 기본은 실행 노트북에 꽂은 로지텍 C270. 다른 장치 이름·번호, 또는 tablet(태블릿 마이크)")
+    parser.add_argument("--ui-mic-level", type=int, default=12, metavar="0-16",
+                        help="C270 마이크 감도(ALSA Mic 단계). 손에 들고 말하는 시연 기준 12, -1이면 건드리지 않음")
+    parser.add_argument("--ui-mic-gain", type=float, default=1., metavar="X",
+                        help="--ui-mic 소리를 소프트웨어로 키우는 배수(기본 1, 장치 감도가 최대인데도 작을 때 2~3)")
+    parser.add_argument("--ui-admin", action=argparse.BooleanOptionalAction, default=True,
+                        help="실행 노트북의 /admin 에서 서랍 확인 버튼 허용(기본 켜짐, 끄려면 --no-ui-admin)")
     parser.add_argument("--no-voice", action="store_true", help="음성 안내(TTS) 끄기. 화면 출력만")
     parser.add_argument("--typed-input", action="store_true", help="마이크 대신 키보드로 대답 입력")
     parser.add_argument("--card-reach-mm", type=float, default=CARD_REACH_MM, metavar="MM",
@@ -2066,6 +2093,11 @@ def main():
     parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
     args = parser.parse_args()
     args.prefix = args.prefix.rstrip("/")
+    args.ui = args.ui or args.ui_mic is not None
+    if args.ui and args.ui_mic is None:
+        args.ui_mic = "C270"  # 기본: 노트북에 꽂은 로지텍 C270을 손에 들고 말한다
+    if args.ui_mic == "tablet":
+        args.ui_mic = None
     if args.card_holder_file is None:
         import lab_card_holder
 
@@ -2200,7 +2232,13 @@ def main():
         from lab_web import Panel, serve
 
         sys.path.insert(0, str(VOICE))
-        args.web_panel = Panel(args.db, admin=args.ui_admin)
+        if args.ui_mic is not None:
+            args.ui_mic = ready_local_mic(args.ui_mic, args.ui_mic_level)
+        args.web_panel = Panel(args.db, admin=args.ui_admin, local_mic=args.ui_mic is not None)
+        if args.ui_mic is not None:
+            print(f"[UI] 노트북 마이크 사용: {args.web_panel.start_local_mic(args.ui_mic, args.ui_mic_gain)}", flush=True)
+        else:
+            print("[UI] 태블릿 마이크 사용: 태블릿에서 HTTPS로 접속해 '마이크 켜기'를 누르세요.", flush=True)
         with serve(args.web_panel, args.ui_host, args.ui_port, args.ui_cert, args.ui_key):
             try:
                 run(args)

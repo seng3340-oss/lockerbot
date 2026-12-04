@@ -458,3 +458,29 @@ class TabletDialogTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AudioSourceTest(unittest.TestCase):
+    """--ui-mic: one audio source per run, so the tablet and the laptop microphone never mix."""
+
+    def listening(self, **kwargs):
+        panel = lab_web.Panel(**kwargs)
+        panel.state["listening"] = "wake"
+        panel.state["drawer"] = "idle"
+        return panel
+
+    def test_tablet_mode_ignores_local_frames(self):
+        panel = self.listening()
+        panel.receive(bytes(lab_web.FRAME_BYTES), local=True)
+        self.assertFalse(panel.frames)
+        panel.receive(bytes(lab_web.FRAME_BYTES))
+        self.assertEqual(len(panel.frames), 1)
+        self.assertEqual(panel.state["mic"], "tablet")
+
+    def test_local_mode_ignores_tablet_upload(self):
+        panel = self.listening(local_mic=True)
+        panel.receive(bytes(lab_web.FRAME_BYTES))
+        self.assertFalse(panel.frames)
+        panel.receive(bytes(lab_web.FRAME_BYTES), local=True)
+        self.assertEqual(len(panel.frames), 1)
+        self.assertEqual(panel.state["mic"], "local")

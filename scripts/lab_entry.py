@@ -99,7 +99,7 @@ PUSH_CONTACT_MAX_MM = 18.
 PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 DRAWER_ZONE_MARGIN_MM = 40.  # 서랍 바닥 영역에서 이만큼 바깥까지, 바닥 위 DRAWER_ZONE_MIN_Z_MM 이상이면 '서랍 위 작업 구역'
 DRAWER_ZONE_MIN_Z_MM = 30.
-PRESS_FORCE_N = 3.  # 벽쪽 물품을 위에서 누를 때: 수직 외력이 이만큼 변하면 닿은 것으로 보고 멈춘다(2층 서랍 보호)
+PRESS_FORCE_N = 4.  # 벽쪽 물품을 위에서 누를 때: 수직 외력이 이만큼 변하면 닿은 것으로 보고 멈춘다(3 N 은 끌기에 약했음, 2층 서랍 보호)
 PRESS_FLOOR_GUARD_MM = 3.  # 누르는 손끝은 서랍 바닥 위 이 높이까지 닿는 곳을 찾으며 내려간다(그 아래로는 안 감)
 PRESS_MIN_CONTACT_MM = 6.  # 바닥 위 이 높이보다 낮은 접촉은 물품이 아니라 바닥으로 보고 끌지 않는다
 PRESS_SPEED_MM_S = 5.
@@ -393,9 +393,11 @@ def face_settings(args):
             database = folder / f"face_db_{backend}.npz"
             if database.is_file():
                 return {"db": database, "model_dir": args.face_models, "backend": backend,
-                        "empty_db": args.test_unknown_face, "cpu": True}
+                        "empty_db": args.test_unknown_face, "cpu": True,
+                        "camera": getattr(args, "face_camera", None)}
     return {"db": args.face_models.parent / "face_db_insightface.npz", "model_dir": args.face_models,
-            "backend": "insightface", "empty_db": args.test_unknown_face, "cpu": True}
+            "backend": "insightface", "empty_db": args.test_unknown_face, "cpu": True,
+            "camera": getattr(args, "face_camera", None)}
 
 
 def teach_point(args):
@@ -2119,6 +2121,9 @@ def main():
     parser.add_argument("--poses", type=Path, default=PERCEPTION_CONFIG / "handover_poses_v5.json")
     parser.add_argument("--calibration", type=Path, default=PERCEPTION_CONFIG / "handover_hand_eye.json")
     parser.add_argument("--face-models", type=Path, default=FACE_MODELS)
+    parser.add_argument("--face-camera", default=None, metavar="DEVICE",
+                        help="얼굴 인식만 별도 웹캠으로. 번호(0), /dev/videoN, 또는 장치 이름 일부(C270). "
+                             "출입증·물품·서랍은 그대로 RealSense. 없으면 얼굴도 RealSense")
     parser.add_argument("--card-weights", type=Path, default=CARD_WEIGHTS)
     parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
     args = parser.parse_args()

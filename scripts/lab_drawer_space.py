@@ -899,6 +899,98 @@ class Slide:
     distance_mm: float
     start_xy: tuple  # centre of the item's top face (where the closed fingertips press)
     end_xy: tuple
+    room_mm: float = None  # plan_best_slide: room the finger pads get at end_xy
+
+
+def plan_best_slide(occupancy, index, opening_mm, closing_deg, width_mm, *, accept=None):
+    """Where to drag object `index` so the fingers have the MOST room, found from the observed drawer itself.
+
+    No fixed drag length: every place the item could be dragged to in a straight line is scored.
+      - a target is usable when the dragged outline stays on the floor and clear of the other items for the whole
+        straight path (the same rules as plan_center_slide: SLIDE_CLEARANCE_MM from neighbours, never closer to a
+        wall than it already is) and the two finger pads fit there (the same test as grasp_clearance);
+      - its score is the room the pads get: the smallest distance from the pads to a wall or another item;
+      - the best room wins, and of places with the same room (within one raster cell) the shortest drag.
+    `accept(slide)` may veto a target (e.g. the robot cannot reach it); the next best is tried.
+    Returns (Slide, "") or (None, reason).
+    """
+    obj = occupancy.objects[index]
+    grid = occupancy.grid
+    start = np.asarray(obj.center, dtype=float)
+    polygon = np.asarray(obj.polygon, dtype=float)
+    others = others_mask(occupancy, index)
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(others, connectivity=8)
+    for number in range(1, count):  # depth specks are not items
+        if stats[number, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            others[patch == number] = 0
+    floor = occupancy.quad > 0
+    # room for the fingers: distance (mm) from every free cell to the nearest wall or other item
+    room_mm = cv2.distanceTransform((floor & (others == 0)).astype(np.uint8), cv2.DIST_L2, 5) * grid.step
+    finger_walls = cv2.erode(occupancy.quad, _disc(FINGER_WALL_MARGIN_MM)) == 0
+    finger_items = cv2.dilate(others, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0
+    # the dragged outline: never closer to a wall than now, never newly into a neighbour's clearance
+    wall_mm = cv2.distanceTransform(floor.astype(np.uint8), cv2.DIST_L2, 5) * grid.step
+    near_items = cv2.dilate(others, _disc(SLIDE_CLEARANCE_MM)) > 0
+    start_cells = grid.fill(polygon).astype(bool)
+    start_wall = float(wall_mm[start_cells].min()) if start_cells.any() else 0.
+    allowed_wall = min(SLIDE_CLEARANCE_MM, start_wall) - grid.step
+    cache = {}
+
+    def blocked_at(shift):
+        key = (int(round(shift[0] / grid.step)), int(round(shift[1] / grid.step)))
+        if key not in cache:
+            cells = grid.fill(polygon + np.asarray(key, dtype=float) * grid.step).astype(bool)
+            cache[key] = (not cells.any() or float(wall_mm[cells].min()) < allowed_wall
+                          or bool((cells & near_items & ~start_cells).any()))
+        return cache[key]
+
+    pads_at_origin = finger_polygons(opening_mm, closing_deg, width_mm)
+
+    def finger_room(center):
+        """Smallest room around the pads at `center`, or None when a pad hits a wall or an item."""
+        worst = math.inf
+        for pad in pads_at_origin:
+            pixels = grid.to_px(pad + center)
+            if (np.any(pixels < 0) or np.any(pixels[:, 0] >= grid.width) or np.any(pixels[:, 1] >= grid.height)):
+                return None
+            cells = grid.fill(pad + center) > 0
+            if np.any(cells & finger_walls):
+                return None
+            if float((cells & finger_items).sum()) * RASTER_MM * RASTER_MM > FINGER_OVERLAP_TOLERANCE_MM2:
+                return None
+            worst = min(worst, float(room_mm[cells].min()) if cells.any() else 0.)
+        return worst
+
+    # candidate targets: every other raster cell of the floor
+    rows, cols = np.nonzero(floor)
+    keep = (rows % 2 == 0) & (cols % 2 == 0)
+    targets = np.column_stack((grid.x0 + cols[keep] * grid.step, grid.y0 + rows[keep] * grid.step))
+    scored = []
+    for target in targets:
+        shift = target - start
+        distance = float(np.linalg.norm(shift))
+        if distance < SLIDE_MIN_MM or blocked_at(shift):
+            continue
+        room = finger_room(target)
+        if room is not None:
+            scored.append((-round(room / grid.step), distance, room, target))
+    if not scored:
+        return None, "서랍 안 어디로 끌어도 손가락 자리가 생기지 않습니다"
+    scored.sort(key=lambda entry: (entry[0], entry[1]))
+    blocked_paths = 0
+    for _, distance, room, target in scored:
+        direction = (target - start) / distance
+        steps = np.arange(SLIDE_STEP_MM, distance, SLIDE_STEP_MM)
+        if any(blocked_at(direction * d) for d in steps):
+            blocked_paths += 1
+            continue  # the straight drag would run into a neighbour or toward a wall
+        slide = Slide(index, obj.label, tuple(float(v) for v in direction), distance,
+                      tuple(float(v) for v in start), tuple(float(v) for v in target), room)
+        if accept is None or accept(slide):
+            return slide, ""
+    return None, (f"손가락 자리가 생기는 곳 {len(scored)}곳 모두 곧게 끌 길이 막혔거나({blocked_paths}곳) "
+                  "로봇이 갈 수 없습니다")
+
 
 
 def plan_center_slide(occupancy, index, opening_mm, closing_deg, width_mm):

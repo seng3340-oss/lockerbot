@@ -397,11 +397,17 @@ class LabVision:
         except SystemExit as error:
             raise LabVisionError(f"face model setup failed: {error}") from error
         self._face_test = face_test
+        # face_camera: faces from a separate webcam (index, /dev/videoN or part of its name, e.g. "C270");
+        # badge / item / drawer vision keep the RealSense. None = faces from the RealSense too (as before).
+        self._face_camera_spec = config.get("camera")
 
     # -------------------------------------------------------------- lifecycle
     def close(self):
         self.stop_tablet()
         self.stop_viewer()
+        camera, self._face_camera = getattr(self, "_face_camera", None), None
+        if camera is not None:
+            camera.release()
         with self._lock:
             self._closed = True
             source, self._source = self._source, None
@@ -573,6 +579,57 @@ class LabVision:
         raise LabVisionError("RealSense returned no color frames")
 
     # ------------------------------------------------------------------- face
+    @staticmethod
+    def _webcam_source(spec):
+        """cv2.VideoCapture source for `spec`: a number, a /dev/video path, or part of a V4L2 device name.
+
+        By name the lowest-numbered capture node is used (a RealSense or a webcam exposes several /dev/video nodes;
+        only the one with index 0 delivers the colour image)."""
+        spec = str(spec)
+        if spec.isdecimal():
+            return int(spec)
+        if spec.startswith("/dev/"):
+            return spec
+        nodes = []
+        for folder in Path("/sys/class/video4linux").glob("video*"):
+            try:
+                name = (folder / "name").read_text().strip()
+                index = int((folder / "index").read_text().strip() or 0)
+            except (OSError, ValueError):
+                continue
+            if spec.lower() in name.lower() and index == 0:
+                nodes.append((int(folder.name[5:]), name))
+        if not nodes:
+            raise LabVisionError(f"얼굴 인식 웹캠 '{spec}'을(를) 찾지 못했습니다(/sys/class/video4linux 의 장치 이름).")
+        number, _ = min(nodes)
+        return f"/dev/video{number}"
+
+    def _read_face(self):
+        """One colour frame for face recognition: from the face webcam when one is set, else the RealSense."""
+        spec = getattr(self, "_face_camera_spec", None)
+        if spec is None:
+            image, _ = self._read()
+            return image
+        self._require_open()
+        camera = getattr(self, "_face_camera", None)
+        if camera is None:
+            source = self._webcam_source(spec)
+            camera = cv2.VideoCapture(source, cv2.CAP_V4L2)
+            if not camera.isOpened():
+                raise LabVisionError(f"얼굴 인식 웹캠을 열지 못했습니다: {source}")
+            camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            for _ in range(5):  # let exposure settle
+                camera.read()
+            self._face_camera = camera
+            width, height = camera.get(cv2.CAP_PROP_FRAME_WIDTH), camera.get(cv2.CAP_PROP_FRAME_HEIGHT)
+            print(f"[얼굴 인식] 웹캠 {source} ({width:.0f}x{height:.0f})으로 얼굴을 봅니다.", flush=True)
+        for _ in range(MAX_MISSING_FRAMES):
+            ok, image = camera.read()
+            if ok and image is not None:
+                return image
+        raise LabVisionError("얼굴 인식 웹캠에서 영상을 받지 못했습니다")
+
     def _analyze_faces(self, image):
         if self._matcher is None:  # empty_db test mode: detect only, nobody can match
             return [{**face, "name": self._face_test.UNKNOWN}
@@ -597,7 +654,8 @@ class LabVision:
             recent = []  # (time, name) of frames with exactly one genuine face
             rejected, frames, best_seen = Counter(), 0, 0.
             while time.monotonic() < deadline:
-                image, _ = self._read()
+                # image, _ = self._read()
+                image = self._read_face()  # the face webcam when --face-camera is set, else the RealSense
                 frames += 1
                 seen = self._analyze_faces(image)
                 if seen:
@@ -993,9 +1051,14 @@ class LabVision:
             return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 
     # ------------------------------------------------------------------ items
+    # def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,
+    #                conf=0.6, labels=None, min_depth_mm=150.0, max_depth_mm=1000.0,
+    #                merge_mm=30.0, finger_opening_mm=None, max_base_z_mm=None):
+    # require_axis=False: 트레이에 놓은 뒤 확인·빈자리 보기처럼 위치·윤곽만 필요할 때. 짧은 폭 방향이 프레임마다
+    #   흔들려도 오류로 끝내지 않고 그 물품의 방향을 None 으로 돌려준다(집기용 스캔은 기본값 True 로 지금처럼 엄격).
     def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,
                    conf=0.6, labels=None, min_depth_mm=150.0, max_depth_mm=1000.0,
-                   merge_mm=30.0, finger_opening_mm=None, max_base_z_mm=None):
+                   merge_mm=30.0, finger_opening_mm=None, max_base_z_mm=None, require_axis=True):
         """Stable item detections in BASE mm, including a planar short axis when identifiable.
 
         `samples` frames are taken while the arm stands still (flange unchanged across each
@@ -1108,7 +1171,15 @@ class LabVision:
             result = []
             for cluster in stable:
                 xyz = np.median(np.asarray(cluster["points"]), axis=0)
-                width, axis, period = self._stable_grasp(cluster["grasps"])
+                # width, axis, period = self._stable_grasp(cluster["grasps"])
+                try:
+                    width, axis, period = self._stable_grasp(cluster["grasps"])
+                except LabVisionError as error:
+                    if require_axis:
+                        raise
+                    # 위치 확인용: 방향만 흔들리는 물품도 '트레이 위에 있음'으로 본다
+                    width, axis, period = max(g[0] for g in cluster["grasps"]), None, 180.
+                    print(f"[스캔] {cluster['label']}: {error} → 위치 확인용이라 방향 없이 진행합니다.", flush=True)
                 outline = self._median_outline(cluster["outlines"])
                 result.append(ItemDetection(cluster["label"], tuple(float(v) for v in xyz), width, axis, outline, period))
             result.sort(key=lambda entry: (entry.label, entry.xyz))

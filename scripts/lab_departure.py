@@ -394,9 +394,13 @@ class Departure:
 
         if self.tray is None:
             self.motion.taught("tray_scan")
+            # detections = self.vision.scan_items(self.motion.robot, self.calibration,
+            #                                     finger_opening_mm=RG2_IDLE_OPENING / 10.,
+            #                                     max_base_z_mm=tray_ceiling(self.motion.teaching))
             detections = self.vision.scan_items(self.motion.robot, self.calibration,
                                                 finger_opening_mm=RG2_IDLE_OPENING / 10.,
-                                                max_base_z_mm=tray_ceiling(self.motion.teaching))
+                                                max_base_z_mm=tray_ceiling(self.motion.teaching),
+                                                require_axis=False)  # 빈자리 보기: 위치·윤곽만 필요
             self.tray = tray_occupancy(self.motion.teaching, detections)
             print(f"[반환 트레이] 이미 놓인 물품 {len(detections)}개를 피해 자리를 잡습니다.", flush=True)
         return self.tray
@@ -483,16 +487,35 @@ class Departure:
                           flush=True)
                 if attempt == MAX_SLIDES_PER_ITEM:
                     raise RuntimeError(f"{label}: {MAX_SLIDES_PER_ITEM}번 끌어도 손가락 자리가 없습니다: {reason}")
-                slide, why = space.plan_center_slide(occupancy, index, room["opening"] / 10., room["closing"], room["width"])
-                if slide is None:
-                    raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
-                print(f"[반환] {label}: {reason} → 위에서 눌러 가운데 쪽으로 {slide.distance_mm:.0f} mm 끕니다.", flush=True)
+                # slide, why = space.plan_center_slide(occupancy, index, room["opening"] / 10., room["closing"], room["width"])
+                # if slide is None:
+                #     raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
+                # print(f"[반환] {label}: {reason} → 위에서 눌러 가운데 쪽으로 {slide.distance_mm:.0f} mm 끕니다.", flush=True)
                 press_closing = press_closing_deg(occupancy, index, plan["closing"])
                 vertical = [math.remainder(press_closing - 180., 360.), 180., 0.]
-                away, walls = away_from_walls(floor, occupancy, index)
-                if away is None:  # no wall nearby (blocked by another item): lean along the drag
-                    away, walls = slide.direction, "가까운 벽 없음, 끄는 방향"
-                tilted = tilt_away_from_wall(vertical, away)
+                wall_away, walls = away_from_walls(floor, occupancy, index)
+
+                def press_angles(slide):
+                    # no wall nearby (blocked by another item): lean along the drag
+                    return tilt_away_from_wall(vertical, wall_away if wall_away is not None else slide.direction)
+
+                def reachable(slide):
+                    angles = press_angles(slide)
+                    return all(m.pose_reachable([*xy, plan["top"], *angles]) for xy in (slide.start_xy, slide.end_xy))
+
+                # not a fixed drag length: the place in this drawer where the fingers get the most room, reachable by
+                # one straight drag that keeps clear of the other items (lab_drawer_space.plan_best_slide)
+                slide, why = space.plan_best_slide(occupancy, index, room["opening"] / 10., room["closing"], room["width"],
+                                                   accept=reachable)
+                if slide is None:
+                    raise RuntimeError(f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}")
+                room_text = "" if slide.room_mm is None else f"(그 자리 손가락 여유 {slide.room_mm:.0f} mm)"
+                print(f"[반환] {label}: {reason} → 손가락 여유가 가장 큰 자리 ({slide.end_xy[0]:.0f}, {slide.end_xy[1]:.0f})로 "
+                      f"위에서 눌러 {slide.distance_mm:.0f} mm 끕니다{room_text}.", flush=True)
+                away = wall_away if wall_away is not None else slide.direction
+                if wall_away is None:
+                    walls = "가까운 벽 없음, 끄는 방향"
+                tilted = press_angles(slide)
                 print(f"[누르고 끌기] 그리퍼를 ({away[0]:+.2f}, {away[1]:+.2f}) 쪽으로 {PRESS_TILT_DEG:g}° 기울여 누릅니다"
                       f"({walls}).", flush=True)
                 try:
@@ -541,8 +564,11 @@ class Departure:
             m.line(hover)
             m.robot.gripper(str(lab.RG2_IDLE_OPENING))
             m.taught("tray_scan")
+            # scanned = self.vision.scan_items(m.robot, self.calibration, finger_opening_mm=lab.RG2_IDLE_OPENING / 10.,
+            #                                  max_base_z_mm=lab.tray_ceiling(m.teaching))
             scanned = self.vision.scan_items(m.robot, self.calibration, finger_opening_mm=lab.RG2_IDLE_OPENING / 10.,
-                                             max_base_z_mm=lab.tray_ceiling(m.teaching))
+                                             max_base_z_mm=lab.tray_ceiling(m.teaching),
+                                             require_axis=False)  # 놓은 뒤 확인: 트레이 위에 있으면 된다(방향 검사 안 함)
             seen = [d for d in scanned if d.label == label and math.dist(d.xyz[:2], place[:2]) <= TRAY_CONFIRM_MM]
             if len(seen) != 1:
                 raise RuntimeError(f"{label}: 트레이에 놓은 물품을 다시 확인하지 못했습니다.")

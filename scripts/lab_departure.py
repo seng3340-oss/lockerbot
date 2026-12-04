@@ -590,25 +590,6 @@ class Departure:
             raise ItemMotionError(f"{obj.label}: 다시 본 위치에서는 손가락 자리가 없습니다: {reason}", "FAILED_UNCHANGED")
         return refined
 
-    def hang_card_vertical(self):
-        """Card pulled out along its own axis -> turn the tool straight down right there (card hanging under the fingers).
-
-        No extra straight raise after the pull: that line ran into a singularity on the real robot.
-        Carried like this to the tray the card stays inside the gripper's footprint and cannot swing into the cards
-        still in the holder. The closing direction (tool X) is kept, so the card does not twist.
-        """
-        from scipy.spatial.transform import Rotation
-
-        m = self.motion
-        current, _ = m.robot.tcp()
-        x_axis = Rotation.from_euler("ZYZ", current[3:], degrees=True).apply([1., 0., 0.])
-        closing = math.degrees(math.atan2(x_axis[1], x_axis[0]))
-        vertical = [*current[:3], math.remainder(closing - 180., 360.), 180., 0.]
-        if not m.pose_reachable(vertical):
-            raise RuntimeError("카드를 든 채 손끝을 수직으로 세울 자세에 도달할 수 없습니다.")
-        print("[카드 회수] 뽑은 자리에서 그리퍼를 수직으로 세워 들고 갑니다.", flush=True)
-        m.line(vertical, speed=20.)
-
     def lower_for_grasp(self, plan):
         from lab_entry import PRESS_SPEED_MM_S
         from lab_push_force import ForceMonitor, MoveStoppedShort, PushForceExceeded
@@ -658,7 +639,8 @@ class Departure:
             view, _ = m.robot.tcp()
             touched = True
             m.grab_card(m.robot, view, target, lift_mm=lab.CARD_PULL_MM)
-            self.hang_card_vertical()
+            # straight from where the pull ended to above the tray: no separate turn to vertical next to the holder
+            # (card_to_tray's MoveJ reaches its vertical release pose on the way)
             m.card_to_tray(placement.xy, placement.rotation_deg, tray_z, via_tray_scan=False)
             tray.add_item(placement.polygon, "access_card", 2.)
             print(f"[카드 회수] {slot.name} 출입증을 트레이에 놓았습니다.", flush=True)

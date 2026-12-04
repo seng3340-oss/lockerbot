@@ -183,12 +183,10 @@ class PressSlideTests(unittest.TestCase):
             self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
         strokes = [c.args[0] for c in self.activity.guarded.call_args_list[1:]]
         self.assertEqual(2, len(strokes))  # 20 mm in 10 mm strokes
-        drag_z = 32.5 + lab.PRESS_RELIEF_MM  # eased off the touch before dragging
-        self.assertTrue(all(abs(p[2] - drag_z) < 1e-9 for p in strokes))
-        relief = self.activity.line.call_args_list[0]
-        self.assertEqual([80., 13., drag_z, 0., 180., 0.], relief.args[0])
+        self.assertTrue(all(abs(p[2] - 32.5) < 1e-9 for p in strokes))  # dragged at the touch height, not lifted
         calls = [c[0] for c in self.activity.mock_calls]
-        self.assertLess(calls.index("line"), calls.index("calibrate", calls.index("line")))  # baseline after easing off
+        first_stroke = [i for i, c in enumerate(calls) if c == "guarded"][1]
+        self.assertNotIn("line", calls[:first_stroke])  # no lift between the touch and the drag
         self.assertAlmostEqual(33., strokes[-1][1])
         self.assertEqual(str(lab.RG2_IDLE_OPENING), self.activity.robot.gripper.call_args.args[0])
 
@@ -211,8 +209,7 @@ class PressSlideTests(unittest.TestCase):
                                                ([80., 33., 25., 0., 180., 0.], 0)]
         with patch("builtins.print"):
             self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
-        self.assertTrue(all(abs(c.args[0][2] - 25. - lab.PRESS_RELIEF_MM) < 1e-9
-                            for c in self.activity.guarded.call_args_list[1:]))
+        self.assertTrue(all(abs(c.args[0][2] - 25.) < 1e-9 for c in self.activity.guarded.call_args_list[1:]))
 
     def test_a_touch_just_above_the_floor_is_not_dragged(self):
         from lab_push_force import SlideRecovered
@@ -242,8 +239,7 @@ class PressSlideTests(unittest.TestCase):
         with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "자동 닫기 보류"):
             self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
         self.assertEqual(2, self.activity.guarded.call_count)
-        self.activity.line.assert_called_once()  # only the small ease-off after the touch, no lift after the failure
-        self.assertAlmostEqual(32.5 + lab.PRESS_RELIEF_MM, self.activity.line.call_args.args[0][2])
+        self.activity.line.assert_not_called()  # no lift at all: neither before the drag nor after the failure
         self.activity.robot.gripper.assert_called_once_with("c")
 
 
@@ -277,12 +273,11 @@ class CardTests(unittest.TestCase):
         motion.card_to_tray.assert_called_once()
         xy = motion.card_to_tray.call_args.args[0]
         self.assertTrue(200. <= xy[0] <= 500. and -100. <= xy[1] <= 100.)
-        self.assertEqual(1, motion.line.call_count)  # no extra straight raise after the pull (singularity)
-        vertical = motion.line.call_args.args[0]
-        self.assertEqual(motion.robot.tcp.return_value[0][:3], vertical[:3])  # turned where the pull ended
-        self.assertEqual(180., vertical[4])  # then the tool turned straight down
-        self.assertFalse(motion.card_to_tray.call_args.kwargs["via_tray_scan"])  # carried vertical to the tray
+        motion.line.assert_not_called()  # no raise and no separate turn to vertical after the pull
+        self.assertFalse(motion.card_to_tray.call_args.kwargs["via_tray_scan"])  # straight on to the tray
         self.assertEqual(1, motion.joint.call_count)  # only the holder view before looking; none after the grab
+        calls = [c[0] for c in motion.mock_calls]
+        self.assertEqual(calls.index("grab_card") + 1, calls.index("card_to_tray"))  # nothing in between
 
     def test_card_to_tray_stops_on_contact_and_opens_only_partly(self):
         activity = Mock()

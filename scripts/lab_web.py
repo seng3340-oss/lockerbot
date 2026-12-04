@@ -44,13 +44,15 @@ def read_scope(action, table, column, *_):
 
 
 class Panel:
-    def __init__(self, db=None, *, admin=False):
+    def __init__(self, db=None, *, admin=False, local_mic=False):
         self.db = db
+        self.local_mic = local_mic
         self.admin = admin
         self.condition = Condition()
         self.state = dict(phase="starting", message="", user=None, task=None,
                           drawer="unavailable", level=None, active_level=None,
-                          listening=None, notice=0, speech="", step=None)
+                          listening=None, notice=0, speech="", step=None,
+                          mic="local" if local_mic else "tablet")
         self.frames = deque(maxlen=25)
         self.command = None
         self.image = None
@@ -261,12 +263,55 @@ class Panel:
                 return command, None
             return None, self.frames.popleft() if self.frames else None
 
-    def receive(self, body):
+    def receive(self, body, *, local=False):
+        if local != self.local_mic:
+            return  # one audio source per run: the tablet browser or the laptop microphone
         with self.condition:
             if not self.state["listening"] or self.state["drawer"] not in ("idle", "unavailable"):
                 return
             self.frames.extend(body[i:i+FRAME_BYTES] for i in range(0, len(body), FRAME_BYTES))
             self.condition.notify_all()
+
+    def start_local_mic(self, device=None):
+        """Feed a microphone on the running laptop (e.g. a USB webcam mic) into the same listen() path.
+
+        USB webcam mics such as the C270 fail when ALSA is asked for 16 kHz directly, so the stream
+        opens at the device's own rate (a multiple of 16 kHz) and is low-pass filtered and decimated here.
+        """
+        import numpy as np
+        import sounddevice
+        from scipy.signal import firwin, lfilter, lfilter_zi
+
+        if isinstance(device, str) and device.isdecimal():
+            device = int(device)
+        info = sounddevice.query_devices(device, "input")
+        rate = int(info["default_samplerate"])
+        if rate % 16000:
+            rate = 16000
+        step = rate // 16000
+        sounddevice.check_input_settings(device=device, samplerate=rate, channels=1, dtype="int16")
+        taps = firwin(63, 7000, fs=rate) if step > 1 else None
+
+        def capture():
+            state = lfilter_zi(taps, 1.) * 0. if step > 1 else None
+            phase, pending = 0, np.zeros(0, dtype=np.int16)
+            with sounddevice.RawInputStream(samplerate=rate, channels=1, dtype="int16", device=device,
+                                            blocksize=FRAME_BYTES // 2 * step) as stream:
+                while True:
+                    raw, overflow = stream.read(FRAME_BYTES // 2 * step)
+                    samples = np.frombuffer(raw, dtype="<i2")
+                    if step > 1:
+                        filtered, state = lfilter(taps, 1., samples.astype(np.float32), zi=state)
+                        samples = np.clip(filtered[phase::step], -32768, 32767).astype("<i2")
+                        phase = (phase - len(filtered)) % step
+                    pending = np.concatenate((pending, samples))
+                    whole = len(pending) // (FRAME_BYTES // 2) * (FRAME_BYTES // 2)
+                    body, pending = pending[:whole], pending[whole:]
+                    if not overflow and whole:
+                        self.receive(body.tobytes(), local=True)
+
+        Thread(target=capture, name="local-mic", daemon=True).start()
+        return f"{info['name']} ({rate} Hz → 16000 Hz)"
 
     def listen(self, mode, timeout, inspect=None):
         from voice_input import VoiceSession

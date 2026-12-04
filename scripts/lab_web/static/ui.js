@@ -58,6 +58,7 @@ const hm = date => String(date.getHours()).padStart(2, "0") + ":" + String(date.
 let model = null;          // last /api/state
 let online = false;
 let mic = null, micBusy = false, micError = "";
+const LOCAL_MIC = () => model?.mic === "local";
 let spokenNotice = null;
 let speechPlayback = null;
 const sigs = {};           // per-view render signatures: rebuild the DOM only when the data changed
@@ -140,15 +141,17 @@ function renderWait(m) {
   const status = !online ? "실행 노트북과의 연결을 확인해 주세요."
     : phase === "error" ? "운영 프로그램을 다시 시작해 주세요."
     : phase === "starting" ? (mic ? "로봇이 준비 중이에요. 준비되면 호출을 들어요." : "로봇이 준비 중이에요.")
-    : mic ? "호출어를 듣는 중" : micError || "마이크를 켜면 호출을 기다려요.";
+    : mic ? "호출어를 듣는 중" : micError || (LOCAL_MIC() ? "소리를 켜면 호출을 기다려요." : "마이크를 켜면 호출을 기다려요.");
   const text = $("mic-status");
   text.textContent = status;
   text.className = !online || !mic ? "warn" : "";
   const button = $("microphone");
   button.hidden = Boolean(mic);
+  button.textContent = LOCAL_MIC() ? "소리 켜기" : "마이크 켜기";
   button.disabled = micBusy || !online || phase === "error";
 
-  const rows = [["마이크", ic("mic"), mic ? "켜짐" : "꺼짐", !mic],
+  const rows = [LOCAL_MIC() ? ["노트북 마이크", ic("mic"), mic ? "듣는 중" : "소리 꺼짐", !mic]
+      : ["마이크", ic("mic"), mic ? "켜짐" : "꺼짐", !mic],
     ["실행 노트북", ic("robot"), online ? "연결됨" : "끊김", !online],
     ["로키", ic("robot"), ROBOT[phase] || phase, phase === "error"]];
   if (m.drawer && m.drawer !== "unavailable") for (const level of [1, 2]) {
@@ -262,7 +265,7 @@ function renderFeed(m) {
   talk.className = "talk" + (listening && !mic ? " warn" : "");
   if (!same("talk", [listening, Boolean(mic)])) {
     talk.replaceChildren(...(listening ? [h("span", {class: "bars", "aria-hidden": "true"}, ...Array.from({length: 14}, (_, i) => h("i", {style: `--d:${(-(i * .41) % 1.8).toFixed(2)}s`}))),
-      h("span", {}, mic ? "말씀을 듣는 중" : "마이크를 켜야 대답을 들을 수 있어요 (처음 화면의 ‘마이크 켜기’)")] : []));
+      h("span", {}, mic ? "말씀을 듣는 중" : LOCAL_MIC() ? "소리를 켜야 안내가 끝난 뒤 대답을 들어요 (처음 화면의 ‘소리 켜기’)" : "마이크를 켜야 대답을 들을 수 있어요 (처음 화면의 ‘마이크 켜기’)")] : []));
   }
   const say = $("say");
   say.hidden = !m.message || phase === "intent";
@@ -481,6 +484,14 @@ $("microphone").onclick = async () => {
   micBusy = true;
   micError = "";
   $("microphone").disabled = true;
+  if (LOCAL_MIC()) {
+    // The laptop microphone listens; this tap only unlocks speech playback on the tablet.
+    try { const unlock = new AudioContext(); await unlock.resume(); await unlock.close(); } catch {}
+    mic = {local: true};
+    micBusy = false;
+    render();
+    return;
+  }
   let stream, context;
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("태블릿 마이크는 신뢰된 HTTPS 주소에서 사용할 수 있어요.");

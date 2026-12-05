@@ -561,20 +561,8 @@ class DialogueNode(Node):
             return "지금은 보관 기록을 조회할 수 없어요."
         locs = {r["location"]: r["label"] for r in (self.world_query("locations", timeout=0.4) or [])}
         if item_kinds:
-            parts = []
-            for kind in item_kinds:
-                name = ITEMS.get(kind, kind)
-                found = next((r for r in rows if r.get("kind") == kind), None)
-                if found:
-                    loc_label = locs.get(found.get("location"), found.get("location") or "보관함")
-                    parts.append(f"{name}은(는) {loc_label}에 보관 중이에요.")
-                else:
-                    parts.append(f"현재 보관 기록에서 {name}을(를) 찾지 못했어요.")
-            return " ".join(parts)
-        if not rows:
-            return "현재 보관 중인 물품이 없어요."
-        summary = ", ".join(f"{r['name']}({locs.get(r.get('location'), r.get('location') or '보관함')})" for r in rows)
-        return f"현재 보관 중인 물품은 {summary}입니다."
+            return answers.format_item_location_query(rows, item_kinds, ITEMS, locs)
+        return answers.format_stored_locations(rows, locs)
 
     def send_task(self, plan: Plan, utterance):
         if not self.task_client.wait_for_server(timeout_sec=self.service_timeout):

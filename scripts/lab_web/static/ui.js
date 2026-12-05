@@ -11,7 +11,7 @@ const ROBOT = {starting: "준비 중", idle: "호출 대기", waking: "얼굴 �
   consent: "출입증 확인", card_pose: "출입증 확인", card_retry: "출입증 재탐지", working: "작업 중", done: "작업 완료", unsupported: "호출 대기", error: "점검 필요"};
 const DRAWER = {idle: "대기", unavailable: "사용 중", opening: "여는 중", viewing: "내부 확인 중", closing: "닫는 중", fault: "점검 필요"};
 // const TASK_LABEL = {CHECK_IN: "출근", RETURN: "복귀"};
-const TASK_LABEL = {CHECK_IN: "출근", RETURN: "복귀", GO_OUT: "외출", CHECK_OUT: "퇴근"};
+const TASK_LABEL = {CHECK_IN: "출근", RETURN: "복귀", GO_OUT: "외출", CHECK_OUT: "퇴근", RETRIEVE_ITEMS: "물품 반환"};
 
 const ICON = {
   mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4"/>',
@@ -113,20 +113,14 @@ function renderRoster(m) {
     people.forEach(p => count[STATUS[p.status] || "na"]++);
     $("counts").replaceChildren(...["in", "out", "off", "na"].filter(k => k !== "na" || count.na)
       .map(k => h("span", {"data-s": k}, mk(k), `${LABEL[k]} ${count[k]}`)));
-    const foot = $("roster-foot");
-    foot.className = "foot" + (m.records === "error" ? " bad" : "");
-    foot.textContent = m.records === "ok" ? "출입 기록(SQLite) 기준 · 기록이 없는 사람은 ‘기록 없음’"
-      : m.records === "none" ? "출입 기록 파일이 아직 없어요" : "출입 기록을 읽지 못했어요. 상태를 확인할 수 없어요";
   }
   if (marked.length) setTimeout(() => render(), 4100);
 }
 
 /* ---------------- header ---------------- */
 function renderHeader(m) {
-  const phase = m.phase;
   const chips = [];
   if (!online) chips.push(h("span", {class: "chip off"}, "연결 끊김"));
-  chips.push(h("span", {class: "chip"}, ic("robot"), "로키 " + (ROBOT[phase] || phase)));
   const drawer = m.drawer;
   if (m.level && ["opening", "viewing", "closing"].includes(drawer)) chips.push(h("span", {class: "chip warn"}, ic("unlock"), `보관함 ${m.level}층 ${drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림"}`));
   if (!same("stat", chips.map(c => c.textContent))) $("stat").replaceChildren(...chips);
@@ -142,9 +136,10 @@ function renderWait(m) {
   const status = !online ? "실행 노트북과의 연결을 확인해 주세요."
     : phase === "error" ? "운영 프로그램을 다시 시작해 주세요."
     : phase === "starting" ? (mic ? "로봇이 준비 중이에요. 준비되면 호출을 들어요." : "로봇이 준비 중이에요.")
-    : mic ? "호출어를 듣는 중" : micError || (LOCAL_MIC() ? "소리를 켜면 호출을 기다려요." : "마이크를 켜면 호출을 기다려요.");
+    : mic ? "" : micError || (LOCAL_MIC() ? "소리를 켜면 호출을 기다려요." : "마이크를 켜면 호출을 기다려요.");
   const text = $("mic-status");
   text.textContent = status;
+  text.hidden = !status;
   text.className = !online || !mic ? "warn" : "";
   const button = $("microphone");
   button.hidden = Boolean(mic);
@@ -175,6 +170,10 @@ function renderWait(m) {
 /* ---------------- camera ---------------- */
 // const frames = {tablet: null, drawer: null};
 const frames = {tablet: null, drawer: null, task: null};
+const frameUrls = {tablet: null, drawer: null, task: null};
+function revokeFrame(slot) {
+  if (frameUrls[slot]) { URL.revokeObjectURL(frameUrls[slot]); frameUrls[slot] = null; }
+}
 function coverBoxes(img, host, boxes) {
   const cw = host.clientWidth, ch = host.clientHeight, nw = img.naturalWidth, nh = img.naturalHeight;
   // const scale = Math.max(cw / nw, ch / nh), width = nw * scale, height = nh * scale;
@@ -196,26 +195,42 @@ function coverBoxes(img, host, boxes) {
 /* 이미지를 먼저 해독한 뒤 영상과 박스를 함께 바꿔 둘이 어긋나지 않게 한다. */
 function showFrame(slot, key, url, imgId, hostId, boxes, onState) {
   const img = $(imgId);
-  if (!img) { frames[slot] = null; onState(false); return; }  // the picture element exists only while a floor is open
+  if (!img) { frames[slot] = null; revokeFrame(slot); onState(false); return; }  // the picture element exists only while a floor is open
   if (!key) {
     frames[slot] = null;
     if (!img.hidden) { img.hidden = true; img.removeAttribute("src"); }
+    revokeFrame(slot);
     if (hostId) $(hostId).replaceChildren();
     onState(false);
     return;
   }
-  if (frames[slot] === key) return;
+  if (frames[slot] === key) {
+    if (hostId && !img.hidden && img.naturalWidth) coverBoxes(img, $(hostId), boxes);
+    return;
+  }
   frames[slot] = key;
-  const next = new Image();
-  next.onload = () => {
+  fetch(url).then(response => {
+    if (!response.ok) throw new Error("frame");
+    return response.blob();
+  }).then(blob => {
     if (frames[slot] !== key) return;
-    img.src = url;
-    img.hidden = false;
-    if (hostId) coverBoxes(next, $(hostId), boxes);
-    onState(true, next);
-  };
-  next.onerror = () => { if (frames[slot] === key) { frames[slot] = null; onState(false); } };
-  next.src = url;
+    const objUrl = URL.createObjectURL(blob);
+    const next = new Image();
+    next.onload = () => {
+      if (frames[slot] !== key) { URL.revokeObjectURL(objUrl); return; }
+      revokeFrame(slot);
+      frameUrls[slot] = objUrl;
+      img.src = objUrl;
+      img.hidden = false;
+      if (hostId) coverBoxes(next, $(hostId), boxes);
+      onState(true, next);
+    };
+    next.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      if (frames[slot] === key) { frames[slot] = null; onState(false); }
+    };
+    next.src = objUrl;
+  }).catch(() => { if (frames[slot] === key) { frames[slot] = null; onState(false); } });
 }
 
 function renderFeed(m) {
@@ -245,12 +260,15 @@ function renderFeed(m) {
     face: ["얼굴을 확인하는 중", "잠시 그대로 계세요"],
     intent: [`${name} 님으로 확인했습니다`, "어떤 일로 오셨는지 말씀해 주세요"],
     card: ["출입증을 보여 주세요", "카메라 쪽으로 카드를 들어 주세요"],
-    consent: ["출입증이 일치합니다", "보관해도 될지 ‘네’ 또는 ‘아니요’로 말씀해 주세요"],
+    consent: ["출입증이 일치합니다", ""],
     card_pose: ["출입증을 기울여 주세요", "카드를 로봇 방향으로 기울여 고정하고 손을 빼 주세요"],
     card_retry: ["출입증을 다시 보여 주세요", "카드가 보이도록 위치를 조금 바꿔 고정해 주세요"]
   }[phase];
+  const spoken = m.message || msg[1] || "";
   $("msg").textContent = msg[0];
-  $("msgSub").textContent = msg[1];
+  const say = $("say");
+  say.hidden = !spoken;
+  if (!same("say", spoken)) say.replaceChildren(h("small", {}, "로봇 안내"), spoken);
 
   const order = CAMERA_PHASES.indexOf(phase);
   const row = (label, state, detail) => ({label, state, detail});
@@ -276,17 +294,23 @@ function renderFeed(m) {
     talk.replaceChildren(...([h("span", {class: "bars", "aria-hidden": "true"}, ...Array.from({length: 14}, (_, i) => h("i", {style: `--d:${(-(i * .41) % 1.8).toFixed(2)}s`}))),
       h("span", {}, mic ? "지금 말씀하세요" : LOCAL_MIC() ? "‘소리 켜기’를 눌러 주세요" : "‘마이크 켜기’를 눌러 주세요")]));
   }
-  const say = $("say");
-  say.hidden = !m.message || phase === "intent";
-  if (!same("say", m.message)) say.replaceChildren(h("small", {}, "로봇 안내"), m.message || "");
 
-  // approved list of what can be said; display only — the choice is made by voice in the real flow
-  if (phase === "intent" && !same("acts", [person && person.status, person && person.time])) {
+  // approved list of what can be said in the user's current state; display only — chosen by voice
+  if (phase === "intent" && !same("acts", [person && person.status])) {
     const current = person ? STATUS[person.status] : "na";
-    // const info = {in: "출근 또는 외출 후 복귀", out: "로봇 처리는 아직 연결 전이에요", off: "로봇 처리는 아직 연결 전이에요"};
-    const info = {in: "출근 또는 외출 후 복귀", out: "말씀한 물품을 꺼내 드려요", off: "보관한 물품과 출입증을 꺼내 드려요"};
-    $("acts").replaceChildren(...["in", "out", "off"].map(a => h("div", {class: "act static" + (current === a ? " cur" : ""), "data-s": a}, mk(a), h("b", {}, LABEL[a]),
-      h("small", {}, current === a && person && person.time ? `현재 상태 ${person.time}` : info[a]))));
+    const options = current === "in"
+      ? [
+          {s: "item", icon: () => ic("box"), label: "물품 반환", info: "요청한 물품만 꺼내 드려요"},
+          {s: "out", icon: () => mk("out"), label: "외출", info: "말씀한 물품을 꺼내 드려요"},
+          {s: "off", icon: () => mk("off"), label: "퇴근", info: "보관한 물품과 출입증을 꺼내 드려요"}
+        ]
+      : current === "out"
+      ? [
+          {s: "in", icon: () => mk("in"), label: "복귀", info: "외출 후 복귀 및 물품을 보관해요"},
+          {s: "item", icon: () => ic("box"), label: "물품 반환", info: "요청한 물품만 꺼내 드려요"}
+        ]
+      : [{s: "in", icon: () => mk("in"), label: "출근", info: "출입증과 맡길 물품을 보관해요"}];
+    $("acts").replaceChildren(...options.map(o => h("div", {class: "act static", "data-s": o.s}, o.icon(), h("b", {}, o.label), h("small", {}, o.info))));
   } else if (phase !== "intent") { $("acts").replaceChildren(); sigs.acts = null; }
 }
 
@@ -302,7 +326,7 @@ const DEPARTURE_STATIONS = [
   {n: "꺼내기", ico: "box", how: "서랍에서 물품을 꺼내 트레이에 놓기", wait: "앞 단계가 끝나면 시작합니다", run: "로키가 서랍에서 꺼내는 중", done: "물품을 트레이에 놓았습니다", now: "로키가 서랍에서 물품을 꺼내는 중이에요", tip: "로봇이 움직이는 동안 트레이에 손을 넣지 마세요"},
   {n: "출입증", ico: "inbox", how: "카드 꽂이의 출입증을 트레이에 놓기", wait: "앞 단계가 끝나면 시작합니다", run: "로키가 출입증을 꺼내는 중", done: "출입증을 트레이에 놓았습니다", now: "로키가 출입증을 꺼내는 중이에요", tip: "다 끝나면 트레이에서 가져가 주세요"}
 ];
-const DEPARTING = task => task === "GO_OUT" || task === "CHECK_OUT";
+const DEPARTING = task => task === "GO_OUT" || task === "CHECK_OUT" || task === "RETRIEVE_ITEMS";
 function taskIndex(m) {
   if (m.phase === "done") return 3;
   if (DEPARTING(m.task)) return {scan: 0, drawer_open: 1, store: 1, drawer_close: 1, badge: 2}[m.step] ?? 0;
@@ -318,7 +342,9 @@ function renderTask(m) {
   // steps(["호출", "얼굴 확인", "용건·출입증 확인", "수납"], done ? 4 : 3);
   // const to = "in";
   steps(departing ? ["호출", "얼굴 확인", "용건 확인", "꺼내기"] : ["호출", "얼굴 확인", "용건·출입증 확인", "수납"], done ? 4 : 3);
-  const to = {GO_OUT: "out", CHECK_OUT: "off"}[m.task] || "in";
+  const isRetrieve = m.task === "RETRIEVE_ITEMS";
+  const currentStatus = person ? STATUS[person.status] : "na";
+  const to = isRetrieve ? (sessionFrom || currentStatus) : ({GO_OUT: "out", CHECK_OUT: "off"}[m.task] || "in");
   const from = sessionFrom;
   const levelText = m.active_level ? m.active_level + "층 " : "";
   // const detail = {drawer_open: `${levelText}서랍을 여는 중`, drawer_close: `${levelText}서랍을 닫는 중`, store: `${levelText}서랍에 넣는 중`}[m.step];
@@ -329,10 +355,10 @@ function renderTask(m) {
   if (!same("thead", head)) {
     $("thead").replaceChildren(badge(person, {mini: true}), h("div", {class: "who"}, h("h1", {}, `${person.name} 님 ${label} 처리`),
       // h("p", {}, isReturn ? "물품을 서랍에 보관합니다" : "출입증은 카드 꽂이에, 맡길 물품은 서랍에 보관합니다")),
-      h("p", {}, m.task === "GO_OUT" ? "말씀하신 물품을 트레이에 꺼내 드립니다" : m.task === "CHECK_OUT" ? "보관한 물품과 출입증을 트레이에 꺼내 드립니다"
+      h("p", {}, isRetrieve ? "출입 상태 변경 없이 요청하신 물품만 트레이에 꺼내 드립니다"
+        : m.task === "GO_OUT" ? "말씀하신 물품을 트레이에 꺼내 드립니다" : m.task === "CHECK_OUT" ? "보관한 물품과 출입증을 트레이에 꺼내 드립니다"
         : isReturn ? "물품을 서랍에 보관합니다" : "출입증은 카드 꽂이에, 맡길 물품은 서랍에 보관합니다")),
-      h("div", {class: "chg"}, from ? [tone(from), ic("arrow")] : null, tone(to)));
-    $("cabm").replaceChildren(...[2, 1].map(f => h("div", {class: "cm-row"}, h("b", {}, f + "층"), h("div", {class: "cm-cell", id: "cm" + f}))));
+      h("div", {class: "chg"}, !isRetrieve && from ? [tone(from), ic("arrow")] : null, tone(to)));
     // $("stns").replaceChildren(...STATIONS.map((s, i) => h("div", {class: "stn", id: "stn" + i},
     $("stns").replaceChildren(...ST.map((s, i) => h("div", {class: "stn", id: "stn" + i},
       h("div", {class: "sh"}, ic(s.ico), h("b", {}, `${i + 1}. ${s.n}`), h("span")), h("p"), h("div", {class: "how"}, s.how), h("div", {class: "bar2"}, h("i")))));
@@ -340,7 +366,7 @@ function renderTask(m) {
   }
   // const states = STATIONS.map((_, i) => isReturn && i === 0 ? "skip" : i < at ? "done" : i === at ? "run" : "wait");
   // if (!same("stn", [states, detail, m.step])) STATIONS.forEach((s, i) => {
-  const skipped = i => departing ? m.task === "GO_OUT" && i === 2 : isReturn && i === 0;
+  const skipped = i => departing ? (m.task === "GO_OUT" || isRetrieve) && i === 2 : isReturn && i === 0;
   const states = ST.map((_, i) => skipped(i) ? "skip" : i < at ? "done" : i === at ? "run" : "wait");
   if (!same("stn", [states, detail, m.step, m.task])) ST.forEach((s, i) => {
     const el = $("stn" + i), st = states[i];
@@ -348,19 +374,9 @@ function renderTask(m) {
     el.querySelector(".sh span").textContent = {done: "완료", run: "진행 중", wait: "대기", skip: "생략"}[st];
     // el.querySelector("p").textContent = st === "done" ? s.done : st === "run" ? (i === 2 && detail ? detail : s.run) : st === "skip" ? "복귀는 출입증을 받지 않아요" : s.wait;
     el.querySelector("p").textContent = st === "done" ? s.done : st === "run" ? (i === work && detail ? detail : s.run)
-      : st === "skip" ? (departing ? "외출 때는 출입증을 계속 보관해요" : "복귀는 출입증을 받지 않아요") : s.wait;
+      : st === "skip" ? (isRetrieve ? "물품 반환 때는 출입증을 계속 보관해요" : departing ? "외출 때는 출입증을 계속 보관해요" : "복귀는 출입증을 받지 않아요") : s.wait;
     el.querySelector(".bar2 i").className = st === "run" ? "pulse" : "";
   });
-  // if (!same("cabm", [at, m.step, m.active_level, done])) for (const f of [1, 2]) {
-  //   const cell = $("cm" + f), used = m.active_level === f;
-  //   const text = used ? (done ? "이 층에 보관했습니다" : {drawer_open: "서랍을 여는 중", store: "서랍에 넣는 중", drawer_close: "서랍을 닫는 중"}[m.step] || "작업 중") : done ? "사용 안 함" : "대기";
-  if (!same("cabm", [at, m.step, m.active_level, done, m.task])) for (const f of [1, 2]) {
-    const cell = $("cm" + f), used = m.active_level === f;
-    const text = used ? (done ? (departing ? "이 층에서 꺼냈습니다" : "이 층에 보관했습니다")
-      : {drawer_open: "서랍을 여는 중", store: departing ? "서랍에서 꺼내는 중" : "서랍에 넣는 중", drawer_close: "서랍을 닫는 중"}[m.step] || "작업 중") : done ? "사용 안 함" : "대기";
-    cell.textContent = text;
-    cell.className = "cm-cell" + (used ? " target" : "");
-  }
   // 서랍·트레이 관측/스캔 중: 카메라와 물품 박스(m.scan 이 있을 때만, 끝나면 몇 초 뒤 내려감)
   const scanning = !!m.scan && m.camera;
   showFrame("task", scanning ? String(m.frame) : null, "/api/frame?frame=" + m.frame, "tcam-img", "tcam-boxes", m.boxes || [], ok => {
@@ -368,7 +384,9 @@ function renderTask(m) {
   });
   $("tcamCap").textContent = {"서랍 관측": "서랍 안을 확인하는 중", "물품 스캔": "물품을 확인하는 중"}[m.scan] || "로봇 카메라";
   const track = document.querySelector(".track");
-  const slot = Math.max(0, Math.min(at, 2));
+  const activeSlots = ST.map((_, i) => i).filter(i => !skipped(i));
+  const fallbackSlot = activeSlots.length ? activeSlots[activeSlots.length - 1] : 0;
+  const slot = activeSlots.includes(at) ? at : at >= ST.length ? fallbackSlot : (activeSlots.find(i => i >= at) ?? fallbackSlot);
   $("tok").style.transform = `translateX(${(((slot + .5) / 3) * track.clientWidth).toFixed(0)}px)`;
   const now = $("now");
   // if (!same("now", [done, at, detail, m.message])) {
@@ -381,9 +399,15 @@ function renderTask(m) {
     const line = done ? m.message : at < work ? m.message : "";
     now.replaceChildren(lead, h("small", {}, line || detail || ST[at].tip));
   }
+  const ret = $("treturn");
+  const sec = done && typeof m.return_in === "number" ? m.return_in : null;
+  ret.hidden = !done;
+  if (done && !same("treturn", sec)) {
+    ret.replaceChildren(...(sec === null ? ["잠시 뒤 처음 화면으로 돌아갑니다"] : [h("b", {}, String(sec)), "초 후 처음 화면으로 돌아갑니다"]));
+  } else if (!done) sigs.treturn = null;
   if (!same("tfoot", [done, person.name, person.time, label])) {
     $("tfoot").replaceChildren(h("div", {class: "res"}, done ? `${person.name} 님 ${label} 처리 완료` : `${label} 처리 중`,
-      h("small", {}, done ? (person.time ? `${person.time} 기록 · 잠시 뒤 처음 화면으로 돌아갑니다` : "잠시 뒤 처음 화면으로 돌아갑니다") : `${person.name} 님의 요청을 순서대로 처리합니다`)));
+      done && !person.time ? null : h("small", {}, done ? `${person.time} 기록` : `${person.name} 님의 요청을 순서대로 처리합니다`)));
   }
 }
 
@@ -658,5 +682,6 @@ addEventListener("resize", () => { fit(); sigs.locker = null; render(); });
 fit(); tick(); setInterval(tick, 1000);
 (async function refresh() {
   await poll();
-  setTimeout(refresh, 240);
+  const fast = online && model && (CAMERA_PHASES.includes(model.phase) || model.drawer === "viewing" || model.scan);
+  setTimeout(refresh, fast ? 33 : 240);
 })();

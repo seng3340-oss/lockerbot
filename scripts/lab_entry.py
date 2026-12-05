@@ -89,7 +89,7 @@ CARD_APPROACH_CLEARANCE_MM = 50.  # 꽂이로 갈 때 놓기 전 자세보다 �
 CARD_APPROACH_SPEED_MM_S = 30.
 CARD_RELEASE_OPENING = 450  # 0.1 mm 단위(45 mm). 카드 두께보다 충분히 열되 옆 꽂이에는 닿지 않게
 CARD_RELEASE_SETTLE_SECONDS = 0.8
-# 벽 밀기(기본 켜짐, 끄려면 --no-wall-push): 닫은 그리퍼를 미는 방향으로 기울여 '살짝' 옆에서 천천히 민다
+# 벽 밀기(이전 수납 방식, --wall-push로 선택): 닫은 그리퍼를 미는 방향으로 기울여 '살짝' 옆에서 천천히 민다
 PUSH_TILT_DEG = 20.  # 툴 Z를 미는 방향으로 기울이는 각도
 PUSH_SPEED_MM_S = 8.
 PUSH_STROKE_MM = 15.  # 한 번에 이 거리씩 끊어서 밀고, 저항이 있으면 멈춘다
@@ -100,7 +100,7 @@ PUSH_CONTACT_MAX_MM = 18.
 PUSH_GRIP_FORCE_N = 10.  # 닫은 상태(잡는 것이 없음) 힘
 DRAWER_ZONE_MARGIN_MM = 40.  # 서랍 바닥 영역에서 이만큼 바깥까지, 바닥 위 DRAWER_ZONE_MIN_Z_MM 이상이면 '서랍 위 작업 구역'
 DRAWER_ZONE_MIN_Z_MM = 30.
-PRESS_FORCE_N = 3.  # 벽쪽 물품을 위에서 누를 때: 수직 외력이 이만큼 변하면 닿은 것으로 보고 멈춘다(2층 서랍 보호)
+PRESS_FORCE_N = 4.  # 벽쪽 물품을 위에서 누를 때: 수직 외력이 이만큼 변하면 닿은 것으로 보고 멈춘다(3 N 은 끌기에 약했음, 2층 서랍 보호)
 PRESS_FLOOR_GUARD_MM = 3.  # 누르는 손끝은 서랍 바닥 위 이 높이까지 닿는 곳을 찾으며 내려간다(그 아래로는 안 감)
 PRESS_MIN_CONTACT_MM = 6.  # 바닥 위 이 높이보다 낮은 접촉은 물품이 아니라 바닥으로 보고 끌지 않는다
 PRESS_SPEED_MM_S = 5.
@@ -109,7 +109,7 @@ GUARDED_ARRIVE_MM = 1.5
 PRESS_LIFT_SPEED_MM_S = 30.  # straight up after a press stage went wrong (the slow 5 mm/s is only for coming down onto the item)
 SLIDE_SPEED_MM_S = 8.
 SLIDE_STROKE_MM = 10.  # 끌기를 이 거리씩 끊어 외력을 확인한다
-SLIDE_EXTRA_DOWN_N = 5.  # 끄는 동안 누르는 힘이 처음보다 이만큼 더 커지면 멈춘다
+SLIDE_EXTRA_DOWN_N = 10.  # 접촉한 상태를 기준으로 끌기 중 추가 수직 외력이 이 값을 넘으면 멈춘다
 CARD_PULL_MM = 70.  # 꽂이에서 카드를 뽑을 때 카드 방향으로 드는 거리(꽂이 깊이 약 40 mm + 여유)
 CARD_TRAY_CLEAR_MM = 60.  # 트레이 위 카드 놓기 접근 높이(카드 아래 끝 기준)
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
@@ -216,7 +216,13 @@ def wait_for_registered_face(robot, vision, dialog, poses, args, inspect=None):
         try:
             if panel:
                 panel.update(phase="face")
-            user = identify_user(vision.get_face(), args)
+            try:
+                face = vision.get_face()
+            except LabVisionTimeout as error:
+                print(f"[얼굴 재확인] {error}", flush=True)
+                dialog.say("카메라 중앙에 한 분만 서서 바라봐 주세요.", prewarm=False)
+                face = vision.get_face()
+            user = identify_user(face, args)
             if panel:
                 panel.update(phase="intent", user=user)
             return user
@@ -394,9 +400,11 @@ def face_settings(args):
             database = folder / f"face_db_{backend}.npz"
             if database.is_file():
                 return {"db": database, "model_dir": args.face_models, "backend": backend,
-                        "empty_db": args.test_unknown_face, "cpu": True}
+                        "empty_db": args.test_unknown_face, "cpu": True,
+                        "camera": getattr(args, "face_camera", None)}
     return {"db": args.face_models.parent / "face_db_insightface.npz", "model_dir": args.face_models,
-            "backend": "insightface", "empty_db": args.test_unknown_face, "cpu": True}
+            "backend": "insightface", "empty_db": args.test_unknown_face, "cpu": True,
+            "camera": getattr(args, "face_camera", None)}
 
 
 def teach_point(args):
@@ -663,7 +671,7 @@ class LabMotion:
     card_clear_mm = CARD_APPROACH_CLEARANCE_MM
     card_entry = "movej"
     soft_grip = True
-    wall_push = True  # 서랍에 자리가 모자라면 밀 수 있는 물품을 벽 쪽으로 밀어 자리를 만든다(끄려면 --no-wall-push)
+    wall_push = False  # 기본 수납은 다음 층을 사용하고 기존 물품을 벽 쪽으로 밀지 않는다.
     pushable_labels = PUSHABLE_LABELS
     pending_push = None
     place_gap_mm = PLACE_GAP_MM  # 놓을 때 목표 높이(물품 바닥 기준). 음수면 외력으로 바닥 접촉을 감지해 멈춘다
@@ -1641,9 +1649,8 @@ class LabMotion:
         Per level (preferred first): open, look from the taught observation pose, plan outline +
         wall/neighbour clearance + RG2 finger release space for the remaining items, place only
         what fits, close. Items that fit on no level are never picked.
-        With ``wall_push`` an item that does not fit but would after nudging a pushable item toward a wall
-        triggers that push first; the drawer is then observed again and the rest is re-planned from what is
-        really there.
+        Reserve short-side retrieval space and keep every item's long axis parallel to BASE X.
+        Advance to the next drawer instead of packing an item against a wall to make room.
         """
         import numpy as np
         from scipy.spatial.transform import Rotation
@@ -1671,6 +1678,10 @@ class LabMotion:
                 # 서랍에는 학습된 물품만 들어간다: 깊이가 없는 곳(반사)은 빈 곳, 막힘은 측정된 높이와 탐지 윤곽뿐
                 occupancy = space.build_occupancy(floor, observation, unknown_blocks=False)
                 occupancy.push_directions = PUSH_SIDE_DIRECTIONS
+                if not self.wall_push:
+                    occupancy.item_clearance_mm = 20.
+                    for existing in occupancy.objects:
+                        space.reserve_retrieval(occupancy, existing.polygon)
                 print(f"[서랍 계획] {level}층: {occupancy.detail}", flush=True)
                 self.save_occupancy_image(level, floor, occupancy)
                 self.save_observation(level, observation)
@@ -1695,22 +1706,44 @@ class LabMotion:
                     angle = math.remainder(pick["angles"][0] + placement.rotation_deg, 360.)
                     return [x, y, z + (PLACE_ABOVE_MM if above else 0.), angle, 180., 0.]
 
-                def reachable(index, placement):
-                    return all(self.pose_reachable(place_pose(index, placement, above=above)) for above in (False, True))
+                if not self.wall_push:
+                    scan_joints = np.asarray(self.teaching["tray_scan"]["joints"], dtype=float)
+                    view_joints = np.asarray(floor["observe_joints"], dtype=float)
+                    _, solution = self.robot.tcp()
+
+                def placement_wrist_travel(index, placement):
+                    above = place_pose(index, placement, above=True)
+                    target = place_pose(index, placement)
+                    if not all(self.pose_reachable(pose) for pose in (above, target)):
+                        return None
+                    try:
+                        approach = self.robot.camera_target_joints(above, view_joints, solution)
+                        release = self.robot.camera_target_joints(target, approach, solution)
+                    except (RuntimeError, ValueError):
+                        return None
+                    return abs(release[5] - approach[5]) + abs(approach[5] - scan_joints[5])
 
                 shapes = []
                 for pick in current_picks:
                     item = pick["item"]
+                    outline = np.asarray(item.footprint, dtype=float)
                     x_axis = Rotation.from_euler("ZYZ", pick["angles"], degrees=True).apply([1., 0., 0.])
                     closing = math.degrees(math.atan2(x_axis[1], x_axis[0]))
-                    shapes.append(space.ItemShape(pick["label"], np.asarray(item.footprint, dtype=float),
-                                                  pick["opening"] / 10., closing, item.width_mm))
+                    alignment = space.long_axis_to_x(outline)
+                    rotations = None if self.wall_push else (alignment, alignment + 180.)
+                    shapes.append(space.ItemShape(pick["label"], outline, pick["opening"] / 10., closing,
+                                                  item.width_mm, rotations))
+                def reachable(index, placement):
+                    return all(self.pose_reachable(place_pose(index, placement, above=above)) for above in (False, True))
                 if self.wall_push and pushes_here < MAX_PUSHES_PER_LEVEL:
                     steps, failed = space.plan_items_with_push(
                         occupancy, shapes, pushable_labels=self.pushable_labels, accept=reachable,
                         accept_push=lambda push: self.push_reachable(floor, push))
                 else:
-                    placed_plan, failed = space.plan_items(occupancy, shapes, accept=reachable)
+                    if self.wall_push:
+                        placed_plan, failed = space.plan_items(occupancy, shapes, accept=reachable)
+                    else:
+                        placed_plan, failed = space.plan_items(occupancy, shapes, rotation_cost=placement_wrist_travel)
                     steps = [("place", index, placement) for index, placement in placed_plan.items()]
                 if any(step[0] == "place" for step in steps):
                     self.save_occupancy_image(level, floor, occupancy, tag="plan")
@@ -1721,24 +1754,27 @@ class LabMotion:
                 for step in steps:
                     if step[0] == "push":
                         print(f"[서랍 계획] {step[1].label}를 {step[1].distance_mm:.0f} mm 벽 쪽으로 밀어 자리를 만듭니다.", flush=True)
-                    else:
-                        placement = step[2]
-                        print(f"[서랍 계획] {current_picks[step[1]]['label']} → {level}층 ({placement.xy[0]:.0f}, {placement.xy[1]:.0f}) mm, "
-                              f"회전 {placement.rotation_deg:+.0f}°, 여유 {placement.clearance_mm:.0f} mm", flush=True)
+                        continue
+                    _, index, placement = step
+                    print(f"[서랍 계획] {current_picks[index]['label']} → {level}층 "
+                          f"({placement.xy[0]:.0f}, {placement.xy[1]:.0f}) mm, "
+                          f"회전 {placement.rotation_deg:+.0f}°, 여유 {placement.clearance_mm:.0f} mm", flush=True)
                 if steps:
-                    operator(f"{level}층 계획 동작 {len(steps)}개(밀기 {sum(s[0] == 'push' for s in steps)}개)를 실행합니다. 이동 경로를 확인했습니다.")
+                    operator(f"{level}층에 {len(steps)}개를 놓습니다. 이동 경로를 확인했습니다.")
                 pushed = False
                 for step in steps:
                     if step[0] == "push":
-                        moved = occupancy.objects[step[1].object_index]
-                        self.pending_push = (step[1], moved.polygon.mean(axis=0) if moved.center is None else np.asarray(moved.center, dtype=float), moved.label)
-                        if self.execute_push(floor, step[1]) is False:
+                        push = step[1]
+                        moved = occupancy.objects[push.object_index]
+                        center = moved.polygon.mean(axis=0) if moved.center is None else np.asarray(moved.center, dtype=float)
+                        self.pending_push = (push, center, moved.label)
+                        if self.execute_push(floor, push) is False:
                             print("[서랍 계획] 외력을 읽을 수 없어 벽 밀기를 끄고 다시 계획합니다.", flush=True)
                             self.wall_push = False
                         pushes_here += 1
                         pushed = True
-                        break  # look again before doing anything else: the drawer is not what we planned from any more
-                    index, placement = step[1], step[2]
+                        break
+                    _, index, placement = step
                     pick = current_picks[index]
                     slot_above, slot_place = place_pose(index, placement, above=True), place_pose(index, placement)
                     self.taught("tray_scan")
@@ -2027,7 +2063,7 @@ def run(args):
         motion.web_panel = panel
         motion.card_reach_mm, motion.card_entry = args.card_reach_mm, args.card_entry
         motion.soft_grip = not args.no_soft_grip
-        motion.wall_push = not args.no_wall_push
+        motion.wall_push = args.wall_push
         motion.card_holder, motion.visit_card_holder_view = holder, args.card_holder_view
         motion.card_follow = not args.no_card_follow
         motion.card_vision, motion.card_calibration = vision, calibration
@@ -2097,8 +2133,12 @@ def main():
                         help="카드 따라가기(servol 연속 접근)를 끄고 예전처럼 관측 자세에서 MoveJ 로 바로 집으러 간다")
     parser.add_argument("--card-entry", choices=("movej", "movel"), default="movej",
                         help="카드 진입 방식: movej=저속 관절 이동(기본), movel=가변 속도 특이점 처리 + 직선")
-    parser.add_argument("--no-wall-push", action="store_true",
-                        help="서랍에 자리가 모자라도 물품을 밀지 않는다(기본: 밀 수 있는 물품을 벽 쪽으로 밀어 자리를 만듦)")
+    wall_push = parser.add_mutually_exclusive_group()
+    wall_push.add_argument("--wall-push", action="store_true",
+                           help="이전 수납 방식 사용. 공간이 부족하면 기존 물품을 벽 쪽으로 밀어 자리를 만듭니다.")
+    wall_push.add_argument("--no-wall-push", dest="wall_push", action="store_false",
+                           help="기본 수납 방식 사용. 공간이 부족하면 다음 층을 사용합니다.")
+    parser.set_defaults(wall_push=False)
     parser.add_argument("--card-drop-top", action="store_true",
                         help="카드를 꽂이에 꽂지 않고 예전처럼 수납함 상판에 놓는다(card_drop_* 교시 또는 모델 좌표 사용)")
     parser.add_argument("--card-holder-file", type=Path, default=None,
@@ -2129,6 +2169,9 @@ def main():
     parser.add_argument("--poses", type=Path, default=PERCEPTION_CONFIG / "handover_poses_v5.json")
     parser.add_argument("--calibration", type=Path, default=PERCEPTION_CONFIG / "handover_hand_eye.json")
     parser.add_argument("--face-models", type=Path, default=FACE_MODELS)
+    parser.add_argument("--face-camera", default=None, metavar="DEVICE",
+                        help="얼굴 인식만 별도 웹캠으로. 번호(0), /dev/videoN, 또는 장치 이름 일부(C270). "
+                             "출입증·물품·서랍은 그대로 RealSense. 없으면 얼굴도 RealSense")
     parser.add_argument("--card-weights", type=Path, default=CARD_WEIGHTS)
     parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
     args = parser.parse_args()

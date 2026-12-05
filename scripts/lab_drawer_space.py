@@ -284,6 +284,7 @@ class Occupancy:
     hole_mm2: float = 0.  # floor area (inside the wall margin) with no valid depth at all, e.g. a lamp reflection
     specks: int = 0  # tiny tall patches ignored as depth noise
     item_clearance_mm: float = ITEM_CLEARANCE_MM  # item outline to a neighbouring item when planning a slot here
+    retrieval_reserved: np.ndarray | None = None
 
     def add_item(self, polygon, label="", height_mm=20.):
         self.grid.fill(polygon, self.occupied.view(np.uint8))
@@ -463,6 +464,7 @@ class ItemShape:
     opening_mm: float  # RG2 opening while releasing
     closing_axis_deg: float  # BASE angle of the closing axis at pick time
     grip_width_mm: float | None = None  # item width between the pads at release start
+    alignment_rotations: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -502,6 +504,34 @@ def finger_polygons(opening_mm, closing_axis_deg, grip_width_mm=None):
     return tuple(pads)
 
 
+def long_axis_to_x(outline):
+    corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(outline, dtype=np.float32)))
+    edges = np.roll(corners, -1, axis=0) - corners
+    x, y = edges[int(np.argmax(np.linalg.norm(edges, axis=1)))]
+    return -math.degrees(math.atan2(y, x)) % 180.
+
+
+def retrieval_fingers(polygon):
+    """Vertical short-side pickup, with clearance for depth/placement error."""
+    outline = np.asarray(polygon, dtype=np.float32)
+    corners = cv2.boxPoints(cv2.minAreaRect(outline))
+    edges = np.roll(corners, -1, axis=0) - corners
+    lengths = np.linalg.norm(edges, axis=1)
+    side = edges[int(np.argmin(lengths))]
+    width = float(lengths.min())
+    angle = math.degrees(math.atan2(side[1], side[0]))
+    pads = finger_polygons(width + 26., angle, width)
+    center = corners.mean(axis=0)
+    return tuple(pad + center for pad in pads)
+
+
+def reserve_retrieval(occupancy, polygon):
+    if occupancy.retrieval_reserved is None:
+        occupancy.retrieval_reserved = np.zeros_like(occupancy.quad)
+    for pad in retrieval_fingers(polygon):
+        occupancy.grid.fill(pad, occupancy.retrieval_reserved)
+
+
 def _blocked_overlap(blocked, kernel, half):
     """True where the kernel overlaps a blocked cell. Cells outside the raster count as blocked."""
     padded = cv2.copyMakeBorder(blocked, half, half, half, half, cv2.BORDER_CONSTANT, value=1.0)
@@ -530,20 +560,29 @@ def _fits(occupancy, shape, rotation):
     return list(zip(rows.tolist(), cols.tolist()))
 
 
-def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
+def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG, rotation_cost=None):
     """Best free position/rotation for one item, or (None, reason).
 
     ``accept(Placement) -> bool`` lets the caller veto candidates (e.g. unreachable poses).
+    ``rotation_cost(Placement)`` ranks the first reachable position at each allowed rotation;
+    None from the callback rejects an unreachable placement.
     """
     grid = occupancy.grid
     item_map, finger_map = _maps(occupancy)
     free = (occupancy.quad > 0) & ~occupancy.occupied
     clearance = cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, 3) * RASTER_MM
     outline = np.asarray(shape.outline, dtype=float)
+    if occupancy.retrieval_reserved is not None:
+        item_map = np.maximum(item_map, occupancy.retrieval_reserved.astype(np.float32))
     candidates, item_fits, finger_fits = [], False, False
-    for rotation in np.arange(0., 360., angle_step):
+    rotations = shape.alignment_rotations
+    if rotations is None:
+        rotations = np.arange(0., 360., angle_step)
+    for rotation in rotations:
         item_kernel, item_half = _kernel([rotate(outline, rotation)])
         pads = finger_polygons(shape.opening_mm, shape.closing_axis_deg + rotation, shape.grip_width_mm)
+        if shape.alignment_rotations is not None:
+            pads = (*pads, *retrieval_fingers(rotate(outline, rotation)))
         finger_kernel, finger_half = _kernel(pads)
         item_bad = _blocked_overlap(item_map, item_kernel, item_half)
         finger_bad = _blocked_overlap(finger_map, finger_kernel, finger_half)
@@ -565,21 +604,33 @@ def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
             return None, "윤곽은 들어가지만 RG2 손가락 접근·놓기·후퇴 여유가 없습니다."
         return None, "윤곽과 손가락 여유를 동시에 만족하는 자리가 없습니다."
     candidates.sort(key=lambda entry: -entry[0])
-    checked = 0
+    checked = {}
+    options = []
     for score, row, col, rotation in candidates:
+        key = rotation if rotation_cost is not None else None
+        if checked.get(key, 0) >= MAX_ACCEPT_CHECKS:
+            if rotation_cost is None:
+                break
+            continue
+        checked[key] = checked.get(key, 0) + 1
         xy = (grid.x0 + col * grid.step, grid.y0 + row * grid.step)
         placement = Placement(
             xy, rotation, float(clearance[row, col]), rotate(outline, rotation) + xy,
             tuple(pad + xy for pad in finger_polygons(shape.opening_mm, shape.closing_axis_deg + rotation, shape.grip_width_mm)))
-        if accept is None or accept(placement):
+        if accept is not None and not accept(placement):
+            continue
+        if rotation_cost is None:
             return placement, ""
-        checked += 1
-        if checked >= MAX_ACCEPT_CHECKS:
-            break
+        cost = rotation_cost(placement)
+        if cost is not None:
+            options.append((cost, -score, placement))
+            checked[key] = MAX_ACCEPT_CHECKS  # retain the best feasible position for each orientation
+    if options:
+        return min(options, key=lambda option: option[:2])[2], ""
     return None, "빈 자리는 있지만 로봇이 도달하거나 접근할 수 없는 자세입니다."
 
 
-def plan_items(occupancy, shapes, *, accept=None):
+def plan_items(occupancy, shapes, *, accept=None, rotation_cost=None):
     """Plan several items on one level, largest first; each placement becomes occupied for the next.
 
     Returns (placed: {index: Placement}, failed: {index: reason}).
@@ -588,12 +639,15 @@ def plan_items(occupancy, shapes, *, accept=None):
     placed, failed = {}, {}
     for index in order:
         checker = None if accept is None else (lambda placement, i=index: accept(i, placement))
-        placement, reason = plan_slot(occupancy, shapes[index], accept=checker)
+        cost = None if rotation_cost is None else (lambda placement, i=index: rotation_cost(i, placement))
+        placement, reason = plan_slot(occupancy, shapes[index], accept=checker, rotation_cost=cost)
         if placement is None:
             failed[index] = reason
         else:
             placed[index] = placement
             occupancy.add_item(placement.polygon)
+            if shapes[index].alignment_rotations is not None:
+                reserve_retrieval(occupancy, placement.polygon)
     return placed, failed
 
 
@@ -899,6 +953,98 @@ class Slide:
     distance_mm: float
     start_xy: tuple  # centre of the item's top face (where the closed fingertips press)
     end_xy: tuple
+    room_mm: float = None  # plan_best_slide: room the finger pads get at end_xy
+
+
+def plan_best_slide(occupancy, index, opening_mm, closing_deg, width_mm, *, accept=None):
+    """Where to drag object `index` so the fingers have the MOST room, found from the observed drawer itself.
+
+    No fixed drag length: every place the item could be dragged to in a straight line is scored.
+      - a target is usable when the dragged outline stays on the floor and clear of the other items for the whole
+        straight path (the same rules as plan_center_slide: SLIDE_CLEARANCE_MM from neighbours, never closer to a
+        wall than it already is) and the two finger pads fit there (the same test as grasp_clearance);
+      - its score is the room the pads get: the smallest distance from the pads to a wall or another item;
+      - the best room wins, and of places with the same room (within one raster cell) the shortest drag.
+    `accept(slide)` may veto a target (e.g. the robot cannot reach it); the next best is tried.
+    Returns (Slide, "") or (None, reason).
+    """
+    obj = occupancy.objects[index]
+    grid = occupancy.grid
+    start = np.asarray(obj.center, dtype=float)
+    polygon = np.asarray(obj.polygon, dtype=float)
+    others = others_mask(occupancy, index)
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(others, connectivity=8)
+    for number in range(1, count):  # depth specks are not items
+        if stats[number, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            others[patch == number] = 0
+    floor = occupancy.quad > 0
+    # room for the fingers: distance (mm) from every free cell to the nearest wall or other item
+    room_mm = cv2.distanceTransform((floor & (others == 0)).astype(np.uint8), cv2.DIST_L2, 5) * grid.step
+    finger_walls = cv2.erode(occupancy.quad, _disc(FINGER_WALL_MARGIN_MM)) == 0
+    finger_items = cv2.dilate(others, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0
+    # the dragged outline: never closer to a wall than now, never newly into a neighbour's clearance
+    wall_mm = cv2.distanceTransform(floor.astype(np.uint8), cv2.DIST_L2, 5) * grid.step
+    near_items = cv2.dilate(others, _disc(SLIDE_CLEARANCE_MM)) > 0
+    start_cells = grid.fill(polygon).astype(bool)
+    start_wall = float(wall_mm[start_cells].min()) if start_cells.any() else 0.
+    allowed_wall = min(SLIDE_CLEARANCE_MM, start_wall) - grid.step
+    cache = {}
+
+    def blocked_at(shift):
+        key = (int(round(shift[0] / grid.step)), int(round(shift[1] / grid.step)))
+        if key not in cache:
+            cells = grid.fill(polygon + np.asarray(key, dtype=float) * grid.step).astype(bool)
+            cache[key] = (not cells.any() or float(wall_mm[cells].min()) < allowed_wall
+                          or bool((cells & near_items & ~start_cells).any()))
+        return cache[key]
+
+    pads_at_origin = finger_polygons(opening_mm, closing_deg, width_mm)
+
+    def finger_room(center):
+        """Smallest room around the pads at `center`, or None when a pad hits a wall or an item."""
+        worst = math.inf
+        for pad in pads_at_origin:
+            pixels = grid.to_px(pad + center)
+            if (np.any(pixels < 0) or np.any(pixels[:, 0] >= grid.width) or np.any(pixels[:, 1] >= grid.height)):
+                return None
+            cells = grid.fill(pad + center) > 0
+            if np.any(cells & finger_walls):
+                return None
+            if float((cells & finger_items).sum()) * RASTER_MM * RASTER_MM > FINGER_OVERLAP_TOLERANCE_MM2:
+                return None
+            worst = min(worst, float(room_mm[cells].min()) if cells.any() else 0.)
+        return worst
+
+    # candidate targets: every other raster cell of the floor
+    rows, cols = np.nonzero(floor)
+    keep = (rows % 2 == 0) & (cols % 2 == 0)
+    targets = np.column_stack((grid.x0 + cols[keep] * grid.step, grid.y0 + rows[keep] * grid.step))
+    scored = []
+    for target in targets:
+        shift = target - start
+        distance = float(np.linalg.norm(shift))
+        if distance < SLIDE_MIN_MM or blocked_at(shift):
+            continue
+        room = finger_room(target)
+        if room is not None:
+            scored.append((-round(room / grid.step), distance, room, target))
+    if not scored:
+        return None, "서랍 안 어디로 끌어도 손가락 자리가 생기지 않습니다"
+    scored.sort(key=lambda entry: (entry[0], entry[1]))
+    blocked_paths = 0
+    for _, distance, room, target in scored:
+        direction = (target - start) / distance
+        steps = np.arange(SLIDE_STEP_MM, distance, SLIDE_STEP_MM)
+        if any(blocked_at(direction * d) for d in steps):
+            blocked_paths += 1
+            continue  # the straight drag would run into a neighbour or toward a wall
+        slide = Slide(index, obj.label, tuple(float(v) for v in direction), distance,
+                      tuple(float(v) for v in start), tuple(float(v) for v in target), room)
+        if accept is None or accept(slide):
+            return slide, ""
+    return None, (f"손가락 자리가 생기는 곳 {len(scored)}곳 모두 곧게 끌 길이 막혔거나({blocked_paths}곳) "
+                  "로봇이 갈 수 없습니다")
+
 
 
 def plan_center_slide(occupancy, index, opening_mm, closing_deg, width_mm):

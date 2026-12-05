@@ -175,13 +175,23 @@ class PressSlideTests(unittest.TestCase):
         contact = [80., 13., 32.5, 0., 180., 0.]
         def guard(target, *, speed, monitor):
             if self.activity.guarded.call_count == 1:
-                monitor.peak_z = 3.5
+                monitor.peak_z = lab.PRESS_FORCE_N + 0.5
                 raise PushForceExceeded("닿음")
         self.activity.guarded.side_effect = guard
         self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0), ([80., 33., 32.5, 0., 180., 0.], 0)]
         with patch("builtins.print"):
             self.motion.press_slide(record(), self.slide, 34., [0., 180., 0.])
-        strokes = [c.args[0] for c in self.activity.guarded.call_args_list[1:]]
+        drag_calls = self.activity.guarded.call_args_list[1:]
+        strokes = [c.args[0] for c in drag_calls]
+        drag_monitor = drag_calls[0].kwargs["monitor"]
+        self.assertEqual((10., 10.), (drag_monitor.limit_xy, drag_monitor.limit_z))
+        # Force is measured relative to the contact preload established before the first stroke.
+        drag_monitor.calibrate([(0., 0., 4.6)] * 3)
+        for _ in range(drag_monitor.debounce):
+            self.assertIsNone(drag_monitor.update((5., 0., 9.8)))  # the demo's +5.2 N spike
+        for _ in range(drag_monitor.debounce):
+            stop = drag_monitor.update((5., 0., 14.7))
+        self.assertIn("외력 한계 초과", stop)
         self.assertEqual(2, len(strokes))  # 20 mm in 10 mm strokes
         self.assertTrue(all(abs(p[2] - 32.5) < 1e-9 for p in strokes))  # dragged at the touch height, not lifted
         calls = [c[0] for c in self.activity.mock_calls]
@@ -202,7 +212,7 @@ class PressSlideTests(unittest.TestCase):
         def guard(target, *, speed, monitor):
             if self.activity.guarded.call_count == 1:
                 self.assertLess(target[2], 25.)
-                monitor.peak_z = 3.5
+                monitor.peak_z = lab.PRESS_FORCE_N + 0.5
                 raise PushForceExceeded("닿음")
         self.activity.guarded.side_effect = guard
         self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0),
@@ -216,7 +226,7 @@ class PressSlideTests(unittest.TestCase):
 
         contact = [80., 13., 10. + lab.PRESS_FLOOR_GUARD_MM + 1., 0., 180., 0.]
         def guard(target, *, speed, monitor):
-            monitor.peak_z = 3.5
+            monitor.peak_z = lab.PRESS_FORCE_N + 0.5
             raise PushForceExceeded("닿음")
         self.activity.guarded.side_effect = guard
         self.activity.robot.tcp.side_effect = [([80., 13., 150., 0., 180., 0.], 0), (contact, 0), (contact, 0)]
@@ -230,7 +240,7 @@ class PressSlideTests(unittest.TestCase):
 
         def guard(target, *, speed, monitor):
             if self.activity.guarded.call_count == 1:
-                monitor.peak_z = 3.5
+                monitor.peak_z = lab.PRESS_FORCE_N + 0.5
                 raise PushForceExceeded("닿음")
             raise PushForceExceeded("옆으로 걸림")
 
@@ -334,8 +344,21 @@ def row(item_id, kind="BELONGING", location="drawer:main:level:1"):
                 last_confirmed_location=location, last_confirmed_at="2026-12-01T00:00:00+00:00")
 
 
+class PresenceScanTests(unittest.TestCase):
+    """real run: the confirmation scan after placing the lip balm failed on '짧은 폭 방향이 안정되지 않았습니다'."""
+
+    def test_an_unstable_axis_is_an_error_only_when_the_axis_is_needed(self):
+        from lab_entry_vision import LabVision, LabVisionError
+        grasps = [(20., 10., 180.), (20., 60., 180.), (21., 100., 180.)]  # the axis jumps between frames
+        with self.assertRaises(LabVisionError):
+            LabVision._stable_grasp(grasps)
+        import inspect
+        self.assertIn("require_axis", inspect.signature(LabVision.scan_items).parameters)
+        self.assertTrue(inspect.signature(LabVision.scan_items).parameters["require_axis"].default)  # picks stay strict
+
+
 class FlowTests(unittest.TestCase):
-    def run_flow(self, intent, rows, *, said=None, item_error=None, card_error=None):
+    def run_flow(self, intent, rows, *, said=None, item_error=None, card_error=None, blocked=None):
         from lockerbot_return_selection.selection import AuthenticatedSession
 
         storage = FakeStorage(rows)
@@ -353,6 +376,8 @@ class FlowTests(unittest.TestCase):
                 returned.append("tray")
 
             def return_item(self, level, label):
+                if blocked and label == blocked[0] and (level, blocked[1]) not in returned:
+                    raise dep.GraspSpaceUnavailable("이웃 물품 간섭", "FAILED_UNCHANGED")
                 if item_error and label == item_error[0]:
                     raise dep.ItemMotionError("x", item_error[1], drawer_safe=len(item_error) == 3)
                 returned.append((level, label))
@@ -397,6 +422,13 @@ class FlowTests(unittest.TestCase):
                          motion.drawer.call_args_list)  # straight from one drawer to the other
         self.assertEqual(["CHECK_OUT"], storage.attendance)
         self.assertEqual(3, len([r for r in storage.results if r[2] == "SUCCESS"]))
+
+    def test_another_requested_item_on_the_same_floor_can_clear_blocked_grasp_space(self):
+        rows = [row("car_key"), row("lip_balm"), row("jihwan_card", "ACCESS_CARD", "badge-slot:jihwan")]
+        storage, _, returned, error = self.run_flow("CHECK_OUT", rows, blocked=("car_key", "lip_balm"))
+        self.assertIsNone(error)
+        self.assertEqual(["tray", (1, "lip_balm"), (1, "car_key"), ("card", "jihwan_card")], returned)
+        self.assertTrue(all(outcome == "SUCCESS" for _, _, outcome, _ in storage.results))
 
     def test_an_untouched_failure_is_recorded_and_the_rest_continues_but_the_task_is_not_complete(self):
         storage, motion, returned, error = self.run_flow("CHECK_OUT", self.ROWS, item_error=("car_key", "FAILED_UNCHANGED"))
@@ -527,9 +559,10 @@ class ReturnItemTests(unittest.TestCase):
         sequence = iter(looks)
         vision.observe_drawer.side_effect = lambda robot, calibration, floor: next(sequence)
 
-        def scan(robot, calibration, *, finger_opening_mm, max_base_z_mm):
+        def scan(robot, calibration, *, finger_opening_mm, max_base_z_mm, require_axis=True):
             self.assertEqual(lab.RG2_IDLE_OPENING / 10., finger_opening_mm)
             self.assertEqual(lab.tray_ceiling(TEACHING), max_base_z_mm)  # airborne detections are not tray items
+            self.assertFalse(require_axis)  # tray scans only need where items are, not a stable grasp axis
             if "xy" not in placed:
                 return []
             return [ItemDetection(label, (*placed["xy"], 20.), 20., 0., ())]
@@ -646,7 +679,7 @@ class ReturnItemTests(unittest.TestCase):
         # against the x = 0 wall but dragged along it (+Y): the body must still lean away from x = 0
         looks = [observation([box(3, 23, 30, 70)], ["lip_balm"]), observation([box(25, 45, 30, 70)], ["lip_balm"])]
         along = space.Slide(0, "lip_balm", (0., 1.), 20., (13., 50.), (13., 70.))
-        with patch.object(space, "plan_center_slide", return_value=(along, "")):
+        with patch.object(space, "plan_best_slide", return_value=(along, "")):
             motion, vision, placed = self.run_item(looks, "lip_balm")
         tool = Rotation.from_euler("ZYZ", motion.press_slide.call_args.args[3], degrees=True)
         z = tool.apply([0., 0., 1.])
@@ -661,13 +694,13 @@ class ReturnItemTests(unittest.TestCase):
         self.assertEqual(90., dep.press_closing_deg(near_x, 0, 80.))
         self.assertEqual(-90., dep.press_closing_deg(near_x, 0, -100.))
 
-    def test_candy_can_uses_a_clear_grasp_angle_before_dragging(self):
+    def test_candy_can_makes_room_before_grasping(self):
         looks = [observation([box(60, 100, 3, 23)], ["candy_can"]),
                  observation([box(60, 100, 25, 45)], ["candy_can"])]
         motion, vision, _ = self.run_item(looks, "candy_can")
-        motion.press_slide.assert_not_called()
+        motion.press_slide.assert_called_once()
         motion.grip_item.assert_called_once_with("candy_can")
-        self.assertEqual(1, vision.observe_drawer.call_count)
+        self.assertEqual(2, vision.observe_drawer.call_count)
 
     def _alternate_axes(self, label, outline, clear):
         """Axes alternate_grasp tries for `label` with `outline`; `clear(closing, plan_closing)` decides room."""
@@ -688,16 +721,13 @@ class ReturnItemTests(unittest.TestCase):
             result = departure.alternate_grasp(1, occ, 0, first["closing"], first["width"])
         return first, result, tried
 
-    def test_candy_can_and_car_key_try_the_short_side_then_the_long_side(self):
-        for label in ("candy_can", "car_key"):
+    def test_elongated_items_do_not_try_the_long_axis(self):
+        for label in ("candy_can", "car_key", "lip_balm"):
             off = lambda c, first: abs(math.remainder(c - first, 180.))
-            # short side blocked (and its +-10 deg), long side clear -> the long side
             first, result, tried = self._alternate_axes(label, box(40, 110, 30, 60), lambda c, f: off(c, f) > 45.)
-            self.assertIsNotNone(result, label)
-            self.assertAlmostEqual(90., off(result["closing"], first["closing"]), delta=dep.SIDE_ALT_TOLERANCE_DEG + 0.5)
-            self.assertGreater(result["width"], first["width"] * dep.ALT_GRASP_WIDTH_FACTOR)  # 70 mm side, wider than 1.4x
-            near = [c for c in tried if off(c, first["closing"]) <= dep.SIDE_ALT_TOLERANCE_DEG + 0.5]
-            self.assertEqual(near, tried[:len(near)])  # the short side was tried first
+            self.assertIsNone(result, label)
+            self.assertTrue(tried)
+            self.assertTrue(all(off(axis, first["closing"]) <= dep.SIDE_ALT_TOLERANCE_DEG for axis in tried))
 
     def test_candy_can_is_not_round_no_oblique_axis(self):
         # only oblique axes would have room: no alternate, so the caller presses and drags
@@ -707,12 +737,13 @@ class ReturnItemTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertTrue(all(abs(math.remainder(c - first["closing"], 90.)) <= dep.SIDE_ALT_TOLERANCE_DEG + 0.5 for c in tried))
 
-    def test_a_car_key_against_the_wall_is_taken_across_its_long_side_before_any_press(self):
-        looks = [observation([box(60, 100, 3, 23)], ["car_key"])]  # 40 x 20 mm, the short side blocked by the wall
+    def test_a_car_key_against_the_wall_is_shifted_then_scanned(self):
+        looks = [observation([box(60, 100, 3, 23)], ["car_key"]),
+                 observation([box(60, 100, 25, 45)], ["car_key"])]
         motion, vision, _ = self.run_item(looks, "car_key")
-        motion.press_slide.assert_not_called()
+        motion.press_slide.assert_called_once()
         motion.grip_item.assert_called_once_with("car_key")
-        self.assertEqual(1, vision.observe_drawer.call_count)
+        self.assertEqual(2, vision.observe_drawer.call_count)
 
     def refine_says(self, *answers):
         """refine_pick answering in turn: None = room, text = no room for the fingers at the refined position."""
@@ -741,7 +772,7 @@ class ReturnItemTests(unittest.TestCase):
         with patch.object(dep.Departure, "alternate_grasp", return_value=None), patch.object(
                 space, "grasp_clearance", side_effect=lambda *a, **k: None):  # the drawer-wide look always says room
             patcher, calls = self.refine_says(no_room, None)
-            with patcher, patch.object(space, "plan_center_slide",
+            with patcher, patch.object(space, "plan_best_slide",
                                        return_value=(space.Slide(0, "lip_balm", (0., 1.), 10., (80., 13.), (80., 23.)), "")) as plan_slide:
                 motion, vision, _ = self.run_item(looks, "lip_balm")
         motion.press_slide.assert_called_once()  # pressed and dragged instead of giving up
@@ -755,7 +786,7 @@ class ReturnItemTests(unittest.TestCase):
         with patch.object(dep.Departure, "alternate_grasp", return_value=None), patch.object(
                 space, "grasp_clearance", side_effect=lambda *a, **k: None):
             patcher, _ = self.refine_says(*["손가락 1이 서랍 벽에 닿습니다"] * (dep.MAX_SLIDES_PER_ITEM + 1))
-            with patcher, patch.object(space, "plan_center_slide",
+            with patcher, patch.object(space, "plan_best_slide",
                                        return_value=(space.Slide(0, "lip_balm", (0., 1.), 10., (80., 13.), (80., 23.)), "")):
                 with self.assertRaisesRegex(dep.ItemMotionError, "끌어도 손가락 자리가 없습니다"):
                     self.run_item(looks, "lip_balm")
@@ -1201,6 +1232,50 @@ class WallMergeTests(unittest.TestCase):
         self.assertIsNotNone(slide, why)
         self.assertLess(slide.direction[1], -0.9)  # away from the +Y wall
         self.assertEqual(180., abs(dep.press_closing_deg(occ, index, plan["closing"])))  # fingers along that wall
+
+    def test_the_best_drag_goes_where_the_fingers_get_the_most_room_not_just_enough(self):
+        # real 2F data: the lip balm against the +Y wall, the earphone case beside it. The old planner dragged 28 mm
+        # straight off the wall (room just reached); the best one finds the roomiest place reachable in a straight line.
+        import json
+        data = np.load(Path(__file__).with_name("data_lip_balm_against_slanted_wall_2F.npz"), allow_pickle=True)
+        floor = json.loads(str(data["floor"]))
+        observation = space.DrawerObservation(data["points"].astype(float), [np.asarray(p, float) for p in data["polygons"]],
+                                              0, 0, list(data["labels"]))
+        occ = space.build_occupancy(floor, observation, unknown_blocks=False)
+        index = dep.find_object(occ, "lip_balm")
+        plan = dep.drawer_pick(floor, occ.objects[index], TEACHING, -10., label="lip_balm", floor_offset=-10.)
+        args = (occ, index, plan["opening"] / 10., plan["closing"], plan["width"])
+        old, _ = space.plan_center_slide(*args)
+        best, why = space.plan_best_slide(*args)
+        self.assertGreater(best.distance_mm, old.distance_mm)  # not stopped where the room just appears
+        self.assertIsNotNone(best, why)
+        end = np.asarray(best.end_xy)
+        moved = occ.moved(index, end - np.asarray(best.start_xy))
+        moved.objects[index].center = end
+        self.assertIsNone(space.grasp_clearance(moved, index, *args[2:], center=end))  # the fingers fit there
+        self.assertGreater(best.room_mm, 10.)  # comfortably, not just barely
+        self.assertLess(best.direction[1], 0.)  # away from the +Y wall
+        earphone = occ.objects[dep.find_object(occ, "ear_phone_case")].polygon
+        for d in np.arange(0., best.distance_mm, 2.):  # the straight drag never runs into the earphone case
+            path = occ.grid.fill(occ.objects[index].polygon + np.asarray(best.direction) * d) > 0
+            self.assertFalse((path & (occ.grid.fill(earphone) > 0)).any())
+
+    def test_the_best_drag_skips_targets_the_robot_cannot_reach(self):
+        occ = occupancy([box(60, 100, 3, 23)], ["lip_balm"])
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        best, _ = space.plan_best_slide(occ, 0, width + 22., axis, width)
+        vetoed = []
+        second, _ = space.plan_best_slide(occ, 0, width + 22., axis, width,
+                                          accept=lambda slide: vetoed.append(slide.end_xy) or len(vetoed) > 1)
+        self.assertEqual(best.end_xy, vetoed[0])  # the best one was asked first, refused
+        self.assertNotEqual(best.end_xy, second.end_xy)
+
+    def test_with_nowhere_to_go_the_best_drag_says_so(self):
+        occ = occupancy([box(8, 150, 3, 23), box(8, 150, 30, 97)], ["lip_balm", "car_key"])  # boxed in by the key
+        width, axis, _ = space.object_grasp(occ.objects[0])
+        slide, why = space.plan_best_slide(occ, 0, width + 22., axis, width)
+        self.assertIsNone(slide)
+        self.assertTrue(why)
 
     def test_a_drag_into_a_wall_is_still_not_planned(self):
         occ = occupancy([box(60, 100, 10, 30)], ["car_key"])  # 10 mm from the y = 0 wall

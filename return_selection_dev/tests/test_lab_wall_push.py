@@ -369,11 +369,12 @@ class PushResultReportTests(unittest.TestCase):
 class FinalDefaultsTests(unittest.TestCase):
     """No command-line switch is needed: the tested behaviour is the default."""
 
-    def test_wall_push_is_on_by_default_and_has_only_an_off_switch(self):
-        self.assertTrue(lab.LabMotion.wall_push)
+    def test_wall_push_is_opt_in(self):
+        self.assertFalse(lab.LabMotion.wall_push)
         source = Path(lab.__file__).read_text()
         self.assertIn('"--no-wall-push"', source)
-        for removed in ("--wall-push\"", "--push-all", "--push-lower", "--push-force", "--strict-depth",
+        self.assertIn('"--wall-push"', source)
+        for removed in ("--push-all", "--push-lower", "--push-force", "--strict-depth",
                         "--place-gap-mm", "--card-min-height-mm", "--card-clear-mm"):
             self.assertNotIn(removed, source, removed)
 
@@ -454,6 +455,8 @@ class PushExecutionTests(unittest.TestCase):
         motion.save_occupancy_image = Mock()
         motion.robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)
         motion.wall_push, motion.pushable_labels = True, ("car_key", "ear_phone_case")
+        motion.teaching["tray_scan"] = {"joints": [0.] * 6}
+        motion.robot.camera_target_joints.side_effect = lambda pose, current, solution: np.zeros(6)
         self.motion = motion
 
     def push(self, distance=40.):

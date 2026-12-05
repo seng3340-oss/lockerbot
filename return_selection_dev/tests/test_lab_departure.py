@@ -757,7 +757,7 @@ class ReturnItemTests(unittest.TestCase):
             return None if clear(closing, first["closing"]) else "blocked"
 
         with patch.object(space, "grasp_clearance", side_effect=clearance):
-            result = departure.alternate_grasp(1, occ, 0, first["closing"], first["width"])
+            result = departure.alternate_grasp(1, occ, 0, first["closing"], first["axis_width"])
         return first, result, tried
 
     def test_elongated_items_do_not_try_the_long_axis(self):
@@ -1119,6 +1119,28 @@ class GraspPlacementTests(unittest.TestCase):
         self.assertGreaterEqual(plan["width"], 19.)
         self.assertAlmostEqual((plan["opening"] / 10. - plan["width"]) / 2., 11., delta=0.2)  # the margin is split evenly
 
+    def test_a_square_item_opens_for_the_widest_extent_within_the_axis_tolerance(self):
+        # 54 x 54 mm earphone case: its side direction may be off by up to 15 deg, so the fingers open for 54(cos15 + sin15)
+        plan, _ = self.pick(box(60, 114, 20, 74), label="ear_phone_case")
+        worst = 54. * (math.cos(math.radians(15.)) + math.sin(math.radians(15.)))
+        self.assertAlmostEqual(worst, plan["width"], delta=1.5)
+        self.assertAlmostEqual(plan["opening"] / 10., plan["width"] + lab.ITEM_OPENING_MARGIN_MM, delta=0.1)
+
+    def test_an_elongated_item_keeps_its_plain_width(self):
+        plan, _ = self.pick(box(60, 100, 40, 60), label="car_key")
+        self.assertEqual(plan["axis_width"], plan["width"])  # no axis tolerance: the short side is well defined
+        self.assertLess(plan["width"], 25.)
+
+    def test_a_square_item_read_fifteen_degrees_off_still_leaves_finger_room(self):
+        # the case really lies square to the walls, but the outline was read 15 deg rotated (real 2F run: 20 deg)
+        plan, _ = self.pick(box(60, 114, 20, 74), label="ear_phone_case")
+        real = box(60, 114, 20, 74) - [87., 47.]
+        for error in (-15., 15.):
+            radians = math.radians(plan["closing"] + error)
+            projected = real @ [math.cos(radians), math.sin(radians)]
+            gap = (plan["opening"] / 10. - (projected.max() - projected.min())) / 2.
+            self.assertGreaterEqual(gap, lab.ITEM_OPENING_MARGIN_MM / 2. - 1.5)
+
     def test_the_lateral_shift_constant_moves_the_pick_along_the_closing_direction(self):
         base, _ = self.pick(box(60, 100, 40, 60))
         with patch.object(dep, "GRASP_LATERAL_SHIFT_MM", 3.):
@@ -1145,7 +1167,7 @@ class GraspPlacementTests(unittest.TestCase):
         first = dep.drawer_pick(floor, occ.objects[0], TEACHING, -10., label="ear_phone_case", floor_offset=-10.)
         self.assertIsNotNone(space.grasp_clearance(occ, 0, first["opening"] / 10., first["closing"], first["width"],
                                                    center=first["center"]))  # blocked across the short side
-        alternate = departure.alternate_grasp(1, occ, 0, first["closing"], first["width"])
+        alternate = departure.alternate_grasp(1, occ, 0, first["closing"], first["axis_width"])
         self.assertIsNotNone(alternate)
         self.assertGreater(alternate["width"], first["width"])  # across the longer side instead
         self.assertLessEqual(abs(math.remainder(alternate["closing"] - first["closing"], 90.)), dep.SIDE_ALT_TOLERANCE_DEG)
@@ -1171,7 +1193,7 @@ class GraspPlacementTests(unittest.TestCase):
             return "blocked" if near_side else None  # only the diagonals would have room
 
         with patch.object(space, "grasp_clearance", side_effect=clearance):
-            self.assertIsNone(departure.alternate_grasp(1, occ, 0, plan["closing"], plan["width"]))
+            self.assertIsNone(departure.alternate_grasp(1, occ, 0, plan["closing"], plan["axis_width"]))
         self.assertTrue(tried)
         self.assertTrue(all(abs(math.remainder(c - plan["closing"], 90.)) <= dep.SIDE_ALT_TOLERANCE_DEG + 0.5
                             for c in tried))
@@ -1184,7 +1206,7 @@ class GraspPlacementTests(unittest.TestCase):
         departure = dep.Departure(motion, Mock(), np.eye(4), {1: record()}, correction=-10.)
         departure.floor_offset[1] = -10.
         plan = dep.drawer_pick(record(), occ.objects[0], TEACHING, -10., label="lip_balm", floor_offset=-10.)
-        alternate = departure.alternate_grasp(1, occ, 0, plan["closing"], plan["width"])
+        alternate = departure.alternate_grasp(1, occ, 0, plan["closing"], plan["axis_width"])
         if alternate is not None:
             self.assertLessEqual(alternate["width"], plan["width"] * dep.ALT_GRASP_WIDTH_FACTOR)
 

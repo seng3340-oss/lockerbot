@@ -34,6 +34,10 @@ ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the ite
 SIDE_ALT_TOLERANCE_DEG = 10.
 SHORT_AXIS_LABELS = ("lip_balm", "candy_can", "car_key")
 RESCAN_SLIDE_MM = 25.  # cap each press-slide stroke and re-observe before dragging further
+# 이어폰 케이스(모서리가 둥근 정사각형)는 윤곽에서 읽은 변 방향이 실제와 15°까지 어긋날 수 있다(12/4 2층: 실루엣 14°·깊이 20°,
+# 벽에 3 mm 붙어 있었음). 55 mm 케이스를 20° 틀어진 방향으로 잡으면 손가락 방향 폭이 약 65 mm 라서 한쪽 여유 11 mm 가 5 mm 로
+# 줄고 손끝이 케이스 윗면에 닿았다. 그래서 추정 방향 ±이 각도 안에서 가장 넓은 폭으로 벌린다(비전의 방향 안정 허용치와 같음).
+SQUARE_AXIS_TOLERANCE_DEG = 15.
 GRASP_LATERAL_SHIFT_MM = 0.  # constant shift of the pick point along the closing direction (tool +X), for a measured offset
 DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
 TRAY_ITEM_CLEARANCE_MM = 20.  # tray: gap between items (drawers keep 8 mm). Absorbs the item sitting 1-2 cm off the
@@ -158,6 +162,11 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.
     mid = (projected.max() + projected.min()) / 2.
     centroid_to_mid = float(mid)
     width = max(width, float(projected.max() - projected.min()))  # what the pads must really span along the closing axis
+    from lab_entry_vision import SQUARE_LABELS
+
+    axis_width = width  # along the estimated axis only: alternate_grasp compares other axes with this
+    if (label or obj.label) in SQUARE_LABELS:  # the side direction of a rounded square is uncertain: open for the worst
+        width = max(width, widest_extent(outline, closing, SQUARE_AXIS_TOLERANCE_DEG))
     if not math.isfinite(width) or not 0. < width <= lab.RG2_MAX_OPENING_MM - lab.ITEM_OPENING_MARGIN_MM:
         raise ItemMotionError(f"{obj.label}: 깊이 윤곽의 파지 폭 {width:.0f} mm 가 RG2 범위에 맞지 않습니다.", "FAILED_UNCHANGED")
     center = center + (mid + GRASP_LATERAL_SHIFT_MM) * u
@@ -170,10 +179,18 @@ def drawer_pick(floor, obj, teaching, correction, *, label=None, floor_offset=0.
     depth = lab.item_grasp_depth(top, bottom, correction)
     pick = lab.tcp_for_contact([cx, cy, top], angles, -depth)
     lower_pick = lab.tcp_for_contact([cx, cy, top], angles, -depth - DRAWER_EXTRA_GRASP_DEPTH_MM)
-    return {"label": obj.label, "width": width, "opening": opening, "angles": angles, "pick": pick,
+    return {"label": obj.label, "width": width, "axis_width": axis_width, "opening": opening, "angles": angles, "pick": pick,
             "above": [pick[0], pick[1], top + 80., *pick[3:]], "top": top, "bottom": bottom, "depth": depth,
             "hold_offset": pick[2] - bottom, "closing": closing, "centroid_to_mid_mm": centroid_to_mid,
             "lower_pick": lower_pick, "center": (cx, cy), "outline": outline - center}
+
+
+def widest_extent(outline, closing_deg, tolerance_deg, step_deg=1.):
+    """Largest extent (mm) of `outline` along any closing direction within closing_deg +- tolerance_deg."""
+    offsets = np.arange(-tolerance_deg, tolerance_deg + step_deg / 2., step_deg)
+    radians = np.radians(closing_deg + offsets)
+    projected = np.asarray(outline, dtype=float) @ np.vstack((np.cos(radians), np.sin(radians)))
+    return float((projected.max(axis=0) - projected.min(axis=0)).max())
 
 
 def press_closing_deg(occupancy, index, grasp_closing_deg):
@@ -447,7 +464,7 @@ class Departure:
                                    floor_offset=self.floor_offset[level], closing_deg=axis)
             except ItemMotionError:
                 continue  # projected width plus opening margin exceeds the gripper range
-            if plan["width"] > width_mm * ALT_GRASP_WIDTH_FACTOR:
+            if plan["axis_width"] > width_mm * ALT_GRASP_WIDTH_FACTOR:
                 continue
             if space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"],
                                      plan["width"], center=plan["center"]) is None and all(
@@ -478,7 +495,7 @@ class Departure:
                 plan = drawer_pick(floor, obj, m.teaching, self.correction, label=label,
                                    floor_offset=self.floor_offset[level])
                 room = plan  # the grasp the drag must make room for
-                base_closing, base_width = plan["closing"], plan["width"]
+                base_closing, base_width, base_axis_width = plan["closing"], plan["width"], plan["axis_width"]
                 reason = space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
                 skip = None
                 if reason is None:
@@ -488,10 +505,10 @@ class Departure:
                         break
                     # the close look moved/widened it into the wall or a neighbour: recover instead of giving up
                     reason, skip = f"다시 본 위치에서는 {why}", refined["closing"]
-                    base_closing, base_width = refined["closing"], refined["width"]
+                    base_closing, base_width, base_axis_width = refined["closing"], refined["width"], refined["axis_width"]
                     room = refine_room(refined, plan)
                 # try another closing axis before pressing anything
-                alternate = self.alternate_grasp(level, occupancy, index, base_closing, base_width, skip_deg=skip)
+                alternate = self.alternate_grasp(level, occupancy, index, base_closing, base_axis_width, skip_deg=skip)
                 if alternate is not None:
                     refined, why = self.refine_pick(level, occupancy, index, alternate)
                     if why is None:
@@ -883,6 +900,7 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
     if spoken or cards:
         dialog.say(f"{spoken}{'과 출입증' if spoken and cards else '출입증' if cards else ''}을 트레이에 꺼내 드릴게요.")
     departure = Departure(motion, vision, calibration, floors, correction=correction, holder=holder)
+    panel = getattr(motion, "web_panel", None)  # 태블릿 작업 화면 단계(scan -> drawer_open/store/drawer_close -> badge)
     failures = list(pre_failures)
     succeeded = 0
 
@@ -897,6 +915,8 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
             print(f"[반환 DB 기록 실패] {item.item_id}: {db_error}", flush=True)
 
     try:
+        if panel is not None:
+            panel.update(step="scan")
         departure.prepare_tray()  # one tray scan before any drawer is opened
     except Exception as error:  # noqa: BLE001
         print(f"[반환 트레이 준비 실패] {error}", flush=True)
@@ -961,6 +981,8 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
                     _retreat_motion(motion, floors.get(level))
                     _close_open_drawer(motion, level, floors, chain_next=False)
         if intent == "CHECK_OUT" and cards:
+            if panel is not None:
+                panel.update(step="badge", active_level=None)
             if holder is None:
                 record(cards[0], ItemMotionError("카드 꽂이 교시 좌표 없음", "FAILED_UNCHANGED"), "tray:1")
                 failures.append("출입증")

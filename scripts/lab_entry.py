@@ -70,6 +70,10 @@ MODEL_ANCHOR_LEVEL = 2  # cabinet_positions()/REFERENCE_UPPER_GRIP 이 2층 닫�
 DRAWER_VIEW_POINTS = ("drawer_view_1", "drawer_view_2")  # 열린 서랍 안쪽 관측 자세(--teach-floor 가 사용)
 SPACE_FILE = LAB_CONFIG / "lab-drawer-space.json"
 PLACE_GAP_MM = -3.  # 놓을 때 목표: 물품 바닥이 서랍 바닥 위 이 높이(음수 = 바닥보다 아래까지 내려가 보고, 닿으면 그 자리에서 놓는다). 이전 +2 에서 5 mm 낮춤
+# 서랍 바닥 평면은 RealSense 교시값이라 실제보다 약 10 mm 높게 읽힌다(lab_departure.DRAWER_FLOOR_OFFSET_MM 와 같은 실측).
+# 그 평면 기준으로 놓으면 목표가 바닥 위에 있어 외력이 걸리지 않고 공중에서 떨어졌다. 외력으로 바닥을 감지하며 놓을 때(place_gap 음수)는
+# 이만큼 더 내려가 보고, 닿으면 PLACE_CONTACT_FORCE_N 에서 멈춰 놓는다. 외력을 못 읽으면 더 내려가지 않는다.
+DRAWER_PLACE_EXTRA_DOWN_MM = 10.
 PLACE_CONTACT_FORCE_N = 5.  # 내려가다 수직 외력이 이만큼 변하면 바닥에 닿은 것으로 보고 멈춰 놓는다
 PLACE_HOVER_MM = 12.  # 이 높이까지는 보통 속도, 그 아래는 천천히 내려 놓는다
 PLACE_FINAL_SPEED_MM_S = 8.
@@ -110,7 +114,8 @@ PRESS_LIFT_SPEED_MM_S = 30.  # straight up after a press stage went wrong (the s
 SLIDE_SPEED_MM_S = 8.
 SLIDE_STROKE_MM = 10.  # 끌기를 이 거리씩 끊어 외력을 확인한다
 SLIDE_EXTRA_DOWN_N = 10.  # 접촉한 상태를 기준으로 끌기 중 추가 수직 외력이 이 값을 넘으면 멈춘다
-CARD_PULL_MM = 70.  # 꽂이에서 카드를 뽑을 때 카드 방향으로 드는 거리(꽂이 깊이 약 40 mm + 여유)
+CARD_PULL_MM = 85.  # 꽂이에서 카드를 뽑을 때 카드 방향으로 드는 거리(이전 70 mm + 앞줄 출입증 간섭 회피 15 mm)
+CARD_PULL_CLEAR_EXTRA_MM = 15.  # 퇴근 카드 뽑기 복귀점(approach)을 기본보다 이만큼 더 높여 앞줄 출입증 위를 지나가게 한다
 CARD_TRAY_CLEAR_MM = 60.  # 트레이 위 카드 놓기 접근 높이(카드 아래 끝 기준)
 PUSH_FORCE_LIMIT_N = 10.  # 밀 때 외력(정지 상태 기준 변화)이 이 값을 넘으면 즉시 멈춘다(수직 한계는 70%)
 PUSH_DESCENT_GUARD_MM = 10.  # 시작 높이 위 이 거리부터는 외력을 보면서 천천히 내려간다
@@ -252,9 +257,12 @@ def new_dialog(args):
     return TabletDialog(VOICE, speak=False)
 
 
-UNSUPPORTED_TASK_TEXT = {
-    "RETURN": "물품 반환", "NEED": "물품 반환",
-}
+# UNSUPPORTED_TASK_TEXT = {
+#     "RETURN": "물품 반환", "NEED": "물품 반환",
+# }
+# 물품 반환(RETURN/NEED)은 외출·퇴근 반환 흐름으로 처리한다(run: ask_departure 로 외출/퇴근을 되묻는다).
+UNSUPPORTED_TASK_TEXT = {}
+ITEM_REQUEST_INTENTS = ("RETURN", "NEED")
 
 
 def ready_local_mic(device, level):
@@ -1077,6 +1085,8 @@ class LabMotion:
             from scipy.spatial.transform import Rotation
             axis = Rotation.from_euler("ZYZ", grasp[3:], degrees=True).apply([0., 0., 1.])  # 카드 안쪽 방향
             retreat = [*(float(v) for v in (np.asarray(grasp[:3]) - axis * lift_mm)), *grasp[3:]]
+            if CARD_PULL_CLEAR_EXTRA_MM:
+                approach = [*(float(v) for v in (np.asarray(approach[:3]) - axis * CARD_PULL_CLEAR_EXTRA_MM)), *approach[3:]]
         if self.card_reach_mm:
             # grip TCP를 J6 쪽으로 card_reach_mm 짧게 잡은 것과 같다: 접근점은 그대로 두고 진입점과 들기점만 더 깊이.
             from scipy.spatial.transform import Rotation
@@ -1524,10 +1534,11 @@ class LabMotion:
               flush=True)
         return True
 
-    def lower_to_place(self, target):
+    def lower_to_place(self, target, extra_down_mm=0.):
         """Slow final descent of a placement. With a negative place gap the target is below the floor estimate, so the
         external force is watched and the descent stops (and the item is released) the moment the floor is touched.
-        Without a usable force reading a negative gap is cut back to 0 (never press into the floor blindly)."""
+        extra_down_mm: how far `target` was already lowered below the gap for a floor estimate that reads high.
+        Without a usable force reading both are cut back to 0 (never press into the floor blindly)."""
         from lab_push_force import DOWN_FORCE_RATIO, ForceMonitor, MoveStoppedShort, PushForceExceeded
 
         if self.place_gap_mm >= 0.:
@@ -1538,7 +1549,7 @@ class LabMotion:
             self.calibrate_force(monitor)
         except (ValueError, RuntimeError) as error:
             print(f"[놓기] 외력을 읽지 못해({error}) 바닥 위 0 mm 까지만 내려갑니다.", flush=True)
-            self.line([*target[:2], target[2] - self.place_gap_mm, *target[3:]], speed=PLACE_FINAL_SPEED_MM_S)
+            self.line([*target[:2], target[2] - self.place_gap_mm + extra_down_mm, *target[3:]], speed=PLACE_FINAL_SPEED_MM_S)
             return
         try:
             self.guarded_line(target, speed=PLACE_FINAL_SPEED_MM_S, monitor=monitor)
@@ -1772,12 +1783,14 @@ class LabMotion:
                             print(f"[서랍 계획] {pick['label']} {level}층 불가: {rejected[pick['label']]}", flush=True)
                         break
 
+                    extra_down = DRAWER_PLACE_EXTRA_DOWN_MM if self.place_gap_mm < 0. else 0.  # only with the force watch
+
                     def place_pose(index, placement, *, above=False):
                         pick = current_picks[index]
                         x, y = placement.xy
                         z = plane[0] * x + plane[1] * y + plane[2] + pick["hold_offset"] + self.place_gap_mm
                         angle = math.remainder(pick["angles"][0] + placement.rotation_deg, 360.)
-                        return [x, y, z + (PLACE_ABOVE_MM if above else 0.), angle, 180., 0.]
+                        return [x, y, z + (PLACE_ABOVE_MM if above else -extra_down), angle, 180., 0.]
 
                     if not self.wall_push:
                         scan_joints = np.asarray(self.teaching["tray_scan"]["joints"], dtype=float)
@@ -1866,11 +1879,14 @@ class LabMotion:
                             current, _ = self.robot.tcp()
                             self.robot.move_camera_view(current, slot_above)
                             # 살포시 놓기: 접근은 보통 속도로 놓을 높이 위 PLACE_HOVER_MM 까지, 마지막은 천천히 내려 바닥 위 PLACE_GAP_MM 에서 놓는다.
-                            hover = [*slot_place[:2], slot_place[2] + PLACE_HOVER_MM, *slot_place[3:]]
-                            print(f"[놓기] {pick['label']}: 물품 바닥 = 서랍 바닥 위 {self.place_gap_mm:g} mm 목표, 손끝 Z {slot_place[2]:.1f} mm, "
-                                  f"그 위 {PLACE_HOVER_MM:g} mm 까지 보통 속도 후 {PLACE_FINAL_SPEED_MM_S:g} mm/s 로 하강.", flush=True)
+                            # the fast approach still ends PLACE_HOVER_MM above the camera floor mark: the extra drop is all slow and force-watched
+                            hover = [*slot_place[:2], slot_place[2] + extra_down + PLACE_HOVER_MM, *slot_place[3:]]
+                            print(f"[놓기] {pick['label']}: 물품 바닥 = 카메라 서랍 바닥 위 {self.place_gap_mm - extra_down:g} mm 목표"
+                                  f"(바닥이 높게 읽혀 {extra_down:g} mm 더 내려가며 외력 {PLACE_CONTACT_FORCE_N:g} N 에서 멈춤), "
+                                  f"손끝 Z {slot_place[2]:.1f} mm, 그 위 {extra_down + PLACE_HOVER_MM:g} mm 까지 보통 속도 후 "
+                                  f"{PLACE_FINAL_SPEED_MM_S:g} mm/s 로 하강.", flush=True)
                             self.line(hover, speed=35.)
-                            self.lower_to_place(slot_place)
+                            self.lower_to_place(slot_place, extra_down)
                             time.sleep(PLACE_SETTLE_SECONDS)
                             # 계획은 이 벌림 폭의 손가락 스윕 기준이다. 전체 개방("o")은 이웃·벽에 닿을 수 있어 쓰지 않는다.
                             self.robot.gripper(str(pick["opening"]))
@@ -2035,13 +2051,21 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
         _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel,
                                   speech="용건을 확인하지 못했어요. 처음 자세로 돌아가 기다릴게요. 다시 불러 주세요.")
         return
+    if intent in ITEM_REQUEST_INTENTS:  # '립밤 줘': 물품은 외출·퇴근 때 꺼내 준다 -> 어느 쪽인지 되묻는다
+        intent = dialog.ask_departure(display)
+        if intent is None:
+            _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel,
+                                      speech="외출인지 퇴근인지 확인하지 못했어요. 처음 자세로 돌아가 기다릴게요. 다시 불러 주세요.")
+            return
     if intent in ("GO_OUT", "CHECK_OUT"):
         if floors is None:  # 반환은 서랍 바닥 교시로 물품 위치를 다시 잡아야 한다
             import lab_drawer_space as space
 
             floors = space.load_space(args.space_file)
         if panel:
-            panel.update(task=intent)
+            # panel.update(task=intent)
+            # 용건 확인(intent) 단계로 남아 있으면 태블릿이 작업 화면 대신 카메라만 보여 준다
+            panel.update(task=intent, phase="working", step=None)
         session = AuthenticatedSession(str(uuid4()), user, datetime.now(timezone.utc) + timedelta(minutes=10), True)
         storage = open_storage(args.db, user, display)
         run_departure(storage, session, intent, dialog, motion, vision, calibration, floors,

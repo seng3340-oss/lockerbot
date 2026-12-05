@@ -260,6 +260,28 @@ class PlannedStoreTests(unittest.TestCase):
         self.assertEqual("line", calls[release + 1][0])
         self.assertEqual(call.robot.gripper(str(lab.RG2_IDLE_OPENING)), calls[release + 2])
         self.assertEqual(-3., lab.PLACE_GAP_MM)  # 5 mm lower than the former +2 mm
+
+    def placed_with_gap(self, gap):
+        self.activity.reset_mock()
+        self.motion.place_gap_mm = gap
+        self.motion.lower_to_place = self.activity.lower_to_place
+        free = space.DrawerObservation(floor_points(), [])
+        self.run_store([item("car_key")], {2: free, 1: free})
+        lower = self.activity.lower_to_place.call_args
+        lines = [c for c in self.activity.line.mock_calls if c.args]
+        hover = next(c for c in reversed(lines) if c.kwargs.get("speed") == 35.)
+        return lower.args[0], lower.args[1], hover.args[0]
+
+    def test_with_the_force_watch_the_item_goes_ten_mm_further_down_than_the_camera_floor(self):
+        # the camera reads the drawer floor ~10 mm high: aiming at it released the item in the air
+        plain, plain_extra, _ = self.placed_with_gap(0.)
+        target, extra, hover = self.placed_with_gap(-3.)
+        self.assertEqual(0., plain_extra)
+        self.assertEqual(lab.DRAWER_PLACE_EXTRA_DOWN_MM, extra)
+        self.assertAlmostEqual(plain[2] - 3. - lab.DRAWER_PLACE_EXTRA_DOWN_MM, target[2], places=6)
+        self.assertEqual(plain[:2], target[:2])
+        # the fast approach still ends where it did: the extra 10 mm are covered slowly under the force watch
+        self.assertAlmostEqual(plain[2] - 3. + lab.PLACE_HOVER_MM, hover[2], places=6)
         self.assertEqual(13., space.FINGER_THICKNESS_MM)  # measured on the real fingers
         self.assertEqual(21., space.FINGER_LENGTH_MM)
 

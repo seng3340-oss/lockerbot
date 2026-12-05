@@ -60,6 +60,7 @@ RELAXED_MATCH_MM = 15.
 RELAXED_MATCH_DEG = 15.
 ANY_CARD_CONF = 0.35  # --accept-any-card test mode only
 CARD_GRASP_CONF = 0.50  # Independent of the badge identity test override.
+TABLET_ITEM_CONF = 0.50  # 관리자 서랍 점검 화면의 물품 박스(observe_drawer 기본값과 같음)
 
 VIEWER_WINDOW = "Lockerbot RealSense (live)"
 VIEWER_ANNOTATION_SECONDS = 1.5  # an annotated frame stays on screen this long after the last recognition step
@@ -415,6 +416,47 @@ class LabVision:
                 source.release()
 
     # ------------------------------------------------------------ live viewer
+    def _tablet_scan(self, title):
+        """외출·퇴근 등 작업 중 관측·스캔하는 동안 태블릿 작업 화면에 카메라를 띄운다(태블릿 UI 가 없으면 아무것도 안 함)."""
+        tablet = getattr(self, "_tablet", None)
+        view = getattr(tablet, "scan_view", None)
+        return view(title) if view is not None else nullcontext()
+
+    def _tablet_scan_frame(self, image, outlines):
+        """관측·스캔 한 장과 그 인식 윤곽(_preview 의 outlines)을 바운딩 박스로 태블릿에 보낸다. 무시한 검출은 빼고."""
+        tablet = getattr(self, "_tablet", None)
+        if image is None or not hasattr(tablet, "scan_view"):
+            return
+        items = []
+        for mask, text in outlines:
+            if "무시" in text:  # 서랍 밖·위치 불명: 이번 작업에서 쓰지 않는 검출
+                continue
+            x, y, w, h = cv2.boundingRect(mask)
+            if w == 0 or h == 0:
+                continue
+            label, _, rest = text.partition(" ")
+            try:
+                conf = float(rest.split()[0])
+            except (IndexError, ValueError):
+                conf = None
+            items.append({"label": label, "conf": conf, "box": [x, y, x + w, y + h]})
+        try:
+            tablet.publish(image, items=items)
+        except cv2.error as error:
+            print(f"[태블릿 표시 실패(무시)] {error}", flush=True)
+
+    def _tablet_items(self, image):
+        """관리자 서랍 점검 화면에 그릴 물품 인식 결과. 그릴 때가 아니거나 모델을 다른 작업이 쓰는 중이면 None."""
+        wants = getattr(self._tablet, "wants_items", None)
+        if getattr(self, "_item_model", None) is None or wants is None or not wants():
+            return None
+        if not self._lock.acquire(blocking=False):  # 로봇 작업이 인식 모델을 쓰는 중: 박스 없이 영상만 보낸다
+            return None
+        try:
+            return _predict(self._item_model, image, conf=TABLET_ITEM_CONF, imgsz=self._imgsz, device=self._device)
+        finally:
+            self._lock.release()
+
     def start_tablet(self, panel):
         self._tablet = panel
         self._tablet_stop = threading.Event()
@@ -428,7 +470,9 @@ class LabVision:
                     if self._tablet.wants_image():
                         image = source.try_read() if not self._preview_enabled else source.latest
                         if image is not None and time.monotonic() - source.latest_time < .4:
-                            panel.publish(image)
+                            # panel.publish(image)
+                            items = self._tablet_items(image)
+                            panel.publish(image) if items is None else panel.publish(image, items=items)
                 except (RuntimeError, cv2.error):
                     continue
 
@@ -992,7 +1036,8 @@ class LabVision:
         corners = np.asarray(floor["corners_base_mm"], dtype=float)
         low, high = corners[:, :2].min(axis=0) - margin_mm, corners[:, :2].max(axis=0) + margin_mm
         transform = self._tracker.transform_points
-        with self._lock:
+        # with self._lock:
+        with self._tablet_scan("서랍 관측"), self._lock:
             self._require_open()
             intr = self._source.intr
             stack, image, flange = [], None, None
@@ -1077,6 +1122,7 @@ class LabVision:
                     else:
                         unprojected += 1  # 화면 가장자리에 걸리고 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
             self._preview(image, ["DRAWER OBSERVE", f"{len(base)} floor pts, {len(polygons)} items"], outlines=shown)
+            self._tablet_scan_frame(image, shown)
             return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 
     # ------------------------------------------------------------------ items
@@ -1104,7 +1150,8 @@ class LabVision:
             raise ValueError(f"unknown item classes {sorted(wanted - names)}; trained: {sorted(names)}")
         need = max(1, math.ceil(samples * min_fraction))
 
-        with self._lock:
+        # with self._lock:
+        with self._tablet_scan("물품 스캔"), self._lock:
             self._require_open()
             intr = self._source.intr
             deadline = time.monotonic() + timeout
@@ -1180,6 +1227,7 @@ class LabVision:
                     match["hits"] += 1
                     seen.add(id(match))
                 self._preview(image, ["ITEM SCAN", f"sample {taken}/{samples}, items {len(shown)}"], outlines=shown)
+                self._tablet_scan_frame(image, shown)
 
             if high:
                 counts = ", ".join(f"{label} {count}건" for label, count in sorted(high.items()))

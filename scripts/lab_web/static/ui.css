@@ -139,6 +139,10 @@ svg.mk{width:16px;height:16px;flex:none}
 .facebox[data-f=bad] .tag{color:var(--bad)}
 .facebox[data-f=scan] .tag{color:var(--acc)}
 .cam[data-box-kind=card] .facebox{animation:none}
+/* 관리자 서랍 점검: RealSense 물품 인식 박스 */
+.drawer-boxes{position:absolute;inset:0;pointer-events:none;z-index:1}
+.facebox[data-f=item]{border-color:#ffc400;animation:none}
+.facebox[data-f=item] .tag{color:#1d2a38;font-size:13px;padding:2px 8px;left:0;top:0;bottom:auto;border-radius:0 0 6px 0}  /* 영상 위쪽 끝에서도 잘리지 않게 박스 안쪽에 */
 
 .side{min-width:0;display:flex;flex-direction:column;gap:20px;padding:4px 0 0}
 .msg{font-size:32px;line-height:1.25;font-weight:600;letter-spacing:-.02em}
@@ -369,3 +373,8 @@ svg.mk{width:16px;height:16px;flex:none}
 .grid{grid-template-rows:none;grid-auto-rows:min-content;align-content:start}
 .grid li{align-items:flex-start}
 .grid .badge{flex:none;width:100%}
+
+/* 작업 화면: 관측·스캔 중 카메라(물품 인식 박스) */
+.t-cam{flex:1 1 auto;min-height:0;max-height:360px;border:1px solid var(--hair);border-radius:var(--r-card);background:var(--g1)}
+.t-cam[hidden]{display:none}
+.t-cam .drawer-preview{min-height:200px}

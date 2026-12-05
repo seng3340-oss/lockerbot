@@ -432,6 +432,14 @@ class PlaceLowerTests(unittest.TestCase):
         final = self.activity.line.call_args.args[0]
         self.assertAlmostEqual(self.TARGET[2] + 3., final[2])  # target was 3 mm below the floor mark; back to 0
 
+    def test_without_a_force_reading_the_extra_drawer_drop_is_taken_back_too(self):
+        motion = self.make(-3.)
+        self.activity.calibrate.side_effect = RuntimeError("외력 서비스에 연결하지 못했습니다")
+        motion.lower_to_place(self.TARGET, lab.DRAWER_PLACE_EXTRA_DOWN_MM)
+        self.activity.guarded.assert_not_called()
+        final = self.activity.line.call_args.args[0]
+        self.assertAlmostEqual(self.TARGET[2] + 3. + lab.DRAWER_PLACE_EXTRA_DOWN_MM, final[2])  # back to the camera floor
+
     def test_other_errors_of_the_descent_are_not_swallowed(self):
         motion = self.make(-3.)
         self.activity.guarded.side_effect = RuntimeError("도착 확인 실패")

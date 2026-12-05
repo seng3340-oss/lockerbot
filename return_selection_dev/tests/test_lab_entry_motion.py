@@ -400,6 +400,28 @@ class LabEntryMotionTests(unittest.TestCase):
         np.testing.assert_allclose(got_grasp[:3], np.add(grasp[:3], 25. * axis))
         np.testing.assert_allclose(got_retreat[:3], np.add(retreat[:3], 25. * axis))
 
+    def test_card_pull_lifts_both_retreat_and_approach_higher_for_checkout(self):
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        approach = [500., 0., 240., 0., 180., 0.]
+        grasp = [500., 0., 172., 0., 180., 0.]
+        retreat = [500., 0., 212., 0., 180., 0.]
+        activity = Mock()
+        self.motion.robot = activity.robot
+        self.motion.choose_card_route = Mock(return_value=(approach, grasp, retreat))
+        self.motion.enter_card = activity.enter_card
+        activity.robot.check_segments.return_value = True
+        self.motion.card_reach_mm = 25.
+        tracker_module = SimpleNamespace(make_approach_plan=Mock(return_value=object()), GRIPPER_SETTLE_SECONDS=2.)
+        with patch.dict(sys.modules, {"track_card_v5": tracker_module}):
+            self.motion.grab_card(activity.robot, approach, object(), lift_mm=lab.CARD_PULL_MM)
+        _, (_, got_approach, got_grasp, got_retreat, _), _ = next(
+            c for c in activity.mock_calls if c[0] == "enter_card")
+        axis = Rotation.from_euler("ZYZ", grasp[3:], degrees=True).apply([0., 0., 1.])  # [0, 0, -1]
+        np.testing.assert_allclose(got_approach[:3], np.subtract(approach[:3], lab.CARD_PULL_CLEAR_EXTRA_MM * axis))
+        np.testing.assert_allclose(got_grasp[:3], np.add(grasp[:3], 25. * axis))
+        np.testing.assert_allclose(got_retreat[:3], np.subtract(got_grasp[:3], lab.CARD_PULL_MM * axis))
+
     def test_movel_entry_uses_variable_velocity_singularity_mode_and_restores_avoidance(self):
         modes = []
         self.motion.card_entry = "movel"

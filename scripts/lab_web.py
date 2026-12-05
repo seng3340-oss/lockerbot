@@ -27,6 +27,7 @@ LOG_ROWS = 6
 ITEM_NAMES = {"candy_can": "사탕캔", "car_key": "차키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
 # Same rule as lockerbot_return_selection.locations.drawer_details: only an explicit level maps to a floor.
 DRAWER_LEVEL = re.compile(r"drawer:[A-Za-z0-9_-]+:level:([12])")
+UNKNOWN_BIN_LEVEL = "unknown"
 PUBLIC = {"/": ("index.html", "text/html"), "/admin": ("index.html", "text/html"),
           "/ui.css": ("ui.css", "text/css"), "/ui.js": ("ui.js", "text/javascript"),
           "/mic.js": ("mic.js", "text/javascript")}
@@ -102,9 +103,9 @@ class Panel:
             return self.state["phase"] in CAMERA_PHASES or self.state["drawer"] == "viewing"
 
     def wants_items(self):
-        """관리자 서랍 점검 중에만 물품 인식 박스를 그린다(그동안 로봇은 서 있고 인식 모델도 비어 있다)."""
+        """관리자 1·2층 서랍 점검 중에만 등록 물품 인식 박스를 그린다(미인증 보관함은 원본 수직 RGB 화면 유지)."""
         with self.condition:
-            return self.state["drawer"] == "viewing"
+            return self.state["drawer"] == "viewing" and self.state["level"] in (1, 2)
 
     def scan_live(self):
         """외출·퇴근 등 작업(working) 중 로봇이 관측·스캔하는 화면을 보여 줄 때인가. condition 을 잡은 채로 부른다."""
@@ -216,6 +217,26 @@ class Panel:
                 other += 1  # a drawer record without an explicit floor is never guessed onto one
         return dict(state="ok", level=level, items=items, other=other)
 
+    def unknown_inventory(self):
+        """Stored unknown-object bin metadata (count, date/time, owner, 2D outline, 3D point cloud)."""
+        return self.cached("unknown_inventory", self.load_unknown_inventory)
+
+    def load_unknown_inventory(self):
+        if self.db is None:
+            return dict(state="ok", count=0, items=[])
+        try:
+            from lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
+        except ModuleNotFoundError:
+            from scripts.lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
+        path = unknown_bin_store_path(self.db)
+        if not path.is_file():
+            return dict(state="ok", count=0, items=[])
+        try:
+            items = UnknownBinStore(path).list_items(status="STORED", include_crop=False)
+        except RuntimeError:
+            return dict(state="error", count=0, items=[])
+        return dict(state="ok", count=len(items), items=items)
+
     def snapshot(self, admin=False):
         with self.condition:
             scanning = not admin and self.scan_live()
@@ -232,8 +253,12 @@ class Panel:
         data["boxes"] = image[1] if data["camera"] and (admin or image[4] == data["phase"]) else []
         data["frame"] = image[2] if data["camera"] else None
         if admin:
+            unk = self.unknown_inventory()
+            data["unknown_count"] = unk["count"]
             if data["drawer"] == "viewing" and data["level"] in (1, 2):
                 data["inventory"] = self.inventory(data["level"])
+            elif data["drawer"] == "viewing" and data["level"] == UNKNOWN_BIN_LEVEL:
+                data["unknown_inventory"] = unk
         else:
             record = self.attendance()
             data["records"] = record["state"]
@@ -301,9 +326,10 @@ class Panel:
     def enqueue(self, level, action):
         with self.condition:
             drawer = self.state["drawer"]
+            valid_level = (type(level) is int and level in (1, 2)) or level == UNKNOWN_BIN_LEVEL
             permitted = (action == "open" and drawer == "idle" and self.state["phase"] == "idle"
                          or action == "close" and drawer == "viewing" and self.state["level"] == level)
-            if not self.admin or type(level) is not int or level not in (1, 2) or not permitted:
+            if not self.admin or not valid_level or not permitted:
                 return False
             if action == "close":
                 self.drop_images()
@@ -497,7 +523,7 @@ def handler_for(panel):
             try:
                 data = json.loads(self.rfile.read(size))
                 level, action = data["level"], data["action"]
-                if type(level) is not int:
+                if not (type(level) is int or level == UNKNOWN_BIN_LEVEL):
                     return self.send(400)
             except (ValueError, TypeError, KeyError):
                 return self.send(400)

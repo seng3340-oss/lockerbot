@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LockerBot · 가상 점군 스캔</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/plotly.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="workspace">
+    <header class="page-header">
+      <div>
+        <div class="brand">LockerBot</div>
+        <h1>가상 점군 스캔</h1>
+      </div>
+      <div class="actions">
+        <button id="new-object" class="secondary" type="button" disabled>새 물체</button>
+        <button id="inspect-object" class="secondary" type="button" hidden disabled>물체 분류</button>
+        <button id="start-scan" class="primary" type="button" disabled>
+          <span class="play-icon" aria-hidden="true"></span>
+          스캔 시작
+        </button>
+        <button id="lift-object" class="primary" type="button" hidden disabled>파지·적재</button>
+      </div>
+    </header>
+
+    <section class="run-state" aria-label="스캔 상태">
+      <div class="state-label">
+        <span id="state-dot" class="state-dot" aria-hidden="true"></span>
+        <strong id="run-status" aria-live="polite">연결 중</strong>
+      </div>
+      <div class="state-detail">
+        <span id="phase">가상 스캔에 연결하는 중</span>
+        <span id="frames" class="count">융합 0프레임</span>
+      </div>
+    </section>
+
+    <div class="visuals">
+      <section class="panel" aria-labelledby="mesh-title">
+        <div class="panel-header">
+          <h2 id="mesh-title"><span class="legend-mark mesh-color"></span>가상 물체</h2>
+          <div id="object-label" class="panel-value">물체 생성 중</div>
+        </div>
+        <div class="plot-area">
+          <div id="mesh" class="plot" role="group" aria-label="생성한 물체의 3D 메시"></div>
+          <div id="rgb-panel" class="plot rgb-panel" hidden>
+            <img id="rgb-crop" alt="실제 트레이의 미확인 물체 크롭 사진" hidden>
+            <p id="rgb-empty" class="empty-note">트레이에서 물체를 찾으면 사진이 표시돼요.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="cloud-title">
+        <div class="panel-header">
+          <h2 id="cloud-title"><span class="legend-mark cloud-color"></span>복원 점군</h2>
+          <div id="point-count" class="panel-value count">0점</div>
+        </div>
+        <div class="plot-area">
+          <div id="cloud" class="plot" role="group" aria-label="스캔 중 융합된 3D 점군"></div>
+          <p id="cloud-empty" class="empty-note">스캔을 시작하면 점군이 표시돼요.</p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="surface-title">
+        <div class="panel-header">
+          <h2 id="surface-title"><span class="legend-mark surface-color"></span>복원 표면</h2>
+          <div id="face-count" class="panel-value count">0면</div>
+        </div>
+        <div class="plot-area">
+          <div id="surface" class="plot" role="group" aria-label="TSDF에서 추출한 3D 삼각형 표면"></div>
+          <p id="surface-empty" class="empty-note">관측 데이터에서 표면이 생기면 표시돼요.</p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="filled-title">
+        <div class="panel-header">
+          <h2 id="filled-title"><span class="legend-mark filled-color"></span>추정 메움</h2>
+          <div id="filled-count" class="panel-value count">추정 0면</div>
+        </div>
+        <div class="plot-area">
+          <div id="filled" class="plot" role="group" aria-label="미관측 영역을 추정으로 메운 3D 표면. 연한 보라색이 추정한 부분"></div>
+          <p id="filled-empty" class="empty-note">표면이 생기면 미관측 영역을 추정으로 메워 보여 줘요.</p>
+          <p class="legend-note"><span class="legend-mark surface-color"></span>관측 <span class="legend-mark estimate-color"></span>추정(표시용)</p>
+        </div>
+      </section>
+    </div>
+
+    <footer class="comparison-note">
+      <span>드래그해 회전 · 스크롤해 확대</span>
+      <span>네 화면의 시점은 함께 이동해요 · 스캔 후 파지: 빨강 닫힘축·흰색 패드·노랑 접근 방향 · 추정 메움은 표시용이며 파지 계산에는 쓰지 않아요</span>
+    </footer>
+    <p id="error" class="error" role="alert" hidden></p>
+  </main>
+</body>
+</html>

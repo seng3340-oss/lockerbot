@@ -1,0 +1,92 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Floor grid
+      Enabled: true
+      Value: true
+      Alpha: 0.28
+      Color: 130; 143; 160
+      Cell Size: 0.20
+      Plane Cell Count: 16
+      Plane: XY
+      Reference Frame: <Fixed Frame>
+      Offset:
+        X: 0
+        Y: 0
+        Z: -0.962
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Tables and storage zone
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /lockerbot_replay/scene
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+        Depth: 1
+    - Class: rviz_default_plugins/MarkerArray
+      Name: M0609 and simulated object
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /lockerbot_replay/motion
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+        Depth: 1
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Fused TSDF point cloud
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /lockerbot_replay/cloud
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+        Depth: 1
+      Color: 35; 255; 223
+      Color Transformer: FlatColor
+      Position Transformer: XYZ
+      Style: Points
+      Size (Pixels): 4
+      Alpha: 1
+      Decay Time: 0
+    - Class: rviz_default_plugins/Image
+      Name: Virtual depth camera
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /lockerbot_replay/depth
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+        Depth: 1
+  Enabled: true
+  Global Options:
+    Background Color: 32; 40; 53
+    Fixed Frame: lockerbot_replay_base
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 1.65
+      Focal Point:
+        X: 0.38
+        Y: -0.03
+        Z: 0.05
+      Pitch: 0.52
+      Yaw: 0.86
+      Target Frame: <Fixed Frame>
+      Stereo Rendering:
+        Value: false
+    Saved: ~
+Window Geometry:
+  Width: 1280
+  Height: 820

@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "description": "Original LockerBot virtual work cell (two tables + two-level drawer cabinet + green transfer tray). Metres, BASE frame (robot base link at the origin, main tabletop Z=0).",
+  "provenance": {
+    "primary_source": "git commit c585d6f (branch backup/local-main-2026-12-02): scripts/lockerbot_virtual.launch.py workcell_description()",
+    "primary_source_sha256": "48592c411d37552f73ecd5b904c6008e98923456cde349e170651ac8d7332527",
+    "table_source": "~/ws_cobot_pjt1/ws_cobot1/src/cake_workcell_description (layout:=legacy): urdf/workcell.urdf.xacro sha256 b99c414650d6e3b059b4e52aa02338ffbca8ebed24a0b94a58b982a137645aa1, meshes/table_top.stl sha256 62f6fe80753d8f66a6a8006fccd1b21e8b9f5918fd8d0ccf72d2880e7b1a9399 (bounds X -0.275..0.925, Y -0.325..0.325, Z -0.03..0)",
+    "consistency": "The legacy upper handle reference was (0.017, -0.475, 0.094) m. The virtual cabinet, drawers and badge holder now sit on the raised simulation table; recorded robot teaching coordinates are separate.",
+    "approximations": [
+      "Table_Top is its bounding box (the STL has 16 mounting holes that are not modelled)",
+      "the green tray is the original solid 22 x 18 x 2.4 cm box (no rim, no inner floor step)",
+      "drawer bodies are only the sliding front plate and handle (as in the original RViz model); the real drawer tub protrudes further"
+    ]
+  },
+  "main_table": {
+    "top_z": 0.0,
+    "boxes": {
+      "Table_Top": {"center": [0.325, 0.0, -0.015], "size": [1.2, 0.65, 0.03]},
+      "Table_Body_Back": {"center": [0.325, 0.300, -0.445], "size": [1.1, 0.02, 0.83]},
+      "Table_Body_Front": {"center": [0.325, -0.300, -0.445], "size": [1.1, 0.02, 0.83]},
+      "Table_Body_Left": {"center": [-0.215, 0.0, -0.445], "size": [0.02, 0.58, 0.83]},
+      "Table_Body_Right": {"center": [0.865, 0.0, -0.445], "size": [0.02, 0.58, 0.83]},
+      "Table_Body_Bottom": {"center": [0.325, 0.0, -0.85], "size": [1.1, 0.6, 0.02]},
+      "Table_Body_Shelf": {"center": [0.325, 0.0, -0.44], "size": [1.06, 0.56, 0.02]}
+    }
+  },
+  "drawer_table": {
+    "support_top_z": -0.03474575,
+    "support_height_note": "Final BASE elevation: mean taught plate top (-0.01974575 m) minus the 0.015 m physical plate thickness. The support bottom stays at -0.96 m.",
+    "boxes": {
+      "locker_support": {"center": [0.325, -0.475, -0.497372875], "size": [1.2, 0.27, 0.92525425]},
+      "drawer_post_back_near": {"center": [-0.255, -0.360, 0.10025425], "size": [0.04, 0.04, 0.27]},
+      "drawer_post_back_far": {"center": [-0.255, -0.590, 0.10025425], "size": [0.04, 0.04, 0.27]},
+      "drawer_post_front_near": {"center": [0.905, -0.360, 0.10025425], "size": [0.04, 0.04, 0.27]},
+      "drawer_post_front_far": {"center": [0.905, -0.590, 0.10025425], "size": [0.04, 0.04, 0.27]}
+    },
+    "cabinet": {"center_xy": [-0.13, -0.475], "box": {"center": [-0.13, -0.475, 0.09525425], "size": [0.25, 0.23, 0.26]}},
+    "drawers": {
+      "1": {"closed_front_center": [0.001, -0.475, 0.03425425], "front_size": [0.012, 0.21, 0.11], "handle_offset": [0.016, 0, 0], "handle_size": [0.022, 0.08, 0.016]},
+      "2": {"closed_front_center": [0.001, -0.475, 0.15925425], "front_size": [0.012, 0.21, 0.11], "handle_offset": [0.016, 0, 0], "handle_size": [0.022, 0.08, 0.016]}
+    },
+    "drawer_slide_axis": [1, 0, 0],
+    "model_travel_m": 0.118,
+    "recorded_command_travel_m": 0.155,
+    "measured_open_floor_x_max_m": 0.1974,
+    "measured_open_floor_note": "config/lab/lab-drawer-space.json level 1 corners_base_mm (realsense_click), x max 197.358 mm",
+    "badge_holder": {"center": [-0.13, -0.475, 0.24025425], "size": [0.16, 0.085, 0.03]}
+  },
+  "transfer_tray": {"center": [0.325, 0.0, 0.012], "size": [0.22, 0.18, 0.024], "note": "centred on TABLE_CENTER (325, 0, 0) mm of scripts/lab_model_layout.py, the real tray scan target; the original RViz model had it at (0.65, 0.16)"},
+  "placement_zone": {
+    "name": "drawer_table_spare_side_marked_rectangle",
+    "teaching_file": "../../config/lab/unknown-object-bin.json",
+    "x_range": [0.30, 0.50],
+    "y_range": [-0.55, -0.40],
+    "z": -0.03474575,
+    "note": "Fallback rectangle on the drawer table when the measured grip-TCP teaching file is absent."
+  }
+}

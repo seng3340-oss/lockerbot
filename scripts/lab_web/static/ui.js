@@ -66,7 +66,10 @@ const sigs = {};           // per-view render signatures: rebuild the DOM only w
 const changed = {};        // person id -> expiry time of the "just changed" outline
 let lastPeople = null;
 let sessionFrom = null;    // attendance status when the current visitor was recognised
-const local = {floor: null, closed: false, log: [], prev: null, note: ""};
+const local = {
+  floor: null, closed: false, log: [], prev: null, note: "",
+  unknownId: null, cloudCam: {yaw: 0.65, pitch: 0.45, zoom: 1.0}, cloudPoints: [],
+};
 
 const same = (key, value) => {
   const next = JSON.stringify(value);
@@ -128,7 +131,12 @@ function renderHeader(m) {
   if (!online) chips.push(h("span", {class: "chip off"}, "연결 끊김"));
   chips.push(h("span", {class: "chip"}, ic("robot"), "로키 " + (ROBOT[phase] || phase)));
   const drawer = m.drawer;
-  if (m.level && ["opening", "viewing", "closing"].includes(drawer)) chips.push(h("span", {class: "chip warn"}, ic("unlock"), `보관함 ${m.level}층 ${drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림"}`));
+  if (m.level && ["opening", "viewing", "closing"].includes(drawer)) {
+    const label = m.level === "unknown"
+      ? (drawer === "opening" ? "미인증 보관함 이동 중" : drawer === "closing" ? "복귀 중" : "미인증 보관함 확인 중")
+      : `보관함 ${m.level}층 ${drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림"}`;
+    chips.push(h("span", {class: "chip warn"}, ic("unlock"), label));
+  }
   if (!same("stat", chips.map(c => c.textContent))) $("stat").replaceChildren(...chips);
   $("warnDot").classList.toggle("on", Boolean(m.level) && ["opening", "viewing", "closing"].includes(drawer));
 }
@@ -306,7 +314,7 @@ const DEPARTING = task => task === "GO_OUT" || task === "CHECK_OUT";
 function taskIndex(m) {
   if (m.phase === "done") return 3;
   if (DEPARTING(m.task)) return {scan: 0, drawer_open: 1, store: 1, drawer_close: 1, badge: 2}[m.step] ?? 0;
-  return {badge: 0, scan: 1, store: 2, drawer_open: 2, drawer_close: 2}[m.step] ?? (m.task === "RETURN" ? 1 : 0);
+  return {badge: 0, scan: 1, store: 2, drawer_open: 2, drawer_close: 2, unknown_scan: 2, unknown_store: 2}[m.step] ?? (m.task === "RETURN" ? 1 : 0);
 }
 function renderTask(m) {
   const person = personOf(m, m.user);
@@ -323,7 +331,8 @@ function renderTask(m) {
   const levelText = m.active_level ? m.active_level + "층 " : "";
   // const detail = {drawer_open: `${levelText}서랍을 여는 중`, drawer_close: `${levelText}서랍을 닫는 중`, store: `${levelText}서랍에 넣는 중`}[m.step];
   const detail = {drawer_open: `${levelText}서랍을 여는 중`, drawer_close: `${levelText}서랍을 닫는 중`,
-    store: departing ? `${levelText}서랍에서 꺼내는 중` : `${levelText}서랍에 넣는 중`}[m.step];
+    store: departing ? `${levelText}서랍에서 꺼내는 중` : `${levelText}서랍에 넣는 중`,
+    unknown_scan: "미인증 물체 3D 스캔 중", unknown_store: "미인증 물체 별도 보관함에 적재 중"}[m.step];
   // const head = [done, person.name, person.photo, label, from, isReturn];
   const head = [done, person.name, person.photo, label, from, isReturn, m.task];
   if (!same("thead", head)) {
@@ -397,6 +406,9 @@ function renderNote(m) {
 }
 
 /* ---------------- locker (관리자 HMI) ---------------- */
+function targetTitle(target) {
+  return target === "unknown" ? "미인증 보관함" : `${target}층`;
+}
 function drawerReason(m) {
   if (!online) return "실행 노트북과의 연결을 확인해 주세요.";
   if (m.drawer === "fault") return "작업이 멈췄어요. 실제 서랍과 로봇 상태를 확인해 주세요.";
@@ -417,13 +429,167 @@ function inventoryView(m, level) {
     inv.other ? h("p", {class: "inventory-note"}, `층을 알 수 없는 보관 기록 ${inv.other}건은 이 목록에 넣지 않았어요.`) : null);
 }
 function cameraView(level) {
-  // const body = h("div", {class: "drawer-preview"}, h("img", {class: "live-img", id: "drawer-video", alt: `${level}층 서랍 내부 실시간 영상`, hidden: true}),
-  //   h("p", {class: "live-note", id: "drawer-note"}, "카메라 영상 연결 중"));
-  const body = h("div", {class: "drawer-preview"}, h("img", {class: "live-img", id: "drawer-video", alt: `${level}층 서랍 내부 실시간 영상`, hidden: true}),
-    h("div", {class: "drawer-boxes", id: "drawer-boxes", "data-fit": "contain"}),
+  const isUnknown = level === "unknown";
+  const body = h("div", {class: "drawer-preview"}, h("img", {class: "live-img", id: "drawer-video", alt: isUnknown ? "미인증 물체 보관함 수직 RGB 카메라 영상" : `${level}층 서랍 내부 실시간 영상`, hidden: true}),
+    isUnknown ? null : h("div", {class: "drawer-boxes", id: "drawer-boxes", "data-fit": "contain"}),
     h("p", {class: "live-note", id: "drawer-note"}, "카메라 영상 연결 중"));
-  return h("figure", {class: "drawer-camera"}, h("figcaption", {}, `${level}층 내부 카메라`,
+  return h("figure", {class: "drawer-camera"}, h("figcaption", {}, isUnknown ? "보관함 상공 수직 RGB 카메라" : `${level}층 내부 카메라`,
     h("span", {class: "live", id: "drawer-live", hidden: true}, h("i"), "실시간")), body);
+}
+function outlineSvg(outlineMm, dimsMm) {
+  if (!outlineMm || outlineMm.length < 3) {
+    return h("p", {class: "unk-empty"}, "저장된 외곽선 데이터가 없어요.");
+  }
+  const xs = outlineMm.map(p => p[0]), ys = outlineMm.map(p => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const span = Math.max(maxX - minX, maxY - minY, 20);
+  const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+  const pad = span * 0.22;
+  const size = span + pad * 2;
+  const mapX = x => ((x - (cx - size / 2)) / size) * 200;
+  const mapY = y => 200 - ((y - (cy - size / 2)) / size) * 200;
+  const pts = outlineMm.map(([x, y]) => `${mapX(x).toFixed(1)},${mapY(y).toFixed(1)}`).join(" ");
+  const ns = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  };
+  const root = el("svg", {class: "unk-outline-svg", viewBox: "0 0 200 200", role: "img", "aria-label": "스캔 물품 2D 외곽선"});
+  for (const pos of [40, 100, 160]) {
+    root.append(el("line", {x1: pos, y1: 8, x2: pos, y2: 192, stroke: "rgba(31,53,80,.10)", "stroke-width": pos === 100 ? 1.2 : 0.8}));
+    root.append(el("line", {x1: 8, y1: pos, x2: 192, y2: pos, stroke: "rgba(31,53,80,.10)", "stroke-width": pos === 100 ? 1.2 : 0.8}));
+  }
+  root.append(el("polygon", {points: pts, fill: "rgba(33,94,152,.14)", stroke: "#215E98", "stroke-width": 2.4, "stroke-linejoin": "round"}));
+  const dimsText = dimsMm && dimsMm.length >= 2 ? `${dimsMm[0]} × ${dimsMm[1]} mm` : "";
+  return h("div", {class: "unk-outline-wrap"}, root, dimsText ? h("span", {class: "unk-dim-tag"}, dimsText) : null);
+}
+function drawPointCloud3D(canvas, points) {
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(180, Math.round(rect.width || canvas.clientWidth || 260));
+  const hgt = Math.max(140, Math.round(rect.height || canvas.clientHeight || 190));
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(hgt * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(hgt * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#162630";
+  ctx.fillRect(0, 0, w, hgt);
+  if (!points || !points.length) {
+    ctx.fillStyle = "#9bb3c2";
+    ctx.font = "13px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("저장된 3D 점군이 없어요", w / 2, hgt / 2);
+    return;
+  }
+  let cx = 0, cy = 0, cz = 0, minZ = Infinity, maxZ = -Infinity;
+  for (const p of points) { cx += p[0]; cy += p[1]; cz += p[2]; if (p[2] < minZ) minZ = p[2]; if (p[2] > maxZ) maxZ = p[2]; }
+  cx /= points.length; cy /= points.length; cz /= points.length;
+  let radius = 15;
+  for (const p of points) {
+    const r = Math.hypot(p[0] - cx, p[1] - cy, p[2] - cz);
+    if (r > radius) radius = r;
+  }
+  const {yaw, pitch, zoom} = local.cloudCam;
+  const cyaw = Math.cos(yaw), syaw = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const scale = (Math.min(w, hgt) * 0.42 * zoom) / radius;
+  const project = (x, y, z) => {
+    const dx = x - cx, dy = y - cy, dz = z - cz;
+    const rx = dx * cyaw - dy * syaw;
+    const ry = dx * syaw + dy * cyaw;
+    const rz = dz * cp - ry * sp;
+    const depth = ry * cp + dz * sp;
+    const persp = 1 / (1 - Math.max(-0.45, Math.min(0.45, depth / (radius * 5.2))));
+    return {sx: w / 2 + rx * scale * persp, sy: hgt / 2 - rz * scale * persp, depth};
+  };
+  // Draw subtle XYZ axes
+  const axisLen = radius * 0.72;
+  const origin = project(cx, cy, minZ);
+  for (const [vec, col, lbl] of [[[axisLen, 0, 0], "#f26b6b", "X"], [[0, axisLen, 0], "#5cd68d", "Y"], [[0, 0, axisLen], "#6bb8ff", "Z"]]) {
+    const tip = project(cx + vec[0], cy + vec[1], minZ + vec[2]);
+    ctx.strokeStyle = col; ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.moveTo(origin.sx, origin.sy); ctx.lineTo(tip.sx, tip.sy); ctx.stroke();
+    ctx.fillStyle = col; ctx.font = "11px sans-serif"; ctx.fillText(lbl, tip.sx + 3, tip.sy + 3);
+  }
+  const projected = points.map(p => {
+    const pr = project(p[0], p[1], p[2]);
+    const t = maxZ > minZ ? (p[2] - minZ) / (maxZ - minZ) : 0.5;
+    return {...pr, t};
+  });
+  projected.sort((a, b) => a.depth - b.depth);
+  for (const pt of projected) {
+    const r = Math.round(52 + 80 * pt.t);
+    const g = Math.round(188 + 56 * pt.t);
+    const b = Math.round(210 + 40 * (1 - pt.t));
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillRect(pt.sx - 1.4, pt.sy - 1.4, 2.8, 2.8);
+  }
+}
+function bindCloudCanvas(canvas) {
+  if (!canvas || canvas.dataset.bound) return;
+  canvas.dataset.bound = "1";
+  let dragging = false, lastX = 0, lastY = 0;
+  canvas.addEventListener("pointerdown", e => {
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+    canvas.setPointerCapture?.(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (!dragging) return;
+    local.cloudCam.yaw += (e.clientX - lastX) * 0.012;
+    local.cloudCam.pitch = Math.max(-1.35, Math.min(1.35, local.cloudCam.pitch + (e.clientY - lastY) * 0.012));
+    lastX = e.clientX; lastY = e.clientY;
+    drawPointCloud3D(canvas, local.cloudPoints);
+  });
+  const stop = () => { dragging = false; };
+  canvas.addEventListener("pointerup", stop);
+  canvas.addEventListener("pointercancel", stop);
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    local.cloudCam.zoom = Math.max(0.5, Math.min(2.6, local.cloudCam.zoom * (e.deltaY < 0 ? 1.1 : 0.91)));
+    drawPointCloud3D(canvas, local.cloudPoints);
+  }, {passive: false});
+}
+function unknownBinDetailView(m) {
+  const inv = m.unknown_inventory;
+  const items = inv?.items || [];
+  let selected = items.find(item => item.item_id === local.unknownId) || items[0] || null;
+  local.unknownId = selected ? selected.item_id : null;
+  local.cloudPoints = selected?.cloud_mm || [];
+
+  const meta = h("div", {class: "inventory unknown-meta"},
+    h("div", {class: "unk-head"}, h("h2", {}, "미인증 물체 보관함"),
+      h("span", {class: "unk-count"}, `보관 중 ${inv ? inv.count : 0}개`)),
+    !inv ? h("p", {class: "inventory-empty"}, "보관 기록을 불러오는 중이에요.")
+      : inv.state !== "ok" ? h("p", {class: "inventory-bad"}, "미인증 보관함 기록을 읽지 못했어요.")
+      : items.length ? h("ul", {class: "unk-list"}, ...items.map(it => {
+          const isSel = selected && it.item_id === selected.item_id;
+          const taskTxt = TASK_LABEL[it.task] || it.task || "";
+          const dimTxt = it.dimensions_mm && it.dimensions_mm.length === 3
+            ? `${it.dimensions_mm[0]}×${it.dimensions_mm[1]}×${it.dimensions_mm[2]} mm` : "";
+          return h("li", {},
+            h("button", {type: "button", class: "unk-row" + (isSel ? " sel" : ""), "data-act": "unk-select", "data-v": it.item_id},
+              h("div", {class: "unk-row-top"}, h("b", {}, it.owner_name || it.owner_id),
+                taskTxt ? h("span", {class: "unk-task"}, taskTxt) : null),
+              h("div", {class: "unk-row-sub"}, h("time", {}, it.stored_at_text || it.stored_at),
+                dimTxt ? h("span", {}, dimTxt) : null)));
+        }))
+      : h("p", {class: "inventory-empty"}, "현재 보관 중인 미인증 물체가 없어요."));
+
+  const viz = h("div", {class: "unknown-viz"},
+    h("section", {class: "unk-card"},
+      h("header", {}, h("h3", {}, "물품 외곽선 (XY)"), h("span", {}, selected ? `${(selected.outline_mm || []).length}점` : "")),
+      outlineSvg(selected?.outline_mm, selected?.dimensions_mm)),
+    h("section", {class: "unk-card"},
+      h("header", {}, h("h3", {}, "스캔 3D 점군"), h("span", {}, selected ? `${(selected.cloud_mm || []).length}점 · 드래그 회전` : "")),
+      h("div", {class: "unk-cloud-box"}, h("canvas", {id: "unk-cloud-canvas", class: "unk-cloud-canvas"}))));
+
+  return h("div", {class: "unknown-detail"},
+    h("div", {class: "unknown-top"}, cameraView("unknown"), meta),
+    viz);
 }
 function renderLocker(m) {
   const drawer = m.drawer, level = m.level, active = ["opening", "viewing", "closing"].includes(drawer);
@@ -434,8 +600,10 @@ function renderLocker(m) {
   const stamp = `${drawer}:${level}`;
   if (local.prev !== null && local.prev !== stamp) {
     const [was, wasLevel] = local.prev.split(":");
-    const say = drawer === "viewing" ? `${level}층 열고 내부 확인`
-      : drawer === "idle" && was === "closing" ? `${wasLevel}층 닫음`
+    const lvlName = targetTitle(level);
+    const wasName = targetTitle(wasLevel === "unknown" ? "unknown" : Number(wasLevel));
+    const say = drawer === "viewing" ? (level === "unknown" ? "미인증 보관함 상공 확인" : `${lvlName} 열고 내부 확인`)
+      : drawer === "idle" && was === "closing" ? (wasLevel === "unknown" ? "미인증 보관함 확인 종료" : `${wasName} 닫음`)
       : drawer === "fault" ? "점검 필요: 서랍·로봇 상태 확인" : null;
     if (say) local.log.unshift({t: hm(new Date()), text: say});
     if (drawer === "idle" && was === "closing") local.closed = true;
@@ -443,46 +611,72 @@ function renderLocker(m) {
   local.prev = stamp;
   const floor = local.floor;
   const lstep = active ? 2 : local.closed ? 3 : floor ? 1 : 0;
-  steps(["층 선택", "열고 내부 확인", "닫기"], lstep);
+  steps(["보관함 선택", "열고 내부 확인", "확인 종료"], lstep);
 
-  const structure = [drawer, level, floor, online, local.closed, m.phase];
+  const structure = [drawer, level, floor, online, local.closed, m.phase, m.unknown_count, local.unknownId];
   const inv = m.inventory;
-  if (!same("locker", [structure, inv, local.log])) {
-    const bays = [2, 1].map(f => {
+  const unkInv = m.unknown_inventory;
+  if (!same("locker", [structure, inv, unkInv, local.log])) {
+    const bays = [2, 1, "unknown"].map(f => {
+      const isUnknown = f === "unknown";
       if (drawer === "viewing" && level === f) {
-        return h("div", {class: "bay sel open"}, h("div", {class: "plate"}, h("b", {}, f + "층"), h("span", {}, "열림")),
-          h("div", {class: "slots"}, h("div", {class: "drawer-detail"}, cameraView(f), inventoryView(m, f))));
+        return h("div", {class: "bay sel open" + (isUnknown ? " unk-open" : "")},
+          h("div", {class: "plate"}, h("b", {}, isUnknown ? "미인증" : f + "층"), h("span", {}, isUnknown ? "확인 중" : "열림")),
+          h("div", {class: "slots"}, isUnknown ? unknownBinDetailView(m) : h("div", {class: "drawer-detail"}, cameraView(f), inventoryView(m, f))));
       }
       const moving = active && level === f;
-      const status = moving ? (drawer === "opening" ? "여는 중" : "닫는 중") : "닫힘";
-      return h("button", {type: "button", class: "bay" + (floor === f ? " sel" : "") + (moving ? " moving" : ""), "data-act": "floor", "data-v": f,
-        disabled: !idle || null, "aria-label": `${f}층 보관함 ${status}`},
-        h("div", {class: "plate"}, h("b", {}, f + "층"), h("span", {}, status)), h("div", {class: "slots"}),
+      const status = isUnknown
+        ? (moving ? (drawer === "opening" ? "이동 중" : "복귀 중") : `${m.unknown_count ?? 0}개 보관`)
+        : (moving ? (drawer === "opening" ? "여는 중" : "닫는 중") : "닫힘");
+      return h("button", {type: "button", class: "bay" + (floor === f ? " sel" : "") + (moving ? " moving" : "") + (isUnknown ? " unk-bay" : ""), "data-act": "floor", "data-v": String(f),
+        disabled: !idle || null, "aria-label": `${targetTitle(f)} ${status}`},
+        h("div", {class: "plate"}, h("b", {}, isUnknown ? "미인증" : f + "층"), h("span", {}, status)), h("div", {class: "slots"}),
         h("div", {class: "shutter", "aria-hidden": "true"}, ...[20, 36, 64, 80].map(top => h("i", {class: "rib", style: `top:${top}%`})),
-          h("span", {class: "st"}, ic(moving ? "unlock" : "lock"), moving ? `${f}층 서랍을 ${status}…` : "닫힘"),
-          h("small", {}, moving ? "잠시 기다려 주세요" : `${f}층 서랍이 닫혀 있습니다`), h("i", {class: "grip"})));
+          h("span", {class: "st"}, ic(isUnknown ? "cam" : moving ? "unlock" : "lock"),
+            isUnknown ? (moving ? `미인증 보관함 상공으로 ${status}…` : `미인증 물체 보관함 · ${m.unknown_count ?? 0}개`)
+              : (moving ? `${f}층 서랍을 ${status}…` : "닫힘")),
+          h("small", {}, moving ? "잠시 기다려 주세요" : isUnknown ? "상공 수직 RGB 카메라와 3D 점군·외곽선을 확인합니다" : `${f}층 서랍이 닫혀 있습니다`),
+          h("i", {class: "grip"})));
     });
     $("cab").replaceChildren(...bays);
     frames.drawer = null;  // the picture element was rebuilt
 
-    const floorBtn = n => h("button", {type: "button", class: "btn" + (active && level === n ? " isopen" : ""), "data-act": "floor", "data-v": n,
-      "aria-pressed": String(floor === n), disabled: !idle || null}, h("b", {}, n + "층"), h("small", {}, active && level === n ? (drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림") : "닫힘"));
+    const floorBtn = n => {
+      const isUnknown = n === "unknown";
+      const sub = active && level === n
+        ? (isUnknown ? (drawer === "opening" ? "이동 중" : drawer === "closing" ? "복귀 중" : "확인 중")
+          : (drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림"))
+        : (isUnknown ? `${m.unknown_count ?? 0}개` : "닫힘");
+      return h("button", {type: "button", class: "btn" + (active && level === n ? " isopen" : ""), "data-act": "floor", "data-v": String(n),
+        "aria-pressed": String(floor === n), disabled: !idle || null}, h("b", {}, isUnknown ? "미인증" : n + "층"), h("small", {}, sub));
+    };
     const reason = drawerReason(m);
-    const openNote = reason ? reason : drawer === "opening" ? `로봇이 ${level}층 서랍을 여는 중이에요.`
-      : drawer === "viewing" ? `${level}층 내부 영상과 보관 기록을 확인하세요.` : floor ? `${floor}층을 열어 내부를 확인하세요.` : "확인할 층을 선택하세요.";
-    const closeNote = drawer === "closing" ? `로봇이 ${level}층 서랍을 닫는 중이에요.` : local.closed ? "서랍을 닫았고 대기 자세로 돌아갔어요" : "내부를 확인한 뒤 닫아 주세요";
+    const isUnknownSel = (active ? level : floor) === "unknown";
+    const openNote = reason ? reason
+      : drawer === "opening" ? (level === "unknown" ? "로봇 카메라가 미인증 보관함 상공으로 이동 중이에요." : `로봇이 ${level}층 서랍을 여는 중이에요.`)
+      : drawer === "viewing" ? (level === "unknown" ? "보관함 수직 RGB 영상과 물품 외곽선·3D 점군을 확인하세요." : `${level}층 내부 영상과 보관 기록을 확인하세요.`)
+      : floor ? (floor === "unknown" ? "보관함 상공 수직 카메라로 미인증 물체를 확인하세요." : `${floor}층을 열어 내부를 확인하세요.`) : "확인할 보관함을 선택하세요.";
+    const closeNote = drawer === "closing" ? (level === "unknown" ? "대기 자세로 돌아가는 중이에요." : `로봇이 ${level}층 서랍을 닫는 중이에요.`)
+      : local.closed ? "확인을 마치고 대기 자세로 돌아갔어요" : "확인을 마친 뒤 종료해 주세요";
     $("lp").replaceChildren(h("h1", {}, "보관함 점검"), h("div", {class: "steps3"},
-      h("div", {class: "st3 " + (lstep === 0 ? "on" : "done")}, h("h2", {}, h("span", {class: "n"}, lstep > 0 ? ic("check") : "1"), "층 선택"), h("div", {class: "fl2"}, floorBtn(1), floorBtn(2))),
-      h("div", {class: "st3 " + (lstep === 1 ? "on" : lstep > 1 ? "done" : "")}, h("h2", {}, h("span", {class: "n"}, lstep > 1 ? ic("check") : "2"), "열고 내부 확인"),
-        h("button", {type: "button", class: "btn" + (idle && floor && lstep < 2 ? " primary" : ""), "data-act": "open", disabled: !(idle && floor) || null}, ic("unlock"), floor ? floor + "층 열기" : "열기"),
+      h("div", {class: "st3 " + (lstep === 0 ? "on" : "done")}, h("h2", {}, h("span", {class: "n"}, lstep > 0 ? ic("check") : "1"), "보관함 선택"), h("div", {class: "fl3"}, floorBtn(1), floorBtn(2), floorBtn("unknown"))),
+      h("div", {class: "st3 " + (lstep === 1 ? "on" : lstep > 1 ? "done" : "")}, h("h2", {}, h("span", {class: "n"}, lstep > 1 ? ic("check") : "2"), isUnknownSel ? "상공 카메라 확인" : "열고 내부 확인"),
+        h("button", {type: "button", class: "btn" + (idle && floor && lstep < 2 ? " primary" : ""), "data-act": "open", disabled: !(idle && floor) || null},
+          ic(isUnknownSel ? "cam" : "unlock"), floor ? (floor === "unknown" ? "미인증 보관함 보기" : floor + "층 열기") : "열기"),
         h("p", {class: "note" + (reason ? " bad" : ""), "aria-live": "polite"}, openNote)),
-      h("div", {class: "st3 " + (lstep === 2 ? "on" : lstep > 2 ? "done" : "")}, h("h2", {}, h("span", {class: "n"}, lstep > 2 ? ic("check") : "3"), "확인 완료 · 닫기"),
-        h("button", {type: "button", class: "btn" + (drawer === "viewing" ? " primary" : ""), "data-act": "close", disabled: !(online && drawer === "viewing") || null}, ic("lock"), active ? level + "층 닫기" : "닫기"),
+      h("div", {class: "st3 " + (lstep === 2 ? "on" : lstep > 2 ? "done" : "")}, h("h2", {}, h("span", {class: "n"}, lstep > 2 ? ic("check") : "3"), "확인 완료 · 복귀"),
+        h("button", {type: "button", class: "btn" + (drawer === "viewing" ? " primary" : ""), "data-act": "close", disabled: !(online && drawer === "viewing") || null},
+          ic("lock"), active ? (level === "unknown" ? "확인 종료 · 복귀" : level + "층 닫기") : "닫기"),
         h("p", {class: "note"}, closeNote))),
       h("ul", {class: "lock-log", "aria-label": "보관함 기록"}, ...local.log.slice(0, 3).map(r => h("li", {}, h("time", {}, r.t), r.text))));
+
+    const canvas = $("unk-cloud-canvas");
+    if (canvas) {
+      bindCloudCanvas(canvas);
+      requestAnimationFrame(() => drawPointCloud3D(canvas, local.cloudPoints));
+    }
   }
   const viewing = drawer === "viewing" && m.camera;
-  // showFrame("drawer", viewing ? String(m.frame) : null, "/api/frame?admin=1&frame=" + m.frame, "drawer-video", null, [], ok => {
   showFrame("drawer", viewing ? String(m.frame) : null, "/api/frame?admin=1&frame=" + m.frame, "drawer-video",
     $("drawer-boxes") ? "drawer-boxes" : null, m.boxes || [], ok => {
     const note = $("drawer-note"), live = $("drawer-live");
@@ -495,7 +689,7 @@ async function drawerAction(action, level) {
   local.note = "";
   try {
     const response = await fetch("/api/drawer", {method: "POST", body: JSON.stringify({level, action})});
-    if (!response.ok) local.log.unshift({t: hm(new Date()), text: response.status === 409 ? "지금은 서랍을 조작할 수 없어요" : "요청이 거절됐어요"});
+    if (!response.ok) local.log.unshift({t: hm(new Date()), text: response.status === 409 ? "지금은 보관함을 조작할 수 없어요" : "요청이 거절됐어요"});
   } catch {
     local.log.unshift({t: hm(new Date()), text: "실행 노트북과의 연결을 확인해 주세요"});
   }
@@ -506,8 +700,12 @@ document.addEventListener("click", event => {
   const control = event.target.closest("[data-act]");
   if (!control || control.disabled || !model) return;
   const {act, v} = control.dataset;
-  if (act === "floor" && ["idle"].includes(model.drawer)) { local.floor = Number(v); local.closed = false; sigs.locker = null; render(); }
-  else if (act === "open" && local.floor) drawerAction("open", local.floor);
+  if (act === "floor" && ["idle"].includes(model.drawer)) {
+    local.floor = v === "unknown" ? "unknown" : Number(v);
+    local.closed = false; sigs.locker = null; render();
+  } else if (act === "unk-select") {
+    local.unknownId = v; sigs.locker = null; render();
+  } else if (act === "open" && local.floor) drawerAction("open", local.floor);
   else if (act === "close" && model.level) drawerAction("close", model.level);
 });
 for (const button of document.querySelectorAll("[data-go]")) button.onclick = () => { if (location.pathname !== button.dataset.go) location.href = button.dataset.go; };

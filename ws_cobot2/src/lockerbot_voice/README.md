@@ -191,3 +191,7 @@ ros2 topic echo /dialogue_node/status
 6. **질문을 누가 말할지:** `dialogue_node`는 `TabletState(speak=true)`만 읽어 줍니다. `DialogueContext.prompt`도 읽게 하려면 `speak_questions: true`로 바꾸세요. 둘 다 켜면 같은 질문을 두 번 말합니다.
 7. **세션 종료:** 취소·무응답으로 대화가 끝나도 이를 알리는 서비스가 없습니다. `dialogue_node`는 호출어 대기로 돌아가고, 세션은 `task_manager_node`의 만료 시간에 맡깁니다.
 8. **태블릿 마이크:** `/lockerbot/audio`(AudioChunk) 입력은 아직 구현하지 않았습니다. 지금은 PC 로컬 마이크만 씁니다.
+
+## 최종 모델과 통합 확인
+
+기본 선택은 Contextual Whisper-1 + `rules+j`입니다. 평가 결과, 격리된 ROS 환경에서의 실행 방법과 실기 인수 항목은 [FINAL-TEST-01](evaluation/FINAL_TEST_01.md)을 참고하세요.

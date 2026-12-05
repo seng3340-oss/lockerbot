@@ -9,7 +9,7 @@ const CAMERA_PHASES = ["waking", "face", "intent", "card", "consent", "card_pose
 const BOX_PHASES = ["face", "card", "card_retry"];
 const ROBOT = {starting: "준비 중", idle: "호출 대기", waking: "얼굴 확인", face: "얼굴 확인", intent: "용건 확인", card: "출입증 확인",
   consent: "출입증 확인", card_pose: "출입증 확인", card_retry: "출입증 재탐지", working: "작업 중", done: "작업 완료", unsupported: "호출 대기", error: "점검 필요"};
-const DRAWER = {idle: "대기", unavailable: "사용 중", opening: "여는 중", viewing: "내부 확인 중", closing: "닫는 중", fault: "점검 필요"};
+const DRAWER = {idle: "대기", unavailable: "사용 중", opening: "여는 중", viewing: "내부 확인 중", inspecting: "물품 살펴보기 중", closing: "닫는 중", fault: "점검 필요"};
 // const TASK_LABEL = {CHECK_IN: "출근", RETURN: "복귀"};
 const TASK_LABEL = {CHECK_IN: "출근", RETURN: "복귀", GO_OUT: "외출", CHECK_OUT: "퇴근"};
 
@@ -131,14 +131,14 @@ function renderHeader(m) {
   if (!online) chips.push(h("span", {class: "chip off"}, "연결 끊김"));
   chips.push(h("span", {class: "chip"}, ic("robot"), "로키 " + (ROBOT[phase] || phase)));
   const drawer = m.drawer;
-  if (m.level && ["opening", "viewing", "closing"].includes(drawer)) {
+  if (m.level && ["opening", "viewing", "closing", "inspecting"].includes(drawer)) {
     const label = m.level === "unknown"
-      ? (drawer === "opening" ? "미인증 보관함 이동 중" : drawer === "closing" ? "복귀 중" : "미인증 보관함 확인 중")
+      ? (drawer === "inspecting" ? "미인증 물품 살펴보기 중" : drawer === "opening" ? "미인증 보관함 이동 중" : drawer === "closing" ? "복귀 중" : "미인증 보관함 확인 중")
       : `보관함 ${m.level}층 ${drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림"}`;
     chips.push(h("span", {class: "chip warn"}, ic("unlock"), label));
   }
   if (!same("stat", chips.map(c => c.textContent))) $("stat").replaceChildren(...chips);
-  $("warnDot").classList.toggle("on", Boolean(m.level) && ["opening", "viewing", "closing"].includes(drawer));
+  $("warnDot").classList.toggle("on", Boolean(m.level) && ["opening", "viewing", "closing", "inspecting"].includes(drawer));
 }
 
 /* ---------------- wait ---------------- */
@@ -182,7 +182,7 @@ function renderWait(m) {
 
 /* ---------------- camera ---------------- */
 // const frames = {tablet: null, drawer: null};
-const frames = {tablet: null, drawer: null, task: null};
+const frames = {tablet: null, drawer: null, task: null, inspect: null, hand: null};
 function coverBoxes(img, host, boxes) {
   const cw = host.clientWidth, ch = host.clientHeight, nw = img.naturalWidth, nh = img.naturalHeight;
   // const scale = Math.max(cw / nw, ch / nh), width = nw * scale, height = nh * scale;
@@ -577,7 +577,11 @@ function unknownBinDetailView(m) {
               h("div", {class: "unk-row-sub"}, h("time", {}, it.stored_at_text || it.stored_at),
                 dimTxt ? h("span", {}, dimTxt) : null)));
         }))
-      : h("p", {class: "inventory-empty"}, "현재 보관 중인 미인증 물체가 없어요."));
+      : h("p", {class: "inventory-empty"}, "현재 보관 중인 미인증 물체가 없어요."),
+    selected ? h("div", {class: "unk-actions"},
+      h("button", {type: "button", class: "btn sm primary", "data-act": "unk-inspect", "data-v": selected.item_id,
+        disabled: (!selected.has_grasp_plan || m.drawer !== "viewing") || null},
+        ic("cam"), "선택 물품 살펴보기")) : null);
 
   const viz = h("div", {class: "unknown-viz"},
     h("section", {class: "unk-card"},
@@ -591,8 +595,55 @@ function unknownBinDetailView(m) {
     h("div", {class: "unknown-top"}, cameraView("unknown"), meta),
     viz);
 }
+function unknownInspectView(m) {
+  const ins = m.inspect || {};
+  return h("div", {class: "inspect-detail"},
+    h("figure", {class: "drawer-camera inspect-main"},
+      h("figcaption", {}, "바닥 검사 카메라 (실시간 살펴보기)",
+        h("span", {class: "live", id: "inspect-live", hidden: true}, h("i"), "실시간")),
+      h("div", {class: "drawer-preview"},
+        h("img", {class: "live-img", id: "inspect-video", alt: "바닥 검사 카메라 영상", hidden: true}),
+        h("p", {class: "live-note", id: "inspect-note"}, "검사 카메라 영상을 기다리는 중"))),
+    h("div", {class: "inspect-side"},
+      h("figure", {class: "drawer-camera inspect-hand"},
+        h("figcaption", {}, "노트북 웹캠 · 손 관절 추적",
+          h("span", {class: "ins-pill", id: "ins-clutch"}, "핀치 OFF")),
+        h("div", {class: "drawer-preview"},
+          h("img", {class: "live-img", id: "hand-video", alt: "손 관절 추적 영상", hidden: true}),
+          h("p", {class: "live-note", id: "hand-note"}, "웹캠 손 관절 추적 대기 중"))),
+      h("div", {class: "inspect-hud"},
+        h("div", {class: "ins-yrp", id: "ins-yrp"},
+          h("span", {}, "Yaw 0.0°"), h("span", {}, "Roll 0.0°"), h("span", {}, "Pitch 0.0°")),
+        h("p", {class: "ins-msg", id: "ins-msg"}, ins.message || "엄지-검지를 오므린 상태로 회전하면 로봇이 따라 움직입니다."),
+        h("div", {class: "ins-btns"},
+          h("button", {type: "button", class: "btn sm", "data-act": "unk-reset"}, "자세 초기화"),
+          h("button", {type: "button", class: "btn sm primary", "data-act": "unk-finish"}, ic("lock"), "확인 완료 · 복귀")))));
+}
+function updateInspectHud(m) {
+  const ins = m.inspect;
+  if (!ins) return;
+  const pill = $("ins-clutch");
+  if (pill) {
+    pill.textContent = ins.engaged ? "핀치 ON · 조작 중" : ins.hand_detected ? "핀치 OFF · 정지" : "손 미검출";
+    pill.className = "ins-pill" + (ins.engaged ? " on" : "") + (ins.limit_hit ? " warn" : "");
+  }
+  const yrpEl = $("ins-yrp");
+  if (yrpEl && Array.isArray(ins.yrp_deg) && ins.yrp_deg.length === 3) {
+    const [y, r, p] = ins.yrp_deg;
+    yrpEl.replaceChildren(
+      h("span", {}, `Yaw ${Number(y).toFixed(1)}°`),
+      h("span", {}, `Roll ${Number(r).toFixed(1)}°`),
+      h("span", {}, `Pitch ${Number(p).toFixed(1)}°`),
+    );
+  }
+  const msgEl = $("ins-msg");
+  if (msgEl) {
+    msgEl.textContent = ins.message || "";
+    msgEl.className = "ins-msg" + (ins.limit_hit ? " warn" : "");
+  }
+}
 function renderLocker(m) {
-  const drawer = m.drawer, level = m.level, active = ["opening", "viewing", "closing"].includes(drawer);
+  const drawer = m.drawer, level = m.level, active = ["opening", "viewing", "closing", "inspecting"].includes(drawer);
   const idle = online && drawer === "idle";
   if (active) { local.floor = level; local.closed = false; }
   if (drawer === "unavailable" || drawer === "fault") { local.floor = null; local.closed = false; }  // robot busy: start over
@@ -602,23 +653,29 @@ function renderLocker(m) {
     const [was, wasLevel] = local.prev.split(":");
     const lvlName = targetTitle(level);
     const wasName = targetTitle(wasLevel === "unknown" ? "unknown" : Number(wasLevel));
-    const say = drawer === "viewing" ? (level === "unknown" ? "미인증 보관함 상공 확인" : `${lvlName} 열고 내부 확인`)
-      : drawer === "idle" && was === "closing" ? (wasLevel === "unknown" ? "미인증 보관함 확인 종료" : `${wasName} 닫음`)
+    const say = drawer === "inspecting" ? "미인증 물품 살펴보기 시작"
+      : drawer === "viewing" ? (level === "unknown" ? "미인증 보관함 상공 확인" : `${lvlName} 열고 내부 확인`)
+      : drawer === "idle" && (was === "closing" || was === "inspecting") ? (wasLevel === "unknown" ? "미인증 보관함 복귀 완료" : `${wasName} 닫음`)
       : drawer === "fault" ? "점검 필요: 서랍·로봇 상태 확인" : null;
     if (say) local.log.unshift({t: hm(new Date()), text: say});
-    if (drawer === "idle" && was === "closing") local.closed = true;
+    if (drawer === "idle" && (was === "closing" || was === "inspecting")) local.closed = true;
   }
   local.prev = stamp;
   const floor = local.floor;
   const lstep = active ? 2 : local.closed ? 3 : floor ? 1 : 0;
   steps(["보관함 선택", "열고 내부 확인", "확인 종료"], lstep);
 
-  const structure = [drawer, level, floor, online, local.closed, m.phase, m.unknown_count, local.unknownId];
+  const structure = [drawer, level, floor, online, local.closed, m.phase, m.unknown_count, local.unknownId, m.inspect?.item_id];
   const inv = m.inventory;
   const unkInv = m.unknown_inventory;
   if (!same("locker", [structure, inv, unkInv, local.log])) {
     const bays = [2, 1, "unknown"].map(f => {
       const isUnknown = f === "unknown";
+      if (isUnknown && drawer === "inspecting") {
+        return h("div", {class: "bay sel open unk-open"},
+          h("div", {class: "plate"}, h("b", {}, "미인증"), h("span", {}, "살펴보기")),
+          h("div", {class: "slots"}, unknownInspectView(m)));
+      }
       if (drawer === "viewing" && level === f) {
         return h("div", {class: "bay sel open" + (isUnknown ? " unk-open" : "")},
           h("div", {class: "plate"}, h("b", {}, isUnknown ? "미인증" : f + "층"), h("span", {}, isUnknown ? "확인 중" : "열림")),
@@ -640,11 +697,13 @@ function renderLocker(m) {
     });
     $("cab").replaceChildren(...bays);
     frames.drawer = null;  // the picture element was rebuilt
+    frames.inspect = null;
+    frames.hand = null;
 
     const floorBtn = n => {
       const isUnknown = n === "unknown";
       const sub = active && level === n
-        ? (isUnknown ? (drawer === "opening" ? "이동 중" : drawer === "closing" ? "복귀 중" : "확인 중")
+        ? (isUnknown ? (drawer === "inspecting" ? "살펴보기" : drawer === "opening" ? "이동 중" : drawer === "closing" ? "복귀 중" : "확인 중")
           : (drawer === "opening" ? "여는 중" : drawer === "closing" ? "닫는 중" : "열림"))
         : (isUnknown ? `${m.unknown_count ?? 0}개` : "닫힘");
       return h("button", {type: "button", class: "btn" + (active && level === n ? " isopen" : ""), "data-act": "floor", "data-v": String(n),
@@ -653,10 +712,12 @@ function renderLocker(m) {
     const reason = drawerReason(m);
     const isUnknownSel = (active ? level : floor) === "unknown";
     const openNote = reason ? reason
+      : drawer === "inspecting" ? "엄지-검지를 오므려 회전, 벌리면 정지합니다."
       : drawer === "opening" ? (level === "unknown" ? "로봇 카메라가 미인증 보관함 상공으로 이동 중이에요." : `로봇이 ${level}층 서랍을 여는 중이에요.`)
       : drawer === "viewing" ? (level === "unknown" ? "보관함 수직 RGB 영상과 물품 외곽선·3D 점군을 확인하세요." : `${level}층 내부 영상과 보관 기록을 확인하세요.`)
       : floor ? (floor === "unknown" ? "보관함 상공 수직 카메라로 미인증 물체를 확인하세요." : `${floor}층을 열어 내부를 확인하세요.`) : "확인할 보관함을 선택하세요.";
     const closeNote = drawer === "closing" ? (level === "unknown" ? "대기 자세로 돌아가는 중이에요." : `로봇이 ${level}층 서랍을 닫는 중이에요.`)
+      : drawer === "inspecting" ? "확인 완료 시 물체를 보관함에 돌려놓고 복귀해요."
       : local.closed ? "확인을 마치고 대기 자세로 돌아갔어요" : "확인을 마친 뒤 종료해 주세요";
     $("lp").replaceChildren(h("h1", {}, "보관함 점검"), h("div", {class: "steps3"},
       h("div", {class: "st3 " + (lstep === 0 ? "on" : "done")}, h("h2", {}, h("span", {class: "n"}, lstep > 0 ? ic("check") : "1"), "보관함 선택"), h("div", {class: "fl3"}, floorBtn(1), floorBtn(2), floorBtn("unknown"))),
@@ -665,8 +726,10 @@ function renderLocker(m) {
           ic(isUnknownSel ? "cam" : "unlock"), floor ? (floor === "unknown" ? "미인증 보관함 보기" : floor + "층 열기") : "열기"),
         h("p", {class: "note" + (reason ? " bad" : ""), "aria-live": "polite"}, openNote)),
       h("div", {class: "st3 " + (lstep === 2 ? "on" : lstep > 2 ? "done" : "")}, h("h2", {}, h("span", {class: "n"}, lstep > 2 ? ic("check") : "3"), "확인 완료 · 복귀"),
-        h("button", {type: "button", class: "btn" + (drawer === "viewing" ? " primary" : ""), "data-act": "close", disabled: !(online && drawer === "viewing") || null},
-          ic("lock"), active ? (level === "unknown" ? "확인 종료 · 복귀" : level + "층 닫기") : "닫기"),
+        h("button", {type: "button", class: "btn" + ((drawer === "viewing" || drawer === "inspecting") ? " primary" : ""),
+          "data-act": drawer === "inspecting" ? "unk-finish" : "close",
+          disabled: !(online && (drawer === "viewing" || drawer === "inspecting")) || null},
+          ic("lock"), active ? (drawer === "inspecting" ? "살펴보기 종료 · 복귀" : level === "unknown" ? "확인 종료 · 복귀" : level + "층 닫기") : "닫기"),
         h("p", {class: "note"}, closeNote))),
       h("ul", {class: "lock-log", "aria-label": "보관함 기록"}, ...local.log.slice(0, 3).map(r => h("li", {}, h("time", {}, r.t), r.text))));
 
@@ -683,8 +746,33 @@ function renderLocker(m) {
     if (note) note.hidden = ok;
     if (live) live.hidden = !ok;
   });
+  if (drawer === "inspecting") {
+    updateInspectHud(m);
+    const ikey = m.inspect_frame ? String(m.inspect_frame) : null;
+    showFrame("inspect", ikey, "/api/inspect-frame?kind=inspect&frame=" + m.inspect_frame, "inspect-video", null, [], ok => {
+      const note = $("inspect-note"), live = $("inspect-live");
+      if (note) note.hidden = ok;
+      if (live) live.hidden = !ok;
+    });
+    const hkey = m.hand_frame ? String(m.hand_frame) : null;
+    showFrame("hand", hkey, "/api/inspect-frame?kind=hand&frame=" + m.hand_frame, "hand-video", null, [], ok => {
+      const note = $("hand-note");
+      if (note) note.hidden = ok;
+    });
+  }
 }
 
+async function inspectAction(action, item_id = null) {
+  try {
+    const body = item_id ? {action, item_id} : {action};
+    const response = await fetch("/api/unknown/inspect", {method: "POST", body: JSON.stringify(body)});
+    if (!response.ok) local.log.unshift({t: hm(new Date()), text: response.status === 409 ? "지금은 살펴보기를 실행할 수 없어요" : "요청이 거절됐어요"});
+  } catch {
+    local.log.unshift({t: hm(new Date()), text: "실행 노트북과의 연결을 확인해 주세요"});
+  }
+  sigs.locker = null;
+  await poll();
+}
 async function drawerAction(action, level) {
   local.note = "";
   try {
@@ -705,7 +793,10 @@ document.addEventListener("click", event => {
     local.closed = false; sigs.locker = null; render();
   } else if (act === "unk-select") {
     local.unknownId = v; sigs.locker = null; render();
-  } else if (act === "open" && local.floor) drawerAction("open", local.floor);
+  } else if (act === "unk-inspect" && v) inspectAction("start", v);
+  else if (act === "unk-reset") inspectAction("reset");
+  else if (act === "unk-finish") inspectAction("finish");
+  else if (act === "open" && local.floor) drawerAction("open", local.floor);
   else if (act === "close" && model.level) drawerAction("close", model.level);
 });
 for (const button of document.querySelectorAll("[data-go]")) button.onclick = () => { if (location.pathname !== button.dataset.go) location.href = button.dataset.go; };

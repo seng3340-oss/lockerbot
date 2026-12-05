@@ -191,3 +191,24 @@ class UnknownBinStore:
                 entry["crop_jpeg"] = item.get("crop_jpeg")
             out.append(entry)
         return out
+
+    def get_item(self, item_id):
+        """Return the full stored record (including grasp_plan) for ``item_id``, or None."""
+        data = self.load()
+        for item in data["items"]:
+            if item.get("item_id") == item_id:
+                return dict(item)
+        return None
+
+    def set_status(self, item_id, status):
+        """Update item status (e.g. STORED <-> INSPECTING) atomically."""
+        data = self.load()
+        updated = None
+        for item in data["items"]:
+            if item.get("item_id") == item_id:
+                item["status"] = str(status)
+                updated = dict(item)
+                break
+        if updated is not None:
+            self.save(data)
+        return updated

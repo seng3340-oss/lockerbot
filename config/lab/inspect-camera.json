@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "description": "Floor-mounted inspection camera placed between the drawer cabinet and unknown-object bin plate, near the -Y edge looking along +Y +Z. Set 'device' once the USB camera is plugged in (index, /dev/videoN, or partial V4L2 device name), or override with --inspect-camera.",
+  "device": null,
+  "hand_camera": 0,
+  "camera_position_base_m": [0.22, -0.585, 0.005],
+  "camera_look_dir_base": [0.0, 0.80, 0.60],
+  "presentation_distance_m": 0.32,
+  "camera_box_center_m": [0.22, -0.585, -0.005],
+  "camera_box_size_m": [0.09, 0.07, 0.06],
+  "teleop": {
+    "pinch_engage_ratio": 0.35,
+    "pinch_release_ratio": 0.48,
+    "pinch_debounce_s": 0.12,
+    "hand_loss_timeout_s": 0.25,
+    "deadzone_deg": 2.0,
+    "gain": 0.85,
+    "filter_alpha": 0.35,
+    "max_yaw_deg": 110.0,
+    "max_pitch_deg": 55.0,
+    "max_roll_deg": 55.0,
+    "max_step_deg": 4.0,
+    "max_ang_speed_deg_s": 22.0,
+    "max_lin_speed_mm_s": 45.0,
+    "rate_hz": 18.0
+  }
+}

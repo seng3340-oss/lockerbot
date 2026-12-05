@@ -318,7 +318,7 @@ def compute_place_poses(pick_T_tcp, object_xy, floor_plane, zone, *,
     return as_pose(T_above), as_pose(T_place)
 
 
-def build_scan_world(workcell, *, drawer_table_top_z=DRAWER_TABLE_SAFE_TOP_Z):
+def build_scan_world(workcell, *, drawer_table_top_z=DRAWER_TABLE_SAFE_TOP_Z, include_inspect_camera=True):
     """Build collision world for on-site scanning with a raised drawer-table safety top."""
     boxes = {name: (center.copy(), size.copy()) for name, (center, size, _) in workcell.boxes().items()}
     if "locker_support" in boxes and drawer_table_top_z is not None:
@@ -332,6 +332,17 @@ def build_scan_world(workcell, *, drawer_table_top_z=DRAWER_TABLE_SAFE_TOP_Z):
         center[2] = (bottom_z + top_z) / 2.
         size[2] = top_z - bottom_z
         boxes["locker_support"] = (center, size)
+    if include_inspect_camera:
+        inspect_cfg = lab.LAB_CONFIG / "inspect-camera.json"
+        if inspect_cfg.is_file():
+            try:
+                raw = json.loads(inspect_cfg.read_text(encoding="utf-8"))
+                c_box = raw.get("camera_box_center_m")
+                s_box = raw.get("camera_box_size_m")
+                if c_box is not None and s_box is not None:
+                    boxes["inspect_camera"] = (np.asarray(c_box, float), np.asarray(s_box, float))
+            except (OSError, ValueError, TypeError):
+                pass
     return collision.MeshWorld(meshes=workcell.zone_meshes(), boxes=boxes)
 
 

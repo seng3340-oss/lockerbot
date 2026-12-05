@@ -2203,17 +2203,41 @@ def record_store(storage, user_id, label, kind, location):
                                expected_updated_at=rows[item_id]["updated_at"])
 
 
-def inspect_drawer(panel, motion, args, restore_waiting, level, action):
+def inspect_drawer(panel, motion, args, restore_waiting, level, action, item_id=None):
     from track_card_v4 import stop_if_needed
 
     try:
         if level == "unknown":
-            if action == "open":
-                from scripts.lab_unknown_scan import compute_unknown_bin_camera_view
-                from track_card import load_calibration
+            if action == "inspect":
+                from scripts.lab_hand_teleop import InspectCameraConfig
+                from scripts.lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
+                from scripts.lab_unknown_inspect import UnknownInspectController
 
                 calibration = getattr(motion, "card_calibration", None)
                 if calibration is None:
+                    configure_imports()
+                    from track_card import load_calibration
+
+                    calibration = load_calibration(args.calibration)
+                cfg = InspectCameraConfig.load(
+                    getattr(args, "inspect_config", None),
+                    device_override=getattr(args, "inspect_camera", None),
+                    hand_camera_override=getattr(args, "hand_camera", None),
+                )
+                store = UnknownBinStore(unknown_bin_store_path(getattr(args, "db", None)))
+                controller = UnknownInspectController(
+                    motion.robot, calibration, cfg, store, panel, restore_waiting=restore_waiting,
+                )
+                controller.run(item_id)
+                return
+            if action == "open":
+                from scripts.lab_unknown_scan import compute_unknown_bin_camera_view
+
+                calibration = getattr(motion, "card_calibration", None)
+                if calibration is None:
+                    configure_imports()
+                    from track_card import load_calibration
+
                     calibration = load_calibration(args.calibration)
                 _, goal_joints = compute_unknown_bin_camera_view(motion.robot, calibration)
                 motion.joint("미인증 물체 보관함 상공 카메라 관측 자세", goal_joints)
@@ -2294,8 +2318,8 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
             prepare_handover(robot, poses, opening=str(RG2_IDLE_OPENING))
             robot.require_path_start(poses["waiting"])
 
-        def inspect(level, action):
-            inspect_drawer(panel, motion, args, restore_waiting, level, action)
+        def inspect(*command):
+            inspect_drawer(panel, motion, args, restore_waiting, *command)
 
         user = wait_for_registered_face(robot, vision, dialog, poses, args, inspect)
     else:
@@ -2653,6 +2677,12 @@ def main():
                         help="직접교시로 저장한 미확인 물체 보관함 파일")
     parser.add_argument("--no-unknown-scan", action="store_true",
                         help="출근·복귀 시 기존 물품 보관 후 미확인 물체 3D 스캔·별도 보관을 실행하지 않음")
+    parser.add_argument("--inspect-config", type=Path, default=LAB_CONFIG / "inspect-camera.json",
+                        help="바닥 검사 카메라 및 손 제스처 살펴보기 설정 파일")
+    parser.add_argument("--inspect-camera", default=None, metavar="DEVICE",
+                        help="미인증 물체 살펴보기용 바닥 USB 카메라(번호, /dev/videoN, 또는 V4L2 장치 이름 일부)")
+    parser.add_argument("--hand-camera", default=None, metavar="DEVICE",
+                        help="관리자 손 관절 추적용 노트북 웹캠(기본 inspect-camera.json 의 hand_camera=0)")
     parser.add_argument("--model-layout", action="store_true", help="테이블 중앙과 가상 치수 기반 적치점 사용")
     parser.add_argument("--card-view-dx", type=float, default=60., metavar="MM",
                         help="카드 관측 카메라를 BASE +X로 옮기는 거리(기본 60)")

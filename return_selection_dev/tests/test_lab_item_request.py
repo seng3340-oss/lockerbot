@@ -69,6 +69,45 @@ class ItemRequestTests(unittest.TestCase):
         dialog.last_task = {"text": "립밤 줘", "parsed": None}
         self.assertIsNone(dialog.ask_departure("소은"))
 
+    def test_resolve_item_request_returns_directly_without_asking_departure(self):
+        storage = Mock()
+        dialog = dialog_with(["립밤 줘"], [{"intent": "RETURN", "scope": "ONLY", "include": ["lip"], "exclude": []}])
+        self.assertEqual("RETURN", dialog.ask_task("소은"))
+        self.assertEqual("RETRIEVE_ITEMS", dep.resolve_item_request("RETURN", storage, "soeun", "소은", dialog))
+        self.assertEqual([], dialog.spoken)
+        self.assertEqual((["lip_balm"], []), dep.requested_items("RETRIEVE_ITEMS", dialog.last_task, STORED))
+
+    def test_resolve_item_request_proposes_stored_item_for_need_and_confirms(self):
+        storage = Mock()
+        storage.list_items.return_value = [
+            {"item_id": "lip_balm", "name": "lip_balm", "kind": "BELONGING", "status": "STORED"},
+        ]
+        dialog = dialog_with(
+            ["입술이 건조해", "응 꺼내줘"],
+            [
+                {"intent": "NEED", "need": "lip_care", "scope": "DEFAULT", "include": [], "exclude": []},
+                {"intent": "YES"},
+            ],
+        )
+        self.assertEqual("NEED", dialog.ask_task("소은"))
+        self.assertEqual("RETRIEVE_ITEMS", dep.resolve_item_request("NEED", storage, "soeun", "소은", dialog))
+        self.assertIn("맡겨 두신 립밤, 꺼내 드릴까요?", dialog.spoken)
+        self.assertEqual((["lip_balm"], []), dep.requested_items("RETRIEVE_ITEMS", dialog.last_task, STORED))
+
+    def test_resolve_item_request_asks_which_item_when_vague(self):
+        storage = Mock()
+        dialog = dialog_with(
+            ["물건 꺼내 줘", "차키 줘"],
+            [
+                {"intent": "RETURN", "scope": "DEFAULT", "include": [], "exclude": []},
+                {"intent": "RETURN", "scope": "ONLY", "include": ["car_key"], "exclude": []},
+            ],
+        )
+        self.assertEqual("RETURN", dialog.ask_task("소은"))
+        self.assertEqual("RETRIEVE_ITEMS", dep.resolve_item_request("RETURN", storage, "soeun", "소은", dialog))
+        self.assertIn("어떤 물품을 꺼내 드릴까요?", dialog.spoken)
+        self.assertEqual((["car_key"], []), dep.requested_items("RETRIEVE_ITEMS", dialog.last_task, STORED))
+
 
 if __name__ == "__main__":
     unittest.main()

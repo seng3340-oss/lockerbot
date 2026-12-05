@@ -45,6 +45,13 @@ class ArrivalFromWorldTests(unittest.TestCase):
     def test_missing_db_is_treated_as_first_visit(self):
         self.assertEqual("CHECK_IN", self.lab_world.arrival_task("soeun", Path(self.tmp.name) / "none.sqlite3"))
 
+    def test_answer_query_groups_stored_locations_naturally(self):
+        reply = self.lab_world.answer_query("soeun", self.db, "STORED_LIST")
+        self.assertNotIn("(", reply)
+        self.assertIn("보관 중이에요.", reply)
+        self.assertEqual("차키는 현재 보관 중이 아니에요.",
+                         self.lab_world.answer_query("hojin", self.db, "ITEM_LOCATION", ["car_key"]))
+
 
 class WorkerCascadeTests(unittest.TestCase):
     def setUp(self):

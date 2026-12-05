@@ -1,0 +1,40 @@
+<link rel="stylesheet" href="/preview/controls.css">
+<aside id="scenario-preview" aria-label="음성·상황 테스트">
+  <div class="scenario-bar">
+    <button type="button" id="scenario-toggle" aria-expanded="false">상황 테스트</button>
+    <button type="button" id="scenario-mic">마이크 켜기</button>
+    <button type="button" id="scenario-action">호출하기</button>
+    <button type="button" id="scenario-reset" hidden>처음으로</button>
+    <span id="scenario-mode" role="status">연결 중</span>
+  </div>
+  <section id="scenario-drawer" hidden aria-label="상황 설정 및 진단">
+    <h2>상황 설정</h2>
+    <form id="scenario-settings">
+      <div class="scenario-selects">
+        <label>호출자 <select id="scenario-caller"></select></label>
+        <label>편집할 팀원 <select id="scenario-user"></select></label>
+        <label>근무 상태 <select id="scenario-attendance"></select></label>
+      </div>
+      <table>
+        <thead><tr><th scope="col">물품</th><th scope="col">현재 위치</th></tr></thead>
+        <tbody id="scenario-items"></tbody>
+      </table>
+      <button type="submit">상황 적용</button>
+      <span id="scenario-save" aria-live="polite"></span>
+    </form>
+    <h2>음성·해석 결과</h2>
+    <p id="scenario-source"></p>
+    <meter id="scenario-meter" min="0" max="100" value="0" aria-label="마이크 입력 크기" hidden></meter>
+    <p id="scenario-heard"></p>
+    <p id="scenario-message" aria-live="polite"></p>
+    <form id="scenario-input">
+      <label for="scenario-text">문장으로 직접 테스트</label>
+      <div>
+        <input type="text" id="scenario-text" placeholder="예: 퇴근할게. 립밤은 빼 줘." maxlength="500" required>
+        <button type="submit">보내기</button>
+      </div>
+    </form>
+    <div id="scenario-turns"></div>
+  </section>
+</aside>
+<script src="/preview/controls.js" defer></script>

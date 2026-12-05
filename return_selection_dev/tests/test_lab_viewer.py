@@ -164,6 +164,15 @@ class FaceDecisionTests(unittest.TestCase):
             vision.get_face(timeout=.2)
         self.assertIn("2 faces", str(caught.exception))
 
+    def test_tracked_face_resets_after_disappearing_so_real_user_can_be_confirmed(self):
+        transient = {**self.face("Unknown"), "bbox": [160, 100, 240, 200]}
+        presenter = {**self.face("jihwan"), "bbox": [270, 100, 350, 200]}
+        vision = self.make([[transient], [presenter], [presenter], [presenter], [presenter], [presenter], [presenter]])
+        image = np.zeros((300, 500, 3), np.uint8)
+        depth = np.full(image.shape[:2], 600.)
+        vision._read = lambda: (image, depth)
+        self.assertEqual("jihwan", vision.get_face(timeout=2))
+
 
 class BadgeWithoutColorFinderTests(unittest.TestCase):
     """Badge recognition uses only the trained card model; the red/green color finder is gone."""

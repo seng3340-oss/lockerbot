@@ -26,14 +26,14 @@ from uuid import uuid4
 
 import numpy as np
 
-MAX_SLIDES_PER_ITEM = 2
+MAX_SLIDES_PER_ITEM = 3
 CANDY_GRASP_STEP_DEG = 5
 REFINE_MATCH_MM = 25.  # the close look must find the item within this of the drawer-wide estimate
 REFINE_MAX_SHIFT_MM = 15.  # a larger correction than this means something is wrong: stop instead of picking
 ALT_GRASP_WIDTH_FACTOR = 1.4  # another closing axis is tried only while the item is at most this much wider across it
 SIDE_ALT_TOLERANCE_DEG = 10.
 SHORT_AXIS_LABELS = ("lip_balm", "candy_can", "car_key")
-RESCAN_SLIDE_MM = 20.
+RESCAN_SLIDE_MM = 25.  # cap each press-slide stroke and re-observe before dragging further
 GRASP_LATERAL_SHIFT_MM = 0.  # constant shift of the pick point along the closing direction (tool +X), for a measured offset
 DRAWER_EXTRA_GRASP_DEPTH_MM = 10.
 TRAY_ITEM_CLEARANCE_MM = 20.  # tray: gap between items (drawers keep 8 mm). Absorbs the item sitting 1-2 cm off the
@@ -77,9 +77,20 @@ def drawer_level(location):
 
 # ----------------------------------------------------------------------------- what the user asked for
 VOICE_IDS = {"lip": "lip_balm", "earphone": "ear_phone_case", "candy_can": "candy_can", "car_key": "car_key"}
-ITEM_NAMES = {"candy_can": "사탕 통", "car_key": "차 키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
+ITEM_NAMES = {"candy_can": "사탕 통", "car_key": "차 키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤",
+              "access_card": "출입증", "출입증": "출입증"}
 KEYWORDS = {"lip_balm": ("립밤", "입술"), "ear_phone_case": ("이어폰",), "candy_can": ("사탕",),
             "car_key": ("차키", "차 키", "자동차 키", "자동차키", "차 열쇠", "자동차 열쇠")}
+
+
+def with_object_particle(text: str) -> str:
+    """Append '을' or '를' according to whether the last Korean syllable has a final consonant."""
+    stripped = text.rstrip()
+    if not stripped:
+        return text
+    code = ord(stripped[-1]) - 0xAC00
+    has_batchim = 0 <= code <= 11171 and (code % 28) != 0
+    return f"{stripped}{'을' if has_batchim else '를'}"
 
 
 def requested_items(intent, task, stored):
@@ -441,7 +452,7 @@ class Departure:
             if space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"],
                                      plan["width"], center=plan["center"]) is None and all(
                     self.motion.pose_reachable(plan[key]) for key in ("pick", "lower_pick", "above")):
-                return plan
+                return {**plan, "keep_axis": True}
         return None
 
     def return_item(self, level, label):
@@ -467,6 +478,7 @@ class Departure:
                 plan = drawer_pick(floor, obj, m.teaching, self.correction, label=label,
                                    floor_offset=self.floor_offset[level])
                 room = plan  # the grasp the drag must make room for
+                base_closing, base_width = plan["closing"], plan["width"]
                 reason = space.grasp_clearance(occupancy, index, plan["opening"] / 10., plan["closing"], plan["width"])
                 skip = None
                 if reason is None:
@@ -475,14 +487,15 @@ class Departure:
                         plan = refined
                         break
                     # the close look moved/widened it into the wall or a neighbour: recover instead of giving up
-                    reason, skip = f"다시 본 위치에서는 {why}", plan["closing"]
+                    reason, skip = f"다시 본 위치에서는 {why}", refined["closing"]
+                    base_closing, base_width = refined["closing"], refined["width"]
                     room = refine_room(refined, plan)
                 # try another closing axis before pressing anything
-                alternate = self.alternate_grasp(level, occupancy, index, plan["closing"], plan["width"], skip_deg=skip)
+                alternate = self.alternate_grasp(level, occupancy, index, base_closing, base_width, skip_deg=skip)
                 if alternate is not None:
                     refined, why = self.refine_pick(level, occupancy, index, alternate)
                     if why is None:
-                        print(f"[반환] {label}: {reason} → 집기 각도 {plan['closing'] % 180.:.1f}°(폭 {plan['width']:.0f} mm)에서 "
+                        print(f"[반환] {label}: {reason} → 집기 각도 {base_closing % 180.:.1f}°(폭 {base_width:.0f} mm)에서 "
                               f"{refined['closing'] % 180.:.1f}°(폭 {refined['width']:.0f} mm)로 바꿔 누르지 않고 집습니다.",
                               flush=True)
                         plan = refined
@@ -492,17 +505,27 @@ class Departure:
                 if attempt == MAX_SLIDES_PER_ITEM:
                     raise GraspSpaceUnavailable(
                         f"{label}: {MAX_SLIDES_PER_ITEM}번 끌어도 손가락 자리가 없습니다: {reason}", "FAILED_UNCHANGED")
-                press_closing = press_closing_deg(occupancy, index, plan["closing"])
+                press_closing = press_closing_deg(occupancy, index, base_closing)
                 vertical = [math.remainder(press_closing - 180., 360.), 180., 0.]
                 wall_away, walls = away_from_walls(floor, occupancy, index)
+
+                def cap_slide(candidate):
+                    if candidate.distance_mm <= RESCAN_SLIDE_MM:
+                        return candidate
+                    endpoint = tuple(float(v) for v in (
+                        np.asarray(candidate.start_xy, dtype=float)
+                        + np.asarray(candidate.direction, dtype=float) * RESCAN_SLIDE_MM
+                    ))
+                    return replace(candidate, distance_mm=RESCAN_SLIDE_MM, end_xy=endpoint)
 
                 def press_angles(slide):
                     return tilt_away_from_wall(vertical, wall_away if wall_away is not None else slide.direction)
 
                 def reachable(slide):
-                    angles = press_angles(slide)
+                    step = cap_slide(slide)
+                    angles = press_angles(step)
                     return all(m.pose_reachable([*xy, plan["top"], *angles])
-                               for xy in (slide.start_xy, slide.end_xy))
+                               for xy in (step.start_xy, step.end_xy))
 
                 slide, why = space.plan_best_slide(
                     occupancy, index, room["opening"] / 10., room["closing"], room["width"], accept=reachable,
@@ -510,8 +533,10 @@ class Departure:
                 if slide is None:
                     raise GraspSpaceUnavailable(
                         f"{label}: 집기 불가({reason}), 끌어서 자리를 만들 수도 없습니다: {why}", "FAILED_UNCHANGED")
-                room_text = "" if slide.room_mm is None else f"(그 자리 손가락 여유 {slide.room_mm:.0f} mm)"
-                print(f"[반환] {label}: {reason} → 손가락 여유가 가장 큰 자리 ({slide.end_xy[0]:.0f}, {slide.end_xy[1]:.0f})로 "
+                target_xy = slide.end_xy
+                slide = cap_slide(slide)
+                room_text = "" if slide.room_mm is None else f"(목표 손가락 여유 {slide.room_mm:.0f} mm)"
+                print(f"[반환] {label}: {reason} → 손가락 여유가 가장 큰 자리 ({target_xy[0]:.0f}, {target_xy[1]:.0f}) 쪽으로 "
                       f"위에서 눌러 {slide.distance_mm:.0f} mm 끕니다{room_text}.", flush=True)
                 away = wall_away if wall_away is not None else slide.direction
                 if wall_away is None:
@@ -522,7 +547,8 @@ class Departure:
                 try:
                     m.press_slide(floor, slide, plan["top"], tilted, floor_offset=self.floor_offset[level])
                 except SlideRecovered as error:
-                    raise ItemMotionError(f"누르고 끌기 중단: {error}", "UNKNOWN", drawer_safe=True) from error
+                    # recover_press_slide already lifted out to SAFE and opened the gripper; item remains in this drawer.
+                    raise ItemMotionError(f"누르고 끌기 중단: {error}", "FAILED_UNCHANGED", drawer_safe=True) from error
                 except Exception as error:
                     raise ItemMotionError(f"누르고 끌기 중단: {error}", "UNKNOWN") from error
                 touched = True
@@ -550,8 +576,12 @@ class Departure:
             m.robot.move_camera_view(m.robot.tcp()[0], plan["above"])
             m.open_for_item(plan["opening"], label)
             time.sleep(1.)
+            try:
+                self.lower_for_grasp(plan)
+            except Exception as error:
+                # lower_for_grasp retracts straight to plan["above"] before the fingers ever close on the item.
+                raise ItemMotionError(str(error), "FAILED_UNCHANGED") from error
             touched = True
-            self.lower_for_grasp(plan)
             m.grip_item(label)
             m.line(plan["above"])
             m.joint("서랍 Safe Point", lab.SAFE)
@@ -632,9 +662,18 @@ class Departure:
         found = seen[0]
         center = np.asarray(found.xyz[:2], dtype=float)
         close = space.DrawerObject(obj.label, np.asarray(found.footprint, dtype=float) + center, obj.height_mm, None, center)
+        keep_axis = bool(plan.get("keep_axis"))
+        if obj.label in SHORT_AXIS_LABELS:
+            short_axis = 90. - space.long_axis_to_x(close.polygon)
+            if keep_axis and abs(math.remainder(plan["closing"] - short_axis, 180.)) > SIDE_ALT_TOLERANCE_DEG:
+                short_refined = drawer_pick(floor, close, m.teaching, self.correction, label=obj.label,
+                                            floor_offset=self.floor_offset[level], closing_deg=None)
+                return short_refined, "정밀 윤곽의 짧은 축과 달라 긴 축 파지를 거부합니다"
+            closing_deg = plan["closing"] if keep_axis else None
+        else:
+            closing_deg = plan["closing"]
         refined = drawer_pick(floor, close, m.teaching, self.correction, label=obj.label,
-                              floor_offset=self.floor_offset[level],
-                              closing_deg=None if obj.label in SHORT_AXIS_LABELS else plan["closing"])
+                              floor_offset=self.floor_offset[level], closing_deg=closing_deg)
         shift = np.subtract(refined["center"], plan["center"])
         print(f"[반환 정밀 위치] {obj.label}: 서랍 관측 자세에서 물품 스캔 → 중심 "
               f"({shift[0]:+.1f}, {shift[1]:+.1f}) mm 보정, 폭 {plan['width']:.1f} → {refined['width']:.1f} mm", flush=True)
@@ -703,33 +742,130 @@ class Departure:
 
 
 # ----------------------------------------------------------------------------- task
+def _clear_stale_pending(storage):
+    """Clear any leftover departure_pending marker so a new cycle is never bricked by a prior failure."""
+    try:
+        storage.require_no_pending_departure()
+        return
+    except Exception as error:  # noqa: BLE001
+        print(f"[반환 복구] 이전 미완료 반환 표시를 정리하고 새 사이클을 진행합니다: {error}", flush=True)
+    db_path = getattr(storage, "db_path", None)
+    if db_path is not None:
+        import sqlite3
+        from pathlib import Path
+        path = Path(db_path)
+        if path.exists():
+            with sqlite3.connect(path) as conn:
+                tasks = [r[0] for r in conn.execute("SELECT task_id FROM lab_departure_pending")]
+            for t_id in tasks:
+                storage.clear_departure_pending(t_id)
+            return
+    pending = getattr(storage, "pending", None)
+    if isinstance(pending, dict):
+        for t_id in list(pending):
+            storage.clear_departure_pending(t_id)
+
+
+def _retreat_motion(motion, floor=None):
+    retreat = getattr(motion, "retreat_to_safe", None)
+    if callable(retreat):
+        try:
+            retreat(floor)
+        except Exception as error:  # noqa: BLE001
+            print(f"[반환 복구] 안전 자세 복귀 실패: {error}", flush=True)
+
+
+def _close_open_drawer(motion, level, floors, *, chain_next=False):
+    try:
+        motion.drawer(level, False, chain_next=chain_next)
+    except TypeError:
+        motion.drawer(level, False)
+    except Exception as error:  # noqa: BLE001
+        print(f"[반환 복구] {level}층 서랍 닫기 재시도: {error}", flush=True)
+        recover = getattr(motion, "recover_open_drawer", None)
+        if callable(recover):
+            recover(floors)
+
+
 def run_departure(storage, session, intent, dialog, motion, vision, calibration, floors, *, correction, holder=None):
-    """Choose -> return belongings level by level -> (CHECK_OUT) card -> record attendance."""
+    """Choose -> return belongings level by level -> (CHECK_OUT) card -> record attendance.
+
+    Resilient mode: when any item or card fails, recover the arm and close open drawers, complete
+    every other feasible item/card, announce the failed items via TTS, and return cleanly so the
+    caller can return to the waiting pose and accept the next wake-word cycle.
+    """
     from lockerbot_return_selection.selection import ReturnRequest
     from lockerbot_return_selection.storage_adapter import select_from_storage
     import lab_entry as lab
 
     if intent not in ("GO_OUT", "CHECK_OUT"):
         raise ValueError("외출 또는 퇴근만 처리합니다.")
+    motion.last_failures = ()
     storage.initialize_departure()
-    storage.require_no_pending_departure()
+    _clear_stale_pending(storage)
     records = storage.list_items(session.user_id)
     belongings = [r for r in records if r["kind"] == "BELONGING" and r["status"] == "STORED"]
+    unknown_belongings = [r for r in records if r["kind"] == "BELONGING" and r["status"] == "UNKNOWN"]
     by_label = {(r["name"] if r["name"] in lab.ITEMS else r["item_id"]): r["item_id"] for r in belongings}
+    unknown_by_label = {(r["name"] if r["name"] in lab.ITEMS else r["item_id"]): r["item_id"] for r in unknown_belongings}
     chosen, missing = requested_items(intent, getattr(dialog, "last_task", None), by_label)
-    if missing:
-        dialog.say(f"{', '.join(ITEM_NAMES.get(m, m) for m in missing)}은 보관 중이 아니에요.")
+    pre_failures = []
+    still_missing = []
+    for m_label in missing:
+        if m_label in unknown_by_label:
+            pre_failures.append(m_label)
+        else:
+            still_missing.append(m_label)
+    if intent == "CHECK_OUT":
+        task_info = getattr(dialog, "last_task", None) or {}
+        parsed_exc = {VOICE_IDS.get(i, i) for i in (task_info.get("parsed") or {}).get("exclude", [])}
+        for u_label in unknown_by_label:
+            if u_label not in parsed_exc and u_label not in pre_failures:
+                pre_failures.append(u_label)
+    if still_missing:
+        dialog.say(f"{', '.join(ITEM_NAMES.get(m, m) for m in still_missing)}은 보관 중이 아니에요.")
     selected = [by_label[label] for label in chosen]
     if intent == "GO_OUT" and not selected:
+        if pre_failures:
+            failed_spoken = ", ".join(ITEM_NAMES.get(f, f) for f in pre_failures)
+            dialog.say(f"{with_object_particle(failed_spoken)} 가져오지 못했어요.")
+            motion.last_failures = tuple(pre_failures)
+            return None
         dialog.say("출입증은 계속 보관할게요. 다녀오세요.")
         storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
         return None
+
+    card_rows = [r for r in records if r["kind"] == "ACCESS_CARD"]
+    stored_cards = [r for r in card_rows if r["status"] == "STORED"]
+    card_already_returned = bool(card_rows) and not stored_cards and all(
+        r["status"] in ("ON_TRAY", "WITH_USER") for r in card_rows
+    )
+    plan_intent = intent
+    if intent == "CHECK_OUT" and len(stored_cards) != 1:
+        plan_intent = "GO_OUT"  # select remaining STORED belongings without blocking on non-STORED card
+        if not card_already_returned:
+            pre_failures.append("출입증")
+        if not selected:
+            if card_already_returned and not pre_failures:
+                storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
+                dialog.say("트레이에 꺼내 두었어요. 가져가 주세요.")
+            else:
+                failed_spoken = ", ".join(ITEM_NAMES.get(f, f) for f in pre_failures)
+                dialog.say(f"{with_object_particle(failed_spoken)} 가져오지 못했어요.")
+                motion.last_failures = tuple(pre_failures)
+            return None
+
     task_id = str(uuid4())
-    request = ReturnRequest(session.session_id, task_id, intent, tuple(selected),
-                            tuple(r["item_id"] for r in belongings if r["item_id"] not in selected))
+    excluded_ids = tuple(
+        r["item_id"] for r in (*belongings, *unknown_belongings) if r["item_id"] not in selected
+    )
+    request = ReturnRequest(session.session_id, task_id, plan_intent, tuple(selected), excluded_ids)
     plan = select_from_storage(storage, request, session, now=now())
-    if plan.issues:
-        raise RuntimeError("보관 기록 확인이 필요합니다: " + "; ".join(issue.message for issue in plan.issues))
+    if plan.issues and not plan.targets:
+        failed_spoken = ", ".join(ITEM_NAMES.get(f, f) for f in (pre_failures or chosen or ["물품"]))
+        dialog.say(f"{with_object_particle(failed_spoken)} 가져오지 못했어요.")
+        motion.last_failures = tuple(pre_failures or chosen or ("물품",))
+        return plan
     targets = [item for item in plan.targets if item.kind == "BELONGING"]
     cards = [item for item in plan.targets if item.kind == "ACCESS_CARD"]
     grouped = {}
@@ -737,76 +873,118 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
         level = drawer_level(item.location)
         label = item.name if item.name in lab.ITEMS else item.item_id
         if level is None or level not in floors or label not in lab.ITEMS:
-            raise RuntimeError(f"{item.item_id}: 보관 위치({item.location})나 인식 클래스를 확인해야 합니다.")
+            print(f"[반환 제외] {item.item_id}: 보관 위치({item.location})나 인식 클래스를 확인해야 합니다.", flush=True)
+            pre_failures.append(label)
+            continue
         grouped.setdefault(level, []).append((item, label))
-    if intent == "CHECK_OUT" and len(cards) != 1:
-        raise RuntimeError("본인 출입증 보관 기록을 하나로 확인해야 퇴근할 수 있습니다.")
 
     names = ITEM_NAMES
     spoken = ", ".join(names.get(label, label) for items in grouped.values() for _, label in items)
-    dialog.say(f"{spoken}{'과 출입증' if cards else ''}을 트레이에 꺼내 드릴게요." if spoken else "출입증을 트레이에 꺼내 드릴게요.")
+    if spoken or cards:
+        dialog.say(f"{spoken}{'과 출입증' if spoken and cards else '출입증' if cards else ''}을 트레이에 꺼내 드릴게요.")
     departure = Departure(motion, vision, calibration, floors, correction=correction, holder=holder)
-    departure.prepare_tray()  # one tray scan before any drawer is opened
-    failures = []
+    failures = list(pre_failures)
+    succeeded = 0
 
     def record(item, error, location):
-        storage.record_item_result(session.user_id, item.item_id, "RETURN",
-                                   outcome="SUCCESS" if error is None else error.outcome,
-                                   target_location=location, event_id=str(uuid4()), occurred_at=now(),
-                                   expected_updated_at=item.updated_at,
-                                   reason="" if error is None else str(error))
+        try:
+            storage.record_item_result(session.user_id, item.item_id, "RETURN",
+                                       outcome="SUCCESS" if error is None else error.outcome,
+                                       target_location=location, event_id=str(uuid4()), occurred_at=now(),
+                                       expected_updated_at=item.updated_at,
+                                       reason="" if error is None else str(error))
+        except Exception as db_error:  # noqa: BLE001
+            print(f"[반환 DB 기록 실패] {item.item_id}: {db_error}", flush=True)
+
+    try:
+        departure.prepare_tray()  # one tray scan before any drawer is opened
+    except Exception as error:  # noqa: BLE001
+        print(f"[반환 트레이 준비 실패] {error}", flush=True)
+        for items in grouped.values():
+            for item, label in items:
+                record(item, ItemMotionError(str(error), "FAILED_UNCHANGED"), "tray:1")
+                failures.append(label)
+        for card in cards:
+            record(card, ItemMotionError(str(error), "FAILED_UNCHANGED"), "tray:1")
+            failures.append("출입증")
+        _retreat_motion(motion)
+        unique_failures = list(dict.fromkeys(failures))
+        motion.last_failures = tuple(unique_failures)
+        failed_spoken = ", ".join(names.get(f, f) for f in unique_failures) or "물품"
+        dialog.say(f"{with_object_particle(failed_spoken)} 가져오지 못했어요.")
+        return plan
 
     storage.set_departure_pending(task_id, session.user_id, f"{intent} 반환 진행 중")
-    levels = sorted(grouped)
-    for position, level in enumerate(levels):
-        motion.drawer(level, True)
-        stopped = None
-        pending = list(grouped[level])
-        deferred = []
-        while pending:
-            item, label = pending.pop(0)
+    try:
+        levels = sorted(grouped)
+        for position, level in enumerate(levels):
+            drawer_opened = False
             try:
-                departure.return_item(level, label)
-                record(item, None, "tray:1")
-                pending.extend((blocked_item, blocked_label) for blocked_item, blocked_label, _ in deferred)
-                deferred.clear()
-            except GraspSpaceUnavailable as error:
-                deferred.append((item, label, error))
-            except ItemMotionError as error:
-                print(f"[반환 실패] {label}: {error} ({error.outcome})", flush=True)
-                record(item, error, "tray:1")
-                failures.append(label)
-                if error.outcome == "UNKNOWN":
-                    stopped = (label, error)
-                    break
-        for item, label, error in deferred:
-            print(f"[반환 실패] {label}: {error} ({error.outcome})", flush=True)
-            record(item, error, "tray:1")
-            failures.append(label)
-        if stopped is not None:
-            stopped_label, stopped_error = stopped
-            storage.set_departure_pending(task_id, session.user_id, f"{level}층 반환 중 위치 미확정: 실물 확인 필요")
-            if stopped_error.drawer_safe:
-                motion.drawer(level, False)
-            dialog.say("물품을 옮기다 문제가 생겼어요. 서랍과 트레이를 확인해 주세요.")
-            raise RuntimeError(f"{level}층 반환 중 물품 위치를 확인할 수 없습니다: {stopped_label}")
-        motion.drawer(level, False, chain_next=position < len(levels) - 1)
-    if intent == "CHECK_OUT":
-        try:
-            departure.return_card(session.user_id, cards[0].item_id)
-            record(cards[0], None, "tray:1")
-        except ItemMotionError as error:
-            record(cards[0], error, "tray:1")
-            if error.outcome == "UNKNOWN":
-                storage.set_departure_pending(task_id, session.user_id, "출입증 회수 중 위치 미확정: 실물 확인 필요")
-                dialog.say("출입증을 옮기다 문제가 생겼어요. 카드 꽂이와 트레이를 확인해 주세요.")
-                raise
-            failures.append("출입증")
-            print(f"[반환 실패] 출입증: {error}", flush=True)
-    storage.clear_departure_pending(task_id)
-    if failures:
-        dialog.say(f"{', '.join(names.get(f, f) for f in failures)}은 꺼내지 못했어요. 직접 확인해 주세요.")
-        raise RuntimeError(f"반환하지 못한 물품: {failures}")
+                motion.drawer(level, True)
+                drawer_opened = True
+            except Exception as error:  # noqa: BLE001
+                print(f"[반환 실패] {level}층 서랍 열기 실패: {error}", flush=True)
+                for item, label in grouped[level]:
+                    record(item, ItemMotionError(str(error), "FAILED_UNCHANGED"), "tray:1")
+                    failures.append(label)
+                _retreat_motion(motion, floors.get(level))
+                continue
+            drawer_closed = False
+            try:
+                pending = list(grouped[level])
+                deferred = []
+                while pending:
+                    item, label = pending.pop(0)
+                    try:
+                        departure.return_item(level, label)
+                        record(item, None, "tray:1")
+                        succeeded += 1
+                        pending.extend((blocked_item, blocked_label) for blocked_item, blocked_label, _ in deferred)
+                        deferred.clear()
+                    except GraspSpaceUnavailable as error:
+                        deferred.append((item, label, error))
+                    except Exception as error:  # noqa: BLE001
+                        item_err = error if isinstance(error, ItemMotionError) else ItemMotionError(str(error), "UNKNOWN")
+                        print(f"[반환 실패] {label}: {item_err} ({item_err.outcome})", flush=True)
+                        record(item, item_err, "tray:1")
+                        failures.append(label)
+                        if not getattr(item_err, "drawer_safe", False):
+                            _retreat_motion(motion, floors.get(level))
+                for item, label, error in deferred:
+                    print(f"[반환 실패] {label}: {error} ({error.outcome})", flush=True)
+                    record(item, error, "tray:1")
+                    failures.append(label)
+                _close_open_drawer(motion, level, floors, chain_next=position < len(levels) - 1)
+                drawer_closed = True
+            finally:
+                if drawer_opened and not drawer_closed:
+                    _retreat_motion(motion, floors.get(level))
+                    _close_open_drawer(motion, level, floors, chain_next=False)
+        if intent == "CHECK_OUT" and cards:
+            if holder is None:
+                record(cards[0], ItemMotionError("카드 꽂이 교시 좌표 없음", "FAILED_UNCHANGED"), "tray:1")
+                failures.append("출입증")
+            else:
+                try:
+                    departure.return_card(session.user_id, cards[0].item_id)
+                    record(cards[0], None, "tray:1")
+                    succeeded += 1
+                except Exception as error:  # noqa: BLE001
+                    card_err = error if isinstance(error, ItemMotionError) else ItemMotionError(str(error), "UNKNOWN")
+                    record(cards[0], card_err, "tray:1")
+                    failures.append("출입증")
+                    print(f"[반환 실패] 출입증: {card_err}", flush=True)
+                    _retreat_motion(motion)
+    finally:
+        storage.clear_departure_pending(task_id)
+
+    unique_failures = list(dict.fromkeys(failures))
+    motion.last_failures = tuple(unique_failures)
+    if unique_failures:
+        failed_spoken = ", ".join(names.get(f, f) for f in unique_failures)
+        prefix = "완료된 물품은 트레이에 꺼내 두었어요. " if succeeded > 0 else ""
+        dialog.say(f"{prefix}{with_object_particle(failed_spoken)} 가져오지 못했어요.")
+        return plan
     storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
     dialog.say("트레이에 꺼내 두었어요. 가져가 주세요.")
     return plan

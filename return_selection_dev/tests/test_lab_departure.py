@@ -394,6 +394,7 @@ class FlowTests(unittest.TestCase):
                 error = None
             except RuntimeError as caught:
                 error = caught
+        self.last_dialog = dialog
         return storage, motion, returned, error
 
     ROWS = [row("car_key"), row("lip_balm", location="drawer:main:level:2"), row("jihwan_card", "ACCESS_CARD", "badge-slot:jihwan")]
@@ -430,35 +431,73 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(["tray", (1, "lip_balm"), (1, "car_key"), ("card", "jihwan_card")], returned)
         self.assertTrue(all(outcome == "SUCCESS" for _, _, outcome, _ in storage.results))
 
-    def test_an_untouched_failure_is_recorded_and_the_rest_continues_but_the_task_is_not_complete(self):
+    def test_an_untouched_failure_is_recorded_and_the_rest_continues_with_tts_without_raising(self):
         storage, motion, returned, error = self.run_flow("CHECK_OUT", self.ROWS, item_error=("car_key", "FAILED_UNCHANGED"))
-        self.assertIsNotNone(error)
+        self.assertIsNone(error)
         self.assertIn(("car_key", "RETURN", "FAILED_UNCHANGED", "tray:1"), storage.results)
         self.assertIn((2, "lip_balm"), returned)
+        self.assertIn(("card", "jihwan_card"), returned)
+        self.assertEqual(("car_key",), motion.last_failures)
+        self.assertEqual({}, storage.pending)
         self.assertEqual([], storage.attendance)
+        spoken = " ".join(c.args[0] for c in self.last_dialog.say.call_args_list)
+        self.assertIn("차 키를 가져오지 못했어요", spoken)
 
-    def test_an_unknown_outcome_stops_everything_and_leaves_the_run_marked_unfinished(self):
+    def test_an_unknown_outcome_recovers_closes_drawers_and_completes_remaining_items(self):
         storage, motion, returned, error = self.run_flow("CHECK_OUT", self.ROWS, item_error=("car_key", "UNKNOWN"))
-        self.assertIsNotNone(error)
-        self.assertNotIn((2, "lip_balm"), returned)
-        self.assertTrue(storage.pending)  # a person must check before the next run
-        self.assertNotIn(call(1, False, chain_next=True), motion.drawer.call_args_list)  # drawer left as is
+        self.assertIsNone(error)
+        self.assertIn((2, "lip_balm"), returned)
+        self.assertIn(("card", "jihwan_card"), returned)
+        self.assertEqual({}, storage.pending)
+        motion.retreat_to_safe.assert_called_once()
+        self.assertEqual(
+            [call(1, True), call(1, False, chain_next=True), call(2, True), call(2, False, chain_next=False)],
+            motion.drawer.call_args_list,
+        )
+        spoken = " ".join(c.args[0] for c in self.last_dialog.say.call_args_list)
+        self.assertIn("차 키를 가져오지 못했어요", spoken)
 
-    def test_a_recovered_slide_closes_only_its_drawer_and_keeps_pending(self):
+    def test_a_recovered_slide_skips_redundant_retreat_closes_drawers_and_continues(self):
         storage, motion, returned, error = self.run_flow(
-            "CHECK_OUT", self.ROWS, item_error=("car_key", "UNKNOWN", "drawer_safe"))
-        self.assertIsNotNone(error)
-        self.assertEqual([call(1, True), call(1, False)], motion.drawer.call_args_list)
-        self.assertTrue(storage.pending)
+            "CHECK_OUT", self.ROWS, item_error=("car_key", "FAILED_UNCHANGED", "drawer_safe"))
+        self.assertIsNone(error)
+        motion.retreat_to_safe.assert_not_called()
+        self.assertIn((2, "lip_balm"), returned)
+        self.assertIn(("card", "jihwan_card"), returned)
+        self.assertEqual({}, storage.pending)
         self.assertEqual([], storage.attendance)
 
-    def test_a_previous_unfinished_run_blocks_a_new_one(self):
-        storage = FakeStorage(self.ROWS)
-        storage.pending["old"] = "x"
+    def test_a_previous_unfinished_run_is_cleared_and_retry_with_card_already_on_tray_succeeds(self):
+        retry_rows = [
+            row("car_key", location="drawer:main:level:1"),
+            {**row("lip_balm", location="tray:1"), "status": "ON_TRAY"},
+            {**row("jihwan_card", "ACCESS_CARD", "tray:1"), "status": "ON_TRAY"},
+        ]
+        storage = FakeStorage(retry_rows)
+        storage.pending["old"] = "이전 미완료"
         from lockerbot_return_selection.selection import AuthenticatedSession
         session = AuthenticatedSession("s", "jihwan", datetime.now(timezone.utc) + timedelta(minutes=5), True)
-        with self.assertRaises(RuntimeError):
-            dep.run_departure(storage, session, "CHECK_OUT", Mock(), Mock(), Mock(), np.eye(4), {1: {}}, correction=-10.)
+        dialog = Mock()
+        dialog.last_task = {"text": "퇴근할게", "parsed": {"scope": "DEFAULT", "include": [], "exclude": []}}
+        motion = Mock()
+        returned = []
+
+        class RetryDeparture:
+            def __init__(self, *a, **k):
+                pass
+
+            def prepare_tray(self):
+                returned.append("tray")
+
+            def return_item(self, level, label):
+                returned.append((level, label))
+
+        with patch.object(dep, "Departure", RetryDeparture), patch("builtins.print"):
+            dep.run_departure(storage, session, "CHECK_OUT", dialog, motion, Mock(), np.eye(4), {1: {}, 2: {}},
+                              correction=-10., holder=Mock())
+        self.assertEqual(["tray", (1, "car_key")], returned)
+        self.assertEqual(["CHECK_OUT"], storage.attendance)
+        self.assertEqual({}, storage.pending)
 
 
 class StoragePendingTests(unittest.TestCase):
@@ -1189,6 +1228,26 @@ class RefinePickTests(unittest.TestCase):
         departure.motion.robot.move_camera_view.assert_not_called()  # scanned from the drawer observation pose
         departure.motion.joint.assert_not_called()
         departure.vision.scan_items.assert_called()
+
+    def test_refine_pick_preserves_alternate_short_side_offset_and_rejects_long_axis(self):
+        occ = occupancy([box(55, 95, 40, 60)], ["lip_balm"])
+        seen = ItemDetection("lip_balm", (75., 50., 20.), 20., 90., self.footprint(55, 95, 40, 60, 75., 50.))
+        motion = Mock()
+        motion.teaching = TEACHING
+        vision = Mock()
+        vision.scan_items.return_value = [seen]
+        departure = dep.Departure(motion, vision, np.eye(4), {1: record()}, correction=-10.)
+        departure.floor_offset[1] = -10.
+        alt_short = {**dep.drawer_pick(record(), occ.objects[0], TEACHING, -10., label="lip_balm",
+                                       floor_offset=-10., closing_deg=85.), "keep_axis": True}
+        with patch("builtins.print"):
+            refined_ok, _ = departure.refine_pick(1, occ, 0, alt_short)
+        self.assertAlmostEqual(85., refined_ok["closing"] % 180., delta=1e-6)
+        wrong_long = {**alt_short, "closing": 0., "keep_axis": True}
+        with patch("builtins.print"):
+            refined_fix, why = departure.refine_pick(1, occ, 0, wrong_long)
+        self.assertIsNotNone(why)
+        self.assertAlmostEqual(90., refined_fix["closing"] % 180., delta=1e-6)
 
     def test_a_far_or_missing_item_is_not_picked(self):
         far = ItemDetection("car_key", (60., 50., 20.), 20., 90., self.footprint(40, 80, 40, 60, 60., 50.))

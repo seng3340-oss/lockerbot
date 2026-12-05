@@ -511,6 +511,9 @@ def long_axis_to_x(outline):
     return -math.degrees(math.atan2(y, x)) % 180.
 
 
+RETRIEVAL_OPENING_MARGIN_MM = 32.  # 22 mm pickup opening + ±5 mm extra per side for placement/depth error
+
+
 def retrieval_fingers(polygon):
     """Vertical short-side pickup, with clearance for depth/placement error."""
     outline = np.asarray(polygon, dtype=np.float32)
@@ -520,7 +523,7 @@ def retrieval_fingers(polygon):
     side = edges[int(np.argmin(lengths))]
     width = float(lengths.min())
     angle = math.degrees(math.atan2(side[1], side[0]))
-    pads = finger_polygons(width + 26., angle, width)
+    pads = finger_polygons(width + RETRIEVAL_OPENING_MARGIN_MM, angle, width)
     center = corners.mean(axis=0)
     return tuple(pad + center for pad in pads)
 

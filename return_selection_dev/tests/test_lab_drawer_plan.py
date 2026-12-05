@@ -338,6 +338,27 @@ class PlannedStoreTests(unittest.TestCase):
             self.run_store([item("car_key", footprint=())], {2: free, 1: free})
         self.activity.drawer.assert_not_called()
 
+    def test_one_item_motion_failure_recovers_places_remaining_item_and_closes_drawer(self):
+        free = space.DrawerObservation(floor_points(), [])
+        calls = {"grip": 0}
+
+        def grip_once_fail(label):
+            calls["grip"] += 1
+            if calls["grip"] == 1:
+                raise RuntimeError("첫 물품 파지 실패")
+
+        self.motion.grip_item = grip_once_fail
+        self.motion.retreat_to_safe = Mock()
+        with patch.object(lab, "operator"), patch.object(lab, "announce"), patch.object(lab.time, "sleep"):
+            failed = self.motion.store_items_planned(
+                [item("car_key", y=-40.), item("lip_balm", y=40., width=20., footprint=box(30, 20))],
+                (2, 1), self.floors, self.vision({2: free, 1: free}), np.eye(4), -10., self.record,
+            )
+        self.assertEqual(["car_key"], failed)
+        self.motion.retreat_to_safe.assert_called_once()
+        self.record.assert_called_once_with("lip_balm", "BELONGING", "drawer:main:level:2")
+        self.assertIn(call.drawer(2, False), self.activity.mock_calls)
+
 
 class FloorClickTests(unittest.TestCase):
     intr = SimpleNamespace(fx=600., fy=600., cx=424., cy=240.)

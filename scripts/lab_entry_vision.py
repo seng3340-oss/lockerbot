@@ -677,7 +677,7 @@ class LabVision:
         with self._lock:
             started = time.monotonic()
             deadline = started + timeout
-            recent, tracked = [], None
+            recent, tracked, missed_tracked = [], None, 0
             rejected, frames, best_seen = Counter(), 0, 0.
             while time.monotonic() < deadline:
                 if getattr(self, "_face_camera_spec", None) is None:
@@ -693,6 +693,11 @@ class LabVision:
                 target = self._face_target(results, depth, image.shape, tracked)
                 if target is not None and depth is not None:
                     target, tracked = target
+                    missed_tracked = 0
+                elif tracked is not None:
+                    missed_tracked += 1
+                    if missed_tracked >= confirm_frames:
+                        tracked, missed_tracked = None, 0
                 if getattr(self, "_tablet", None):
                     self._tablet.publish(image, [target] if target is not None else [])
                 self._preview(image, ["FACE ID", f"faces: {len(seen)}"],

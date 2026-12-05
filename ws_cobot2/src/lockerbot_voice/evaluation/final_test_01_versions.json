@@ -1,0 +1,33 @@
+{
+  "whisper": "whisper-1",
+  "requested_gpt": "gpt-4o-2024-08-06",
+  "observed_gpt_snapshots": [
+    "gpt-4o-2024-08-06"
+  ],
+  "historical_snapshots": "일부 미확인",
+  "common_checkout": "55865a5b9866059a756571b6b80da2487f900138",
+  "j_is_frozen_source": true,
+  "j_and_common_sha256": {
+    "nlu": "25a66af7cba4fe40cdab115079c07142bc3d2e35da25fa4f3e64c95aa81c1f9e",
+    "goals": "e62255430f5e9d02abc521e28aa96ad84a88b789710dab2e0cf5b79fc477f8f0",
+    "planner_adapter": "0a845cbffc29f440799e4d10a6c3710ce45b655ee4afe6c081cf49ccd41d4908",
+    "plan_goal": "ac87ddabf86e36db9807d31146ccbf4faa87581ecc13b7902a4dea00a5b0c9c3",
+    "frozen_j": "5eaac46a8386d09f2980da65661f0f60c50a1b4f97c1ea6aed26ddb0cf020b9c",
+    "r3_router": "bea4be290e3999da69cc3fa042ff275dfbb83d02aa77503435814f9b3b5ac869",
+    "pre03_runner": "8d35708695efc9ffbbc4d06f97255783fadbb9721a00a86914c7e68be4a1e9b4"
+  },
+  "pr34_commit": "955394c700da5e65a977e10b1f920ef8fa3338c4",
+  "pr34_source_sha256": {
+    "contextual_stt.py": "da23658a3e26d8c35a3ff323dafb45089374cc43c748b31e784161beca009737",
+    "voice_input.py": "ec13e52081f3cae28ea038d84c583533ca70aa271e772c2dae2488a2dbce8b37",
+    "dialogue_node.py": "869e249cb63a7557cf77671434ab2e61213e741d487c1a6e73f56f1e6d3fe57d",
+    "nlu.py": "d41190bdd074a5b8aa6d0c20d4ae7d41050ad3416000f4fcd00b0167dac30d9d",
+    "neuro_symbolic.py": "db361a385872b4ce34733da183e66d4ad2bab6492bde0daff87f468c6bb53863"
+  },
+  "inputs_sha256": "492dfbf97d1d129de148026dc520ea8c9243017854dbd529bd45d5ac70ff66e2",
+  "adapters_sha256": {
+    "j/run.py": "77d88a2d49a7540fb0f4f3003876df03d994988ef51455ae02f5a60d4524914f",
+    "pr34/live.py": "c5d9ab8da477e8ed1d71b23a79f76d65d66419ecdd23d4309824298e0b57666d",
+    "report.py": "bf9218140c74293ad05c827e5f317b2c94639509e9741cc2e20a14f7f0855592"
+  }
+}

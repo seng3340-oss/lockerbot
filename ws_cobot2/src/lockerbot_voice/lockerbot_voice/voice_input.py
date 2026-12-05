@@ -24,6 +24,7 @@ class VoiceSession:
         env_file=None,
         bias_prompt=None,
         end_silence_sec=1.0,
+        stt_model=None,
     ):
         root = Path(models) if models else model_dir()
         wake_dir = root / "wakeword"
@@ -48,7 +49,7 @@ class VoiceSession:
 
         if requested != "sherpa":
             try:
-                self.whisper = ContextualWhisperSTT(env_file=env_file)
+                self.whisper = ContextualWhisperSTT(env_file=env_file, model=stt_model)
                 self.vad = AdaptiveVAD(end_silence_sec=end_silence_sec)
             except Exception:  # noqa: BLE001 - fall back to local sherpa-onnx when no API key
                 self.whisper = None

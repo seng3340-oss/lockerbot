@@ -93,10 +93,10 @@ VOICE_PACKAGE = Path(__file__).resolve().parents[1] / "ws_cobot2" / "src" / "loc
 
 
 def interpret(payload: dict) -> dict:
-    """Intent of one sentence. Default: the cascaded interpreter of the lockerbot_voice package
-    (rules -> GPT with a short prompt; LOCKERBOT_NLU=rules+laya+gpt adds Laya). LOCKERBOT_NLU=v1
-    keeps the original single GPT-4o call below."""
-    name = os.environ.get("LOCKERBOT_NLU", "rules+gpt")
+    """Intent of one sentence. Default: Neuro-Symbolic pipeline (`rules+neuro`: rules -> phonetic/SPARQL
+    Explorer -> GPT-4o CoT Formalizer -> Symbolic Verifier -> KnowNo Gate, zero Laya).
+    LOCKERBOT_NLU=rules+gpt|v1 keeps older modes."""
+    name = os.environ.get("LOCKERBOT_NLU", "rules+neuro")
     if name != "v1":
         try:
             return interpret_cascade(payload, name)
@@ -115,7 +115,21 @@ def interpret_cascade(payload: dict, name: str) -> dict:
         from lockerbot_voice.nlu_eval import load_router
         router = load_router()
     pending = payload.get("pending_offer")
-    trace = build_pipeline(name, router, ENV_FILE, os.environ.get("OPENAI_MODEL") or None)(payload["transcript"], pending)
+    world_ctx = payload.get("world_context")
+    if world_ctx is None and (payload.get("stored") or payload.get("attendance")):
+        from lockerbot_voice.decision import ITEMS
+        world_ctx = {
+            "user": payload.get("employee", ""),
+            "attendance": payload.get("attendance", "OFF_DUTY"),
+            "stored_items": [
+                {"kind": k, "name": ITEMS.get(k, k), "location": "", "loc_label": ""}
+                for k in (payload.get("stored") or [])
+            ],
+        }
+    explore_fn = (lambda _text: world_ctx) if world_ctx is not None else None
+    trace = build_pipeline(name, router, ENV_FILE, os.environ.get("OPENAI_MODEL") or None)(
+        payload["transcript"], pending, payload.get("stored") or None, explore_fn
+    )
     parsed = dict(trace.parsed)
     if parsed.get("intent") in {"YES", "NO"} and not pending:
         parsed["intent"] = "UNKNOWN"  # a bare yes/no needs a question to answer

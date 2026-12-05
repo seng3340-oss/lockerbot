@@ -141,6 +141,8 @@ def plan_turn(parsed, pending=""):
     include.discard(BADGE)
     exclude.discard(BADGE)
     if scope == "ALL":
+        if include:
+            return task(task_type, notes, include=ordered(include), return_access_card=return_card)
         return task(task_type, notes, exclude=ordered(exclude), return_access_card=return_card)
 
     if intent == "RETURN":

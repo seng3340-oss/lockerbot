@@ -421,8 +421,9 @@ class Pipeline:
         return trace
 
     def repair(self, text, previous, diagnosis, explore=None):
-        """Planning Manager retry: (goal, tokens) from the Formalizer, or None when this pipeline has none."""
-        stage = dict(self.stages).get("formalizer")
+        """Planning Manager retry: (goal, tokens) from Formalizer or NeuroSymbolic stage."""
+        stages_map = dict(self.stages)
+        stage = stages_map.get("neuro") or stages_map.get("formalizer")
         if stage is None:
             return None
         explored = explore(text) if explore else None
@@ -435,6 +436,9 @@ class Pipeline:
             try:
                 if name == "gpt":
                     result = stage(text, pending, items)
+                elif name == "neuro":
+                    world_ctx = explore(text) if explore else None
+                    result = stage(text, pending, items, world_ctx)
                 elif name == "formalizer":
                     explored = explore(text) if explore else None
                     if explored is not None:
@@ -451,7 +455,7 @@ class Pipeline:
                 parsed, confident, tokens, error = None, False, None, f"{type(exc).__name__}: {exc}"
             record = {"stage": name, "parsed": parsed, "confident": confident,
                       "seconds": round(time.perf_counter() - start, 3)}
-            if name not in ("gpt", "formalizer") and tokens:
+            if name not in ("gpt", "formalizer", "neuro") and tokens:
                 record["local_tokens"] = tokens.get("input_tokens")
             elif tokens:
                 record["tokens"] = tokens
@@ -470,10 +474,11 @@ class Pipeline:
         return trace
 
 
-def build_pipeline(name, router=None, env_file=None, model=None, laya_threshold=0.6):
-    """name: rules | rules+formalizer | rules+gpt | rules+laya+gpt | laya-v1 | gpt-v1"""
+def build_pipeline(name, router=None, env_file=None, model=None, laya_threshold=0.6,
+                   confidence_threshold=0.85, confirm_on_asr_correction=True):
+    """name: rules+neuro | neuro_symbolic | rules+formalizer | rules+gpt | rules+laya+gpt | laya-v1 | gpt-v1 | rules"""
     stages = []
-    if name.startswith("rules"):
+    if name.startswith("rules") or name == "neuro_symbolic":
         stages.append(("rules", rules_stage))
     if "laya" in name:
         if router is None:
@@ -485,7 +490,14 @@ def build_pipeline(name, router=None, env_file=None, model=None, laya_threshold=
                 legacy({"transcript": text, "pending_offer": ITEMS.get(pending)}), True)))
         else:
             stages.append(("laya", LayaStage(router, laya_threshold)))
-    if name.endswith("formalizer"):
+    if name in ("rules+neuro", "neuro_symbolic"):
+        from .neuro_symbolic import NeuroSymbolicStage
+        stages.append(("neuro", _Lazy(lambda: NeuroSymbolicStage(
+            model, env_file,
+            confidence_threshold=confidence_threshold,
+            confirm_on_asr_correction=confirm_on_asr_correction,
+        ))))
+    elif name.endswith("formalizer"):
         stages.append(("formalizer", _Lazy(lambda: FormalizerStage(model, env_file))))
     elif name == "gpt-v1":
         stages.append(("gpt", _gpt_v1(env_file)))
@@ -549,4 +561,4 @@ def _gpt_v1(env_file):
     return call
 
 
-PIPELINES = ("rules+formalizer", "rules+gpt", "rules+laya+gpt", "gpt-v1", "laya-v1", "rules")
+PIPELINES = ("rules+neuro", "neuro_symbolic", "rules+formalizer", "rules+gpt", "rules+laya+gpt", "gpt-v1", "laya-v1", "rules")

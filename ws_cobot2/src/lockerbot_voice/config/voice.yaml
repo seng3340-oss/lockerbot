@@ -10,12 +10,15 @@ dialogue_node:
     audio_file: ""                  # audio_source=file: 16 kHz mono 16-bit WAV
     mic_device: ""                  # sounddevice index or name; "" = system default
 
-    # 해석 방식 (tools/web_demo /compare 화면 또는 evaluate_nlu 로 비교 후 선택):
-    #   rules+formalizer 규칙 -> Explorer(world) -> GPT 가 목표 조건 작성 (ONTOPLAN, 기본)
-    #   rules+gpt       규칙이 확실한 문장만 처리, 나머지는 짧은 GPT 프롬프트 (의도 라벨, v8)
-    #   rules+laya+gpt  규칙 -> Laya(laya_threshold 이상일 때만) -> GPT
-    #   gpt-v1 / laya-v1 원래 v1 방식 (비교용), keyword / laya / openai 이전 단일 방식
-    interpreter: "rules+formalizer"
+    # 해석 방식 (JEV/Laya 제외, 기본: rules+neuro):
+    #   rules+neuro      규칙(0토큰) -> 자모퍼지/SPARQL Explorer -> GPT-4o CoT + 기호검증기 + KnowNo (기본)
+    #   rules+formalizer 규칙 -> Explorer(world) -> GPT 목표 조건 (기존 ONTOPLAN)
+    #   rules+gpt        규칙 -> 짧은 GPT 프롬프트
+    #   rules            규칙만 (오프라인)
+    interpreter: "rules+neuro"
+    stt_backend: "whisper"          # whisper (OpenAI whisper-1 Contextual Biasing, 기본) | sherpa (로컬 폴백)
+    confidence_threshold: 0.85      # KnowNo 불확실성 게이트 임계값
+    confirm_on_asr_correction: true # STT 오인식 교정 발생 시 사용자에게 1회 확인 질문
     max_repairs: 1                  # 계획 실패 진단을 받아 Formalizer 로 목표를 고치는 횟수 (그 뒤엔 되묻기)
     gpt_model: "gpt-4o"
     laya_threshold: 0.6

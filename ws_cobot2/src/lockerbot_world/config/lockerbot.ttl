@@ -17,6 +17,7 @@ lb:PersonalItem    a owl:Class ; rdfs:subClassOf lb:Item ; rdfs:label "소지품
 lb:AccessCard      a owl:Class ; rdfs:subClassOf lb:Item ; rdfs:label "출입증" .
 lb:ItemKind        a owl:Class ; rdfs:label "물품 종류" .
 lb:Purpose         a owl:Class ; rdfs:label "용도" .
+lb:Situation       a owl:Class ; rdfs:label "상황" .
 lb:Location        a owl:Class ; rdfs:label "위치" .
 lb:Drawer          a owl:Class ; rdfs:subClassOf lb:Location ; rdfs:label "서랍" .
 lb:Tray            a owl:Class ; rdfs:subClassOf lb:Location ; rdfs:label "반환 트레이" .
@@ -39,6 +40,7 @@ lb:itemId         a owl:DatatypeProperty ; rdfs:domain lb:Item .
 lb:userId         a owl:DatatypeProperty ; rdfs:domain lb:Employee .
 lb:attendance     a owl:ObjectProperty   ; rdfs:domain lb:Employee ; rdfs:range lb:AttendanceState .
 lb:hasPurpose     a owl:ObjectProperty   ; rdfs:domain lb:ItemKind ; rdfs:range lb:Purpose .
+lb:relevantTo     a owl:ObjectProperty   ; rdfs:domain lb:Purpose ; rdfs:range lb:Situation .
 lb:key            a owl:DatatypeProperty ; rdfs:comment "short ID used by voice/LLM (lip, CHECK_OUT, ...)" .
 lb:alias          a owl:DatatypeProperty ; rdfs:comment "spoken name" .
 lb:exampleNeed    a owl:DatatypeProperty .
@@ -78,6 +80,8 @@ lb:attendance a lb:GoalPredicate ; lb:key "attendance" ;
 # hasKind o hasPurpose -> servesPurpose: "입술이 건조해" -> lip_care -> this user's lip balm in one SPARQL hop.
 lb:servesPurpose a owl:ObjectProperty ; rdfs:domain lb:Item ; rdfs:range lb:Purpose ;
     owl:propertyChainAxiom ( lb:hasKind lb:hasPurpose ) .
+lb:fitsSituation a owl:ObjectProperty ; rdfs:domain lb:Item ; rdfs:range lb:Situation ;
+    owl:propertyChainAxiom ( lb:servesPurpose lb:relevantTo ) .
 lb:owns a owl:ObjectProperty ; owl:inverseOf lb:ownedBy .
 lb:StoredItem a owl:Class ; rdfs:subClassOf lb:Item ; rdfs:label "보관 중인 물품" ;
     owl:equivalentClass [ a owl:Restriction ; owl:onProperty lb:status ; owl:hasValue "STORED" ] .
@@ -112,30 +116,48 @@ lb:CHECK_OUT a lb:TaskType ; lb:key "CHECK_OUT" ; rdfs:label "퇴근" ;
 lb:RETRIEVE_ITEMS a lb:TaskType ; lb:key "RETRIEVE_ITEMS" ; rdfs:label "물품 반환" ;
     lb:allowedFrom lb:AT_WORK, lb:OUTSIDE ; lb:storesItems false ; lb:requiresGoal lb:req_keep_badge .
 
+# ---------------------------------------------------------------- situations (2-hop inference)
+lb:sit_driving_out a lb:Situation ; lb:key "driving_out" ; rdfs:label "차량 이동·외근" ;
+    rdfs:comment "차를 타고 이동하거나 외근·드라이브를 나가는 상황" ;
+    lb:cue "외근", "드라이브", "차 타고", "차에 다녀", "차에 갔다", "주차장" .
+lb:sit_dry_weather a lb:Situation ; lb:key "dry_weather" ; rdfs:label "건조한 날씨·보습 필요" ;
+    rdfs:comment "입술이나 피부가 건조하고 트는 상황" ;
+    lb:cue "건조", "입술", "갈라", "텄", "보습", "말랐" .
+lb:sit_focus_audio a lb:Situation ; lb:key "focus_audio" ; rdfs:label "집중·통화·음악 감상" ;
+    rdfs:comment "음악·노래 감상, 온라인 회의, 화상 통화 등 소리를 들어야 하는 상황" ;
+    lb:cue "회의", "미팅", "줌", "통화", "전화", "음악", "노래", "유튜브", "영상", "듣고" .
+lb:sit_energy_boost a lb:Situation ; lb:key "energy_boost" ; rdfs:label "당 보충·졸음 해소" ;
+    rdfs:comment "피곤하거나 졸릴 때, 당이 떨어져 달콤한 간식이 필요한 상황" ;
+    lb:cue "당 떨어", "당 보충", "피곤", "졸려", "졸립", "단 거", "단 게", "달달", "간식", "입이 심심" .
+
 # ---------------------------------------------------------------- purposes and item kinds
 lb:lip_care a lb:Purpose ; lb:key "lip_care" ; rdfs:comment "입술이 건조하거나 입술에 바를 것이 필요함" ;
-    lb:cue "입술", "건조", "텄" .
+    lb:relevantTo lb:sit_dry_weather ;
+    lb:cue "입술", "건조", "텄", "보습", "갈라", "말랐" .
 lb:listen   a lb:Purpose ; lb:key "listen"   ; rdfs:comment "음악, 소리, 통화 등을 들을 도구가 필요함" ;
-    lb:cue "음악", "노래", "통화", "듣고" .
+    lb:relevantTo lb:sit_focus_audio, lb:sit_driving_out ;
+    lb:cue "음악", "노래", "통화", "전화", "회의", "미팅", "듣고" .
 lb:sweet    a lb:Purpose ; lb:key "sweet"    ; rdfs:comment "사탕이나 달콤한 간식이 필요함" ;
-    lb:cue "당 떨어", "단 게", "단 거", "간식", "달달" .
+    lb:relevantTo lb:sit_energy_boost ;
+    lb:cue "당 떨어", "당 보충", "단 게", "단 거", "간식", "달달", "졸려", "피곤" .
 lb:drive    a lb:Purpose ; lb:key "drive"    ; rdfs:comment "차를 운전하거나 차 문을 열기 위해 열쇠가 필요함" ;
-    lb:cue "운전", "차 문", "차에 ", "차 가지러" .
+    lb:relevantTo lb:sit_driving_out ;
+    lb:cue "운전", "차 문", "차에 ", "차 가지러", "주차장", "시동", "외근" .
 
 lb:kind_badge a lb:ItemKind ; lb:key "badge" ; rdfs:label "출입증" ;
-    lb:alias "출입증", "사원증", "신분증", "카드" .
+    lb:alias "출입증", "사원증", "신분증", "카드", "출입카드", "사원카드" .
 lb:kind_lip a lb:ItemKind ; lb:key "lip" ; rdfs:label "립밤" ; lb:hasPurpose lb:lip_care ;
-    lb:alias "립밤", "입술 보습제", "입술 보호제" ;
-    lb:exampleNeed "입술이 건조해", "입술이 말랐어", "입술이 텄어" .
+    lb:alias "립밤", "입술 보습제", "입술 보호제", "립글로즈", "립스틱", "챕스틱" ;
+    lb:exampleNeed "입술이 건조해", "입술이 말랐어", "입술이 텄어", "입술이 갈라져" .
 lb:kind_earphone a lb:ItemKind ; lb:key "earphone" ; rdfs:label "이어폰" ; lb:hasPurpose lb:listen ;
-    lb:alias "이어폰", "에어팟", "버즈", "귀에 끼는 이어폰" ;
-    lb:exampleNeed "음악을 듣고 싶어", "노래 듣고 싶어", "통화할 때 쓸 게 필요해" .
+    lb:alias "이어폰", "이어폰 케이스", "에어팟", "버즈", "헤드셋", "무선 이어폰", "귀에 끼는 이어폰" ;
+    lb:exampleNeed "음악을 듣고 싶어", "노래 듣고 싶어", "통화할 때 쓸 게 필요해", "온라인 회의 들어가야 해" .
 lb:kind_candy_can a lb:ItemKind ; lb:key "candy_can" ; rdfs:label "사탕캔" ; lb:hasPurpose lb:sweet ;
-    lb:alias "사탕캔", "사탕 통", "사탕 담긴 통", "사탕", "캔디" ;
-    lb:exampleNeed "당 떨어져", "단 게 먹고 싶어" .
+    lb:alias "사탕캔", "사탕 통", "사탕통", "사탕 담긴 통", "사탕", "캔디", "캔디통" ;
+    lb:exampleNeed "당 떨어져", "단 게 먹고 싶어", "졸려 죽겠어" .
 lb:kind_car_key a lb:ItemKind ; lb:key "car_key" ; rdfs:label "차키" ; lb:hasPurpose lb:drive ;
-    lb:alias "차키", "차 키", "자동차 키", "자동차 열쇠", "차 열쇠" ;
-    lb:exampleNeed "운전해야 돼", "차 문을 열어야 해" .
+    lb:alias "차키", "차 키", "자동차 키", "자동차키", "자동차 열쇠", "차 열쇠", "스마트키" ;
+    lb:exampleNeed "운전해야 돼", "차 문을 열어야 해", "주차장 갔다 올게" .
 
 # ---------------------------------------------------------------- locations (ids = SQLite items.location)
 lb:drawer_1 a lb:Drawer ; lb:locationId "drawer:main:level:1" ; lb:level 1 ; lb:capacity 4 ; rdfs:label "1층 서랍" .

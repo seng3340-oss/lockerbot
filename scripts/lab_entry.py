@@ -1632,7 +1632,12 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
     badge_class = f"{user}_card"
     vision.accept_any_card_as(badge_class if args.accept_any_card else None)
     dialog.say(f"안녕하세요, {display}님. 만나서 반가워요. 오늘은 어떤 일로 오셨나요?")
-    intent = dialog.ask_task(display, resolve_arrival=lambda: lab_world.arrival_task(user, args.db))
+    intent = dialog.ask_task(
+        display,
+        resolve_arrival=lambda: lab_world.arrival_task(user, args.db),
+        world_context=lab_world.world_context(user, args.db),
+        answer_query=lambda qt, qi: lab_world.answer_query(user, args.db, qt, qi),
+    )
     if intent is None:
         dialog.say("용건을 확인하지 못했어요. 처음부터 다시 불러 주세요.")
         raise RuntimeError("출근 또는 외출 후 복귀 요청을 확인하지 못했습니다.")
@@ -1978,7 +1983,12 @@ def main():
             vision.accept_any_card_as(f"{user}_card" if args.accept_any_card else None)
             dialog = DIALOG or new_dialog(args)
             dialog.say(f"안녕하세요, {display}님. 오늘은 어떤 일로 오셨나요?")
-            intent = dialog.ask_task(display, resolve_arrival=lambda: lab_world.arrival_task(user, args.db))
+            intent = dialog.ask_task(
+                display,
+                resolve_arrival=lambda: lab_world.arrival_task(user, args.db),
+                world_context=lab_world.world_context(user, args.db),
+                answer_query=lambda qt, qi: lab_world.answer_query(user, args.db, qt, qi),
+            )
             print(f"[용건] {intent}", flush=True)
             if intent == "CHECK_IN":
                 dialog.say("출입증을 카메라에 보여 주세요.")

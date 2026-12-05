@@ -132,11 +132,13 @@ def build_problem_from_goals(world, user, goal, presented=(), costs=None):
     notes = []
 
     macro_goals = world.rows("task_goals", task=task)
+    # Explicit INCLUDE_ONLY selection_mode (e.g. "퇴근할게 차키랑 립밤만 줘") suppresses macro default '*'
+    explicit_include_only = goal.get("selection_mode") == "INCLUDE_ONLY" and bool(tray["exp"])
     for row in macro_goals:
         if row["strength"] != "default":
             continue
         when, pred, ref = parse_spec(row["goal"])
-        if (when, pred) == ("at_end", "onTray") and not (notray["wild"] or keep["wild"]):
+        if (when, pred) == ("at_end", "onTray") and not (notray["wild"] or keep["wild"] or explicit_include_only):
             (tray["wild"] if ref == WILDCARD else tray["exp"]).update(resolve(ref, strict=False))
 
     conflict = tray["exp"] & (notray["exp"] | keep["exp"])

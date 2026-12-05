@@ -120,7 +120,9 @@ def apply(world, decision, pending=None):
     outside = decision.get("outside") == "YES"
     if (scope == "ONLY" or action == "RETURN") and not take and not outside and scope != "ALL":
         return result("ASK", "어떤 물품을 돌려드릴까요?")
-    return_all = scope == "ALL" or (scope == "DEFAULT" and action == "CHECK_OUT")
+    # Fix: when scope=="ALL" AND explicit include items are present (e.g., "A 빼고 B,C만 줘" mis-tagged as ALL),
+    # honor explicit `take` instead of silently leaking every other stored item.
+    return_all = (scope == "ALL" and not take) or (scope == "DEFAULT" and action == "CHECK_OUT" and not take)
     selected = ((stored if return_all else take) - leave) & stored
     if scope == "NONE":
         selected.clear()

@@ -72,7 +72,10 @@ class DialogueNode(Node):
         self.audio_source = p("audio_source", "mic").value
         self.audio_file = p("audio_file", "").value
         self.mic_device = p("mic_device", "").value
-        self.interpreter_name = p("interpreter", "laya").value
+        self.interpreter_name = p("interpreter", "rules+neuro").value
+        self.stt_backend = p("stt_backend", "whisper").value
+        self.confidence_threshold = p("confidence_threshold", 0.85).value
+        self.confirm_on_asr_correction = p("confirm_on_asr_correction", True).value
         self.openai_env = p("openai_env_file", "").value
         if not self.openai_env:     # default: <lockerbot repo>/.env (same file the lab scripts use)
             candidate = model_dir(self.models).parents[1] / ".env"
@@ -113,6 +116,7 @@ class DialogueNode(Node):
         self.session_id = ""
         self.session_expires = 0.0
         self.pending = ""
+        self.pending_task = None       # KnowNo confirmation: (plan, utterance) waiting for YES/NO
         self.tries = 0
         self.deadline = 0.0
         self.question = None
@@ -167,14 +171,19 @@ class DialogueNode(Node):
                 self.get_logger().error(f"Laya를 불러오지 못해 {name} 대신 rules+gpt 를 씁니다: {error}")
                 name = "rules+gpt"
                 self.interpreter_name = name
-        pipeline = build_pipeline(name, self.router, self.openai_env or None, self.gpt_model or None,
-                                  self.laya_threshold)
+        pipeline = build_pipeline(
+            name, self.router, self.openai_env or None, self.gpt_model or None,
+            self.laya_threshold,
+            confidence_threshold=self.confidence_threshold,
+            confirm_on_asr_correction=self.confirm_on_asr_correction,
+        )
         self.pipeline = pipeline
         self.token_total = {"input": 0, "output": 0, "calls": 0}
 
         def interpret(context):
-            trace = pipeline(context["transcript"], self.pending or None, self.user_item_kinds,
-                             self.explore if self.world_user else None)
+            explorer = (self.neuro_world_context if name in ("rules+neuro", "neuro_symbolic")
+                        else (self.explore if self.world_user else None))
+            trace = pipeline(context["transcript"], self.pending or None, self.user_item_kinds, explorer)
             self.last_trace = trace
             tokens = trace.tokens
             if tokens["input"]:
@@ -211,7 +220,13 @@ class DialogueNode(Node):
             return None
         from .voice_input import VoiceSession
         try:
-            return VoiceSession(self.models or None, wake_threshold=self.wake_threshold)
+            return VoiceSession(
+                self.models or None,
+                wake_threshold=self.wake_threshold,
+                stt_backend=self.stt_backend,
+                env_file=self.openai_env or None,
+                bias_prompt=self.build_stt_bias_prompt,
+            )
         except Exception as error:  # noqa: BLE001 - keep text input working without audio
             self.get_logger().error(f"음성 입력을 켜지 못했어요 ({error}). ~/text_input 으로만 동작합니다.")
             return None
@@ -328,6 +343,7 @@ class DialogueNode(Node):
     def end_turn(self):
         """Back to wake-word mode, or to waiting for the task when a goal is running."""
         self.pending = ""
+        self.pending_task = None
         self.tries = 0
         self.question = None
         self.state = TASK if self.goal_handle is not None else IDLE
@@ -440,6 +456,28 @@ class DialogueNode(Node):
         kinds = sorted({r["kind"] for r in rows or [] if r.get("kind") in ITEMS})
         return kinds or None
 
+    def build_stt_bias_prompt(self):
+        from .contextual_stt import build_bias_prompt
+        stored_names = []
+        if self.world_user:
+            rows = self.world_query("stored_items", user=self.world_user, timeout=0.4) or []
+            stored_names = [r["name"] for r in rows if r.get("name")]
+        return build_bias_prompt(stored_names)
+
+    def neuro_world_context(self, _text=None):
+        """Non-restrictive world context for NeuroSymbolicStage (stored items + locations + attendance)."""
+        if not self.world_user:
+            return None
+        stored = self.world_query("stored_items", user=self.world_user, timeout=0.4) or []
+        locs = {r["location"]: r["label"] for r in (self.world_query("locations", timeout=0.4) or [])}
+        att_rows = self.world_query("attendance", user=self.world_user, timeout=0.4) or []
+        enriched = [{**r, "loc_label": locs.get(r.get("location"), r.get("location") or "")} for r in stored]
+        return {
+            "user": self.world_user,
+            "attendance": att_rows[0]["state"] if att_rows else "OFF_DUTY",
+            "stored_items": enriched,
+        }
+
     def explore(self, text):
         """Explorer (world SPARQL, no LLM): this user's items the sentence refers to + a hint."""
         result = self.world_query("explore", user=self.world_user, text=text, timeout=0.5)
@@ -459,6 +497,23 @@ class DialogueNode(Node):
         return {**parsed, "intent": intent} if intent else parsed
 
     def handle_utterance(self, text):
+        # Handle KnowNo pending task confirmation first
+        if self.pending_task is not None:
+            short = answers.short_answer(text)
+            if short == "YES":
+                plan, orig_text = self.pending_task
+                self.pending_task = None
+                self.say(plan.reply)
+                self.repairs = 0
+                self.send_task(plan, orig_text)
+                return
+            if short == "NO":
+                self.pending_task = None
+                self.say("알겠어요. 요청을 취소하고 물품은 그대로 보관할게요.")
+                self.end_turn()
+                return
+            self.pending_task = None
+
         context = {"transcript": text, "catalog": ITEMS, "ontology": ONTOLOGY,
                    "pending_offer": ITEMS.get(self.pending)}
         started = time.perf_counter()
@@ -474,9 +529,14 @@ class DialogueNode(Node):
                                f"({time.perf_counter() - started:.2f}s)")
         self.publish_status("plan", parsed=parsed, plan=plan.__dict__)
         if plan.kind == "QUERY":
-            self.say(self.answer_query(plan.include))
+            self.say(self.answer_query(plan.include, parsed.get("query_type", "STORED_LIST")))
             self.end_turn()
         elif plan.kind == "TASK":
+            if parsed.get("needs_confirmation") and parsed.get("confirmation_question"):
+                self.pending_task = (plan, parsed.get("repaired_utterance") or text)
+                self.say(parsed["confirmation_question"])
+                self.listen(LISTENING)
+                return
             self.say(plan.reply)
             self.repairs = 0
             self.send_task(plan, text)
@@ -493,17 +553,28 @@ class DialogueNode(Node):
             self.say(plan.reply)
             self.end_turn()
 
-    def answer_query(self, item_kinds):
-        if not self.world_user or len(item_kinds) != 1:
+    def answer_query(self, item_kinds, query_type="STORED_LIST"):
+        if not self.world_user:
             return "현재 요청하신 상태를 확인할 수 없어요."
         rows = self.world_query("stored_items", user=self.world_user, timeout=0.4)
         if rows is None:
             return "지금은 보관 기록을 조회할 수 없어요."
-        kind = item_kinds[0]
-        name = ITEMS[kind]
-        if any(row.get("kind") == kind for row in rows):
-            return f"보관 기록에 {name}이 있어요."
-        return f"현재 보관 기록에서 {name}을 찾지 못했어요."
+        locs = {r["location"]: r["label"] for r in (self.world_query("locations", timeout=0.4) or [])}
+        if item_kinds:
+            parts = []
+            for kind in item_kinds:
+                name = ITEMS.get(kind, kind)
+                found = next((r for r in rows if r.get("kind") == kind), None)
+                if found:
+                    loc_label = locs.get(found.get("location"), found.get("location") or "보관함")
+                    parts.append(f"{name}은(는) {loc_label}에 보관 중이에요.")
+                else:
+                    parts.append(f"현재 보관 기록에서 {name}을(를) 찾지 못했어요.")
+            return " ".join(parts)
+        if not rows:
+            return "현재 보관 중인 물품이 없어요."
+        summary = ", ".join(f"{r['name']}({locs.get(r.get('location'), r.get('location') or '보관함')})" for r in rows)
+        return f"현재 보관 중인 물품은 {summary}입니다."
 
     def send_task(self, plan: Plan, utterance):
         if not self.task_client.wait_for_server(timeout_sec=self.service_timeout):

@@ -108,6 +108,48 @@ SELECT ?kind ?name ?alias ?purpose WHERE {
 SELECT ?purpose ?description WHERE { ?p a lb:Purpose ; lb:key ?purpose ; rdfs:comment ?description . }
 ORDER BY ?purpose"""),
 
+    # 용도 단서 (Explorer 시맨틱 추론용)
+    "purpose_cues": ("", """
+SELECT ?purpose ?description ?cue WHERE {
+  ?p a lb:Purpose ; lb:key ?purpose ; rdfs:comment ?description .
+  OPTIONAL { ?p lb:cue ?cue }
+} ORDER BY ?purpose ?cue"""),
+
+    # 상황 개념 및 단서 (2-hop 추론 lb:fitsSituation 용)
+    "situations": ("", """
+SELECT ?situation ?label ?description ?cue WHERE {
+  ?s a lb:Situation ; lb:key ?situation ; rdfs:label ?label ; rdfs:comment ?description .
+  OPTIONAL { ?s lb:cue ?cue }
+} ORDER BY ?situation ?cue"""),
+
+    # 이 직원의 보관 물품 중 상황 ?situation 에 맞는 물품은? (OWL-RL 2-hop: hasKind o hasPurpose o relevantTo)
+    "items_for_situation": ("user situation", """
+SELECT DISTINCT ?item ?kind ?name ?location WHERE {
+  ?u lb:userId ?user . ?sit lb:key ?situation .
+  ?i lb:ownedBy ?u ; lb:fitsSituation ?sit ; lb:hasKind ?k ; lb:status "STORED" ; lb:itemId ?item ; rdfs:label ?name .
+  ?k lb:key ?kind .
+  OPTIONAL { ?i lb:storedAt ?l . ?l lb:locationId ?location }
+} ORDER BY ?item"""),
+
+    # 이 직원의 전체 물품 (상태 무관, 위치 라벨 포함)
+    "all_user_items": ("user", """
+SELECT ?item ?kind ?name ?status ?location ?loc_label WHERE {
+  ?u lb:userId ?user .
+  ?i lb:ownedBy ?u ; lb:itemId ?item ; lb:status ?status ; lb:hasKind ?k ; rdfs:label ?name .
+  ?k lb:key ?kind .
+  OPTIONAL { ?i lb:storedAt ?l . ?l lb:locationId ?location . OPTIONAL { ?l rdfs:label ?loc_label } }
+} ORDER BY ?item"""),
+
+    # 특정 위치(1층/2층 서랍 등)에 보관 중인 물품 목록
+    "drawer_contents": ("location", """
+SELECT ?item ?kind ?name ?owner_id ?owner_name WHERE {
+  ?l lb:locationId ?location .
+  ?i lb:storedAt ?l ; lb:status "STORED" ; lb:itemId ?item ; rdfs:label ?name ;
+     lb:hasKind ?k ; lb:ownedBy ?u .
+  ?k lb:key ?kind .
+  ?u lb:userId ?owner_id ; rdfs:label ?owner_name .
+} ORDER BY ?item"""),
+
     # 행동 카탈로그: 플래너 비용과 ExecuteRobotStep 연산
     "action_catalog": ("", """
 SELECT ?action ?operation ?duration WHERE {

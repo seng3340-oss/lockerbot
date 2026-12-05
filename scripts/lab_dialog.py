@@ -66,6 +66,7 @@ class Dialog:
         self._prewarm_ok = runner is None  # a test double has no real microphone process to warm up
         self._runner = runner or self._subprocess
         self._mic_failed = False
+        self.last_task = None
         self._listener = None
         atexit.register(self.close)
 
@@ -195,9 +196,11 @@ class Dialog:
         text = self.input_fn("🙂 나(입력): ").strip()
         return text
 
-    def understand(self, text, employee, *, attendance="OFF_DUTY", pending_offer=None):
-        """Intent dict from the GPT-4o interpreter, or None when it cannot be reached."""
+    def understand(self, text, employee, *, attendance="OFF_DUTY", pending_offer=None, world_context=None):
+        """Intent dict from the Neuro-Symbolic GPT-4o interpreter, or None when unreachable."""
         payload = {"transcript": text, "employee": employee, "attendance": attendance, "pending_offer": pending_offer}
+        if world_context is not None:
+            payload["world_context"] = world_context
         try:
             value = self._marker(self._runner(["intent"], stdin=json.dumps(payload, ensure_ascii=False), timeout=40),
                                  "LOCKERBOT_INTENT")
@@ -206,7 +209,8 @@ class Dialog:
             return None
 
     # ------------------------------------------------------------------ conversations
-    def ask_task(self, employee, *, attendance="OFF_DUTY", attempts=3, resolve_arrival=None):
+    def ask_task(self, employee, *, attendance="OFF_DUTY", attempts=3, resolve_arrival=None,
+                 world_context=None, answer_query=None):
         """'무슨 일이신가요?' -> one of CHECK_IN / RESUME / GO_OUT / CHECK_OUT / RETURN / NEED, or None.
 
         resolve_arrival(): optional world lookup for "나 왔어" -> 'CHECK_IN' / 'RESUME' / None (ask)."""
@@ -215,16 +219,29 @@ class Dialog:
             if not text:
                 self.say("잘 듣지 못했어요. 한 번 더 말씀해 주시겠어요?")
                 continue
-            parsed = self.understand(text, employee, attendance=attendance)
+            parsed = self.understand(text, employee, attendance=attendance, world_context=world_context)
             intent = parsed["intent"] if parsed else keyword_intent(text)
+            if intent == "QUERY":
+                reply = (answer_query(parsed.get("query_type", "STORED_LIST"), parsed.get("query_items") or parsed.get("include") or ())
+                         if answer_query else (parsed.get("reply_tts") or "보관 상태를 확인해 드릴게요."))
+                self.say(reply)
+                continue
             if intent == "ARRIVAL":
                 resolved = resolve_arrival() if resolve_arrival else None
                 if resolved in ("CHECK_IN", "RESUME"):
                     self.say("출근을 도와드릴게요." if resolved == "CHECK_IN" else "외출에서 돌아오셨군요. 복귀를 도와드릴게요.")
+                    self.last_task = {"text": text, "parsed": parsed}
                     return resolved
                 self.say("출근하시는 건가요, 아니면 외출하고 돌아오신 건가요?")
                 continue
             if intent in TASK_INTENTS:
+                # KnowNo Uncertainty Gate: confirm before proceeding when STT typo was repaired or confidence is low
+                if parsed and parsed.get("needs_confirmation") and parsed.get("confirmation_question"):
+                    confirmed = self.ask_yes_no(parsed["confirmation_question"], employee)
+                    if confirmed is not True:
+                        self.say("알겠어요. 원하시는 용건이나 물품을 다시 말씀해 주세요.")
+                        continue
+                self.last_task = {"text": (parsed or {}).get("repaired_utterance") or text, "parsed": parsed}
                 return intent
             self.say("죄송해요, 잘 이해하지 못했어요. 출근, 외출, 복귀, 퇴근 중에 어떤 일이신지 말씀해 주세요.")
         return None

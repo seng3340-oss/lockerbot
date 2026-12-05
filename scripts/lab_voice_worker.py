@@ -54,7 +54,6 @@ def _short_endpoint():
 def listen(timeout: float, armed: bool = False) -> None:
     """Listen for one sentence. `armed` loads everything first, prints LOCKERBOT_READY and waits for a
     ``go <seconds>`` line on stdin, so the slow model loading can overlap with the robot speaking."""
-    import sounddevice
 
     _short_endpoint()
     from voice_input import FRAME_BYTES, VoiceSession
@@ -68,17 +67,18 @@ def listen(timeout: float, armed: bool = False) -> None:
             return
         parts = line.split()
         timeout = float(parts[1]) if len(parts) > 1 else timeout
-    device = os.environ.get("VOICE_MIC_DEVICE")
-    if device is not None and device.isdecimal():
-        device = int(device)
+    from contextlib import closing
+    import lab_mic
+
+    device, _, _ = lab_mic.resolve()  # VOICE_MIC_DEVICE (set by lab_entry --mic), default: C270 if plugged in
     print("[마이크] 말씀해 주세요.", file=sys.stderr, flush=True)
     import time
 
     deadline = time.monotonic() + timeout
-    with sounddevice.RawInputStream(samplerate=16000, channels=1, dtype="int16", device=device,
-                                    blocksize=FRAME_BYTES // 2) as stream:
-        while time.monotonic() < deadline:
-            raw, overflow = stream.read(FRAME_BYTES // 2)
+    with closing(lab_mic.frames(FRAME_BYTES, device)) as stream:  # 16 kHz frames, C270 decimated from 48 kHz
+        for raw, overflow in stream:
+            if time.monotonic() >= deadline:
+                break
             if overflow:
                 voice.ready(follow_up=True)
                 continue

@@ -369,11 +369,12 @@ class PushResultReportTests(unittest.TestCase):
 class FinalDefaultsTests(unittest.TestCase):
     """No command-line switch is needed: the tested behaviour is the default."""
 
-    def test_wall_push_is_on_by_default_and_has_only_an_off_switch(self):
-        self.assertTrue(lab.LabMotion.wall_push)
+    def test_wall_push_is_opt_in(self):
+        self.assertFalse(lab.LabMotion.wall_push)
         source = Path(lab.__file__).read_text()
         self.assertIn('"--no-wall-push"', source)
-        for removed in ("--wall-push\"", "--push-all", "--push-lower", "--push-force", "--strict-depth",
+        self.assertIn('"--wall-push"', source)
+        for removed in ("--push-all", "--push-lower", "--push-force", "--strict-depth",
                         "--place-gap-mm", "--card-min-height-mm", "--card-clear-mm"):
             self.assertNotIn(removed, source, removed)
 
@@ -431,6 +432,14 @@ class PlaceLowerTests(unittest.TestCase):
         final = self.activity.line.call_args.args[0]
         self.assertAlmostEqual(self.TARGET[2] + 3., final[2])  # target was 3 mm below the floor mark; back to 0
 
+    def test_without_a_force_reading_the_extra_drawer_drop_is_taken_back_too(self):
+        motion = self.make(-3.)
+        self.activity.calibrate.side_effect = RuntimeError("외력 서비스에 연결하지 못했습니다")
+        motion.lower_to_place(self.TARGET, lab.DRAWER_PLACE_EXTRA_DOWN_MM)
+        self.activity.guarded.assert_not_called()
+        final = self.activity.line.call_args.args[0]
+        self.assertAlmostEqual(self.TARGET[2] + 3. + lab.DRAWER_PLACE_EXTRA_DOWN_MM, final[2])  # back to the camera floor
+
     def test_other_errors_of_the_descent_are_not_swallowed(self):
         motion = self.make(-3.)
         self.activity.guarded.side_effect = RuntimeError("도착 확인 실패")
@@ -454,6 +463,8 @@ class PushExecutionTests(unittest.TestCase):
         motion.save_occupancy_image = Mock()
         motion.robot.tcp.return_value = ([0., 0., 100., 0., 180., 0.], 0)
         motion.wall_push, motion.pushable_labels = True, ("car_key", "ear_phone_case")
+        motion.teaching["tray_scan"] = {"joints": [0.] * 6}
+        motion.robot.camera_target_joints.side_effect = lambda pose, current, solution: np.zeros(6)
         self.motion = motion
 
     def push(self, distance=40.):
@@ -466,7 +477,7 @@ class PushExecutionTests(unittest.TestCase):
         plain = [c.kwargs["speed"] for c in self.activity.line.mock_calls]
         self.assertEqual([30., 30.], plain)  # fast part of the descent, lift
         grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
-        self.assertEqual(["c", "o"], grippers)
+        self.assertEqual(["c", str(lab.RG2_IDLE_OPENING)], grippers)
         calls = self.activity.mock_calls
         self.assertLess(calls.index(call.robot.gripper("c")), calls.index(call.calibrate(unittest.mock.ANY)))
         self.assertLess(calls.index(call.calibrate(unittest.mock.ANY)), min(
@@ -508,7 +519,7 @@ class PushExecutionTests(unittest.TestCase):
         self.motion.execute_push(record(), self.push(40.))
         self.assertEqual(3, self.activity.guarded.call_count)
         self.assertEqual(30., self.activity.line.mock_calls[-1].kwargs["speed"])  # the lift still happened
-        self.assertEqual("o", self.activity.robot.gripper.mock_calls[-1].args[0])
+        self.assertEqual(str(lab.RG2_IDLE_OPENING), self.activity.robot.gripper.mock_calls[-1].args[0])
 
     def test_too_much_external_force_stops_the_push_and_the_gripper_lifts_away(self):
         from lab_push_force import PushForceExceeded
@@ -524,7 +535,7 @@ class PushExecutionTests(unittest.TestCase):
         self.assertIs(False, self.motion.execute_push(record(), self.push(40.)))
         self.activity.guarded.assert_not_called()
         self.assertEqual([], [c for c in self.activity.line.mock_calls])  # never moved down to the item
-        self.assertEqual("o", self.activity.robot.gripper.mock_calls[-1].args[0])
+        self.assertEqual(str(lab.RG2_IDLE_OPENING), self.activity.robot.gripper.mock_calls[-1].args[0])
 
     def test_an_unstable_rest_reading_also_refuses_the_push(self):
         self.activity.calibrate.side_effect = ValueError("정지 상태 외력 값이 불안정합니다")

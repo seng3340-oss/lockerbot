@@ -120,6 +120,12 @@ class FaceDecisionTests(unittest.TestCase):
         frames = [[self.face("jihwan")], [self.face("Unknown")], [self.face("jihwan")], [self.face("jihwan")]]
         self.assertEqual("jihwan", self.make(frames).get_face(timeout=2))
 
+    def test_slow_frames_still_reach_a_decision(self):
+        vision = self.make([[self.face("jihwan")]] * 3)
+        clock = iter([0., 0., 4., 8., 12., 16., 20.])  # 4 s per frame (busy PC): wider than the 2.5 s window
+        with patch.object(vm.time, "monotonic", lambda: next(clock)):
+            self.assertEqual("jihwan", vision.get_face(timeout=30))
+
     def test_two_different_registered_people_alternating_are_never_accepted(self):
         frames = [[self.face("jihwan")], [self.face("soeun")]] * 100
         vision = self.make(frames)
@@ -139,11 +145,33 @@ class FaceDecisionTests(unittest.TestCase):
         self.assertIn("face too small or low score", text)
         self.assertIn("best detector score 0.90", text)
 
+    def test_closest_central_face_stays_selected_when_a_bystander_moves_closer(self):
+        presenter = {**self.face("jihwan"), "bbox": [210, 100, 290, 200]}
+        bystander = {**self.face("soeun"), "bbox": [325, 100, 405, 200]}
+        vision = self.make([[presenter, bystander]] * 3)
+        image = np.zeros((300, 500, 3), np.uint8)
+        first = np.full(image.shape[:2], 600.)
+        first[100:200, 325:405] = 1000.
+        later = first.copy()
+        later[100:200, 325:405] = 400.
+        frames = iter([first, later, later])
+        vision._read = lambda: (image, next(frames))
+        self.assertEqual("jihwan", vision.get_face(timeout=2))
+
     def test_several_genuine_faces_in_view_are_not_decided(self):
         vision = self.make([[self.face("jihwan"), self.face("soeun")]])
         with self.assertRaises(vm.LabVisionTimeout) as caught:
             vision.get_face(timeout=.2)
         self.assertIn("2 faces", str(caught.exception))
+
+    def test_tracked_face_resets_after_disappearing_so_real_user_can_be_confirmed(self):
+        transient = {**self.face("Unknown"), "bbox": [160, 100, 240, 200]}
+        presenter = {**self.face("jihwan"), "bbox": [270, 100, 350, 200]}
+        vision = self.make([[transient], [presenter], [presenter], [presenter], [presenter], [presenter], [presenter]])
+        image = np.zeros((300, 500, 3), np.uint8)
+        depth = np.full(image.shape[:2], 600.)
+        vision._read = lambda: (image, depth)
+        self.assertEqual("jihwan", vision.get_face(timeout=2))
 
 
 class BadgeWithoutColorFinderTests(unittest.TestCase):

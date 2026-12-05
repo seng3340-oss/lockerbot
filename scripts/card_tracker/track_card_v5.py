@@ -392,11 +392,12 @@ def execute_card_grasp(robot, view, plan):
     print("[집기] 카드 확인 자세로 복귀해 RG2를 열었어.", flush=True)
 
 
-def prepare_handover(robot, poses):
+def prepare_handover(robot, poses, *, opening="o"):
     """실기 시작 시 그리퍼를 먼저 열고 저장한 대기 자세로 이동한다."""
     robot.require_standby()
-    print("[시작 준비] RG2 열기.", flush=True)
-    robot.gripper("o")
+    print("[시작 준비] RG2 열기." if opening == "o" else
+          f"[시작 준비] RG2 {int(opening) / 10:g} mm 열기.", flush=True)
+    robot.gripper(opening)
     restore_waiting_view(robot, poses)
 
 

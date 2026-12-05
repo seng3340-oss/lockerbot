@@ -84,7 +84,9 @@ _STATUS_QUERY = re.compile(
 )
 _ACTION_REQUEST = re.compile(
     r"(?:해\s*주|해\s*줘|해\s*줄|해주세요|꺼내\s*(?:주|줘|줄)|돌려\s*(?:주|줘|줄)|"
-    r"가져다\s*(?:주|줘|줄)|건네\s*(?:주|줘|줄)|부탁해|부탁드)"
+    r"가져다\s*(?:주|줘|줄)|건네\s*(?:주|줘|줄)|부탁해|부탁드|"
+    # a request phrased as a question: "립밤 좀 줄 수 있어?", "꺼내 주실 수 있나요?" is not a status query
+    r"(?:주|줄|주실|줄\s*래)\s*수\s*(?:있|없))"
 )
 _CANCEL = re.compile(
     r"(?:취소(?:해|할|해\s*줘|할게)?[.!?]*$|"

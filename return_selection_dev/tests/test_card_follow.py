@@ -322,7 +322,7 @@ class WristTests(unittest.TestCase):
 class ProjectDefaultsTests(unittest.TestCase):
     def test_project_defaults_are_the_values_tested_on_the_robot_and_still_arrive(self):
         p = cf.Params()
-        self.assertEqual((p.max_speed, p.max_ang_speed, p.rotate_within_mm, p.stage_mm), (40.0, 15.0, 400.0, 0.0))
+        self.assertEqual((p.max_speed, p.max_ang_speed, p.rotate_within_mm, p.stage_mm), (40.0, 15.0, 400.0, 80.0))
         cf.check_stopping_margin(p)
         result, *_ = cf.run_simulation("still", replace(p, max_seconds=30.0))
         self.assertEqual(result.outcome, "ARRIVED")
@@ -362,7 +362,11 @@ class LabEntryFollowTests(unittest.TestCase):
         motion.follow_card = Mock()
         self.store(motion, tracker)
         motion.follow_card.assert_not_called()
-        tracker.move_camera_view.assert_called_once_with(self.view, self.approach)
+        tracker.move_camera_view.assert_called_once_with(
+            self.view, self.approach,
+            speed_deg_s=lab.CARD_APPROACH_ROTATE_SPEED_DEG_S,
+            accel_deg_s2=lab.CARD_APPROACH_ROTATE_ACCEL_DEG_S2,
+        )
 
     def test_follow_result_is_used_and_moves_from_where_the_stream_stopped(self):
         motion, tracker = self.motion(), Mock()
@@ -372,7 +376,11 @@ class LabEntryFollowTests(unittest.TestCase):
         new = ([700.] * 6, [710.] * 6, [720.] * 6)
         motion.follow_card = Mock(return_value=new)
         self.store(motion, tracker)
-        tracker.move_camera_view.assert_called_once_with(stopped, new[0])
+        tracker.move_camera_view.assert_called_once_with(
+            stopped, new[0],
+            speed_deg_s=lab.CARD_APPROACH_ROTATE_SPEED_DEG_S,
+            accel_deg_s2=lab.CARD_APPROACH_ROTATE_ACCEL_DEG_S2,
+        )
         self.assertEqual(motion.enter_card.call_args.args[1:4], new)
 
     def test_follow_declined_falls_back_to_the_old_route(self):
@@ -380,10 +388,15 @@ class LabEntryFollowTests(unittest.TestCase):
         motion.card_follow = True
         motion.follow_card = Mock(return_value=None)
         self.store(motion, tracker)
-        tracker.move_camera_view.assert_called_once_with(self.view, self.approach)
+        tracker.move_camera_view.assert_called_once_with(
+            self.view, self.approach,
+            speed_deg_s=lab.CARD_APPROACH_ROTATE_SPEED_DEG_S,
+            accel_deg_s2=lab.CARD_APPROACH_ROTATE_ACCEL_DEG_S2,
+        )
 
-    def follow_card(self, mode=1, outcome="ARRIVED", preflight=(True,)):
+    def follow_card(self, mode=1, outcome="ARRIVED", preflight=(True,), params=None):
         motion, tracker = self.motion(), Mock()
+        motion.card_follow_params = params
         tracker.check_segments.side_effect = list(preflight)
         tracker.tcp.return_value = ([650.] * 6, 2)
         stream = Mock()
@@ -408,16 +421,22 @@ class LabEntryFollowTests(unittest.TestCase):
         self.assertEqual(value, (self.approach, self.grasp, self.retreat))
         stream.end.assert_called_once()
         motion.card_vision.follow_perception.return_value.stop.assert_called_once()
-        self.assertEqual(follow.call_args.args[5].stage_mm, 0.0)
+        self.assertEqual(follow.call_args.args[5].stage_mm, lab.CARD_FOLLOW_STAGE_MM)
 
     def test_singular_center_card_switches_to_the_wrist_fixed_approach(self):
         from track_card_v2 import PathRejected
-        value, motion, tracker, stream, follow = self.follow_card(preflight=(PathRejected("J5 8.9° → 7.2°"), True))
+        value, motion, tracker, stream, follow = self.follow_card(
+            preflight=(PathRejected("J5 8.9° → 7.2°"), True),
+            params=cf.Params(stage_mm=0.0),
+        )
         self.assertEqual(follow.call_args.args[5].stage_mm, lab.CARD_FOLLOW_STAGE_MM)
 
     def test_both_paths_rejected_declines(self):
         from track_card_v2 import PathRejected
-        value, *_ , follow = self.follow_card(preflight=(PathRejected("a"), PathRejected("b")))
+        value, *_ , follow = self.follow_card(
+            preflight=(PathRejected("a"), PathRejected("b")),
+            params=cf.Params(stage_mm=0.0),
+        )
         self.assertIsNone(value)
         follow.assert_not_called()
 

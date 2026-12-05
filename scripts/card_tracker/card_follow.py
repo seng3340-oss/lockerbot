@@ -247,7 +247,7 @@ class Params:
     # 손목 특이점(J5≈0) 근처에서 servol 을 계속 보내면 컨트롤러가 J6 속도를 NaN 으로 계산해 보호 정지했다
     # (실측 2026-12-03: 알람 1908 'velocity ff=-nan', 상태 3). J5 가 이 각도 안으로 들어오면 스트림을 멈춘다(lab_entry 가 관측 자세로 돌아가 다시 시도).
     singular_margin_deg: float = 15.0
-    stage_mm: float = 0.0             # >0: 스트림은 손목을 돌리지 않고 카드 앞 접근점에서 이만큼 물러난 점까지, 나머지는 MoveJ
+    stage_mm: float = 80.0            # >0: 스트림 중 손목을 고정해 카드 면을 계속 보고, 접근점 80 mm 앞에서 MoveJ로 손목 회전 후 진입
     follow_radius_mm: float = 150.0
     max_seconds: float = 20.0
     max_tick_s: float = 0.25

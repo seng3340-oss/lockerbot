@@ -259,14 +259,13 @@ class FaceRetryTests(unittest.TestCase):
             user = lab.wait_for_registered_face(robot, vision, dialog, poses, args)
         return user, robot, dialog, wake, poses, LabVisionTimeout
 
-    def test_a_timeout_lowers_the_head_waits_again_and_the_next_call_succeeds(self):
+    def test_a_timeout_retries_at_the_same_pose_without_another_wake_word(self):
         from lab_entry_vision import LabVisionTimeout
         user, robot, dialog, wake, poses, _ = self.run_flow([LabVisionTimeout("no face"), "jihwan"])
         self.assertEqual("jihwan", user)
-        self.assertEqual(2, wake.call_count)  # waited for the wake word a second time
-        self.assertEqual([call(poses["waiting"], poses["greeting"]), call(poses["greeting"], poses["waiting"]),
-                          call(poses["waiting"], poses["greeting"])], robot.move_camera_view.call_args_list)
-        self.assertTrue(any("얼굴을 확인하지 못했어요" in str(c) for c in dialog.say_during.call_args_list))
+        self.assertEqual(1, wake.call_count)
+        self.assertEqual([call(poses["waiting"], poses["greeting"])], robot.move_camera_view.call_args_list)
+        dialog.say.assert_any_call("카메라 중앙에 한 분만 서서 바라봐 주세요.", prewarm=False)
 
     def test_an_unregistered_face_does_the_same_instead_of_stopping(self):
         user, robot, dialog, wake, poses, _ = self.run_flow(["Unknown", "soeun"])
@@ -282,9 +281,9 @@ class FaceRetryTests(unittest.TestCase):
 
     def test_it_keeps_trying_for_several_failed_calls(self):
         from lab_entry_vision import LabVisionTimeout
-        user, robot, dialog, wake, poses, _ = self.run_flow([LabVisionTimeout("x"), "Unknown", LabVisionTimeout("y"), "hojin"])
+        user, robot, dialog, wake, poses, _ = self.run_flow([LabVisionTimeout("x"), LabVisionTimeout("y"), "Unknown", "hojin"])
         self.assertEqual("hojin", user)
-        self.assertEqual(4, wake.call_count)
+        self.assertEqual(3, wake.call_count)
 
     def test_a_wake_word_timeout_still_ends_the_run(self):
         robot, vision, dialog = Mock(), Mock(), Mock()

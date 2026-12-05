@@ -24,6 +24,15 @@ class PushForceExceeded(RuntimeError):
     """The external force on the tool passed the limit; the move was stopped."""
 
 
+class MoveStoppedShort(RuntimeError):
+    """The robot stopped by itself before the target (the controller's own contact stop), without our force limit
+    being reached. During a descent onto something this means it touched the surface."""
+
+
+class SlideRecovered(RuntimeError):
+    """A drag failed, but the arm reached the drawer safe pose and the gripper was reset."""
+
+
 class ForceMonitor:
     def __init__(self, limit_n=PUSH_FORCE_LIMIT_N, *, down_ratio=DOWN_FORCE_RATIO, debounce=DEBOUNCE_READINGS):
         if not (limit_n > 0 and math.isfinite(limit_n)):

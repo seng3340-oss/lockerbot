@@ -21,6 +21,7 @@ CARD_BOX_PHASES = {"card", "card_retry"}
 BOX_PHASES = CARD_BOX_PHASES | {"face"}
 CAMERA_PHASES = BOX_PHASES | {"waking", "intent", "card_pose", "consent"}
 FRAME_BYTES = 2560
+SCAN_HOLD_SECONDS = 3.  # 외출·퇴근 중 관측·스캔이 끝난 뒤에도 마지막 인식 화면을 이만큼 더 보여 준다
 LOG_ROWS = 6
 # Item labels written by lab_entry (the vision classes, also items.item_id/name). Unknown labels show as stored.
 ITEM_NAMES = {"candy_can": "사탕캔", "car_key": "차키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
@@ -52,7 +53,7 @@ class Panel:
         self.state = dict(phase="starting", message="", user=None, task=None,
                           drawer="unavailable", level=None, active_level=None,
                           listening=None, notice=0, speech="", step=None,
-                          mic="local" if local_mic else "tablet")
+                          mic="local" if local_mic else "tablet", scan=None)
         self.frames = deque(maxlen=25)
         self.command = None
         self.image = None
@@ -61,6 +62,7 @@ class Panel:
         self.speech_audio = b""
         self.voice = None
         self.cache = {}
+        self.scan_until = None  # scan_view 가 끝난 뒤 인식 화면을 내릴 시각(monotonic). None = 아직 스캔 중
 
     def update(self, **values):
         with self.condition:
@@ -98,6 +100,36 @@ class Panel:
     def wants_image(self):
         with self.condition:
             return self.state["phase"] in CAMERA_PHASES or self.state["drawer"] == "viewing"
+
+    def wants_items(self):
+        """관리자 서랍 점검 중에만 물품 인식 박스를 그린다(그동안 로봇은 서 있고 인식 모델도 비어 있다)."""
+        with self.condition:
+            return self.state["drawer"] == "viewing"
+
+    def scan_live(self):
+        """외출·퇴근 등 작업(working) 중 로봇이 관측·스캔하는 화면을 보여 줄 때인가. condition 을 잡은 채로 부른다."""
+        if not self.state["scan"]:
+            return False
+        if self.scan_until is not None and time.monotonic() >= self.scan_until:
+            self.state["scan"], self.scan_until = None, None
+            return False
+        return True
+
+    @contextmanager
+    def scan_view(self, title):
+        """작업 중 서랍·트레이 관측/스캔 동안 태블릿 작업 화면에 카메라와 물품 박스를 띄운다(끝나고 SCAN_HOLD_SECONDS 유지)."""
+        with self.condition:
+            self.drop_images()
+            self.scan_until = None
+            self.state["scan"] = title
+            self.condition.notify_all()
+        try:
+            yield
+        finally:
+            with self.condition:
+                if self.state["scan"] == title:
+                    self.scan_until = time.monotonic() + SCAN_HOLD_SECONDS
+                self.condition.notify_all()
 
     @contextmanager
     def card_search(self):
@@ -186,11 +218,18 @@ class Panel:
 
     def snapshot(self, admin=False):
         with self.condition:
+            scanning = not admin and self.scan_live()
             data = dict(self.state)
             image = self.image
-        relevant = data["drawer"] == "viewing" if admin else data["phase"] in CAMERA_PHASES
-        data["camera"] = relevant and image is not None and time.monotonic() - image[3] < 2
-        data["boxes"] = image[1] if data["camera"] and not admin and image[4] == data["phase"] else []
+        # relevant = data["drawer"] == "viewing" if admin else data["phase"] in CAMERA_PHASES
+        # data["camera"] = relevant and image is not None and time.monotonic() - image[3] < 2
+        relevant = data["drawer"] == "viewing" if admin else data["phase"] in CAMERA_PHASES or scanning
+        fresh = 2 + (SCAN_HOLD_SECONDS if scanning else 0)  # 관측 결과 한 장은 스캔이 끝난 뒤에도 보여 준다
+        data["camera"] = relevant and image is not None and time.monotonic() - image[3] < fresh
+        data["scan"] = data["scan"] if scanning else None
+        # data["boxes"] = image[1] if data["camera"] and not admin and image[4] == data["phase"] else []
+        # 관리자 화면: 서랍 점검 중 물품 박스(publish 가 viewing 일 때만 items 박스를 넣는다)
+        data["boxes"] = image[1] if data["camera"] and (admin or image[4] == data["phase"]) else []
         data["frame"] = image[2] if data["camera"] else None
         if admin:
             if data["drawer"] == "viewing" and data["level"] in (1, 2):
@@ -204,33 +243,52 @@ class Panel:
             data["log"] = record["log"]
         return data
 
-    def publish(self, frame, faces=None, *, cards=None):
+    # def publish(self, frame, faces=None, *, cards=None):
+    def publish(self, frame, faces=None, *, cards=None, items=None):
+        """items: 물품 인식 결과([{label, conf, box}]). 관리자 서랍 점검(viewing) 중일 때만 박스로 그린다."""
         import cv2
 
         with self.condition:
             phase = self.state["phase"]
-            if phase not in CAMERA_PHASES and self.state["drawer"] != "viewing":
+            scanning = self.scan_live()
+            # if phase not in CAMERA_PHASES and self.state["drawer"] != "viewing":
+            if phase not in CAMERA_PHASES and self.state["drawer"] != "viewing" and not scanning:
                 return
             if cards is not None and phase not in CARD_BOX_PHASES:
                 return
+            # if self.state["drawer"] != "viewing":
+            if self.state["drawer"] != "viewing" and not scanning:
+                items = None
         h, w = frame.shape[:2]
         boxes = []
         if cards is not None:
             detections = [(card["box"], NAMES.get(card["label"].removesuffix("_card"))) for card in cards]
             labels = [(box, f"{owner} 출입증" if owner else "출입증", True) for box, owner in detections]
+        elif items is not None:
+            # labels = [(item["box"], f"{ITEM_NAMES.get(item['label'], item['label'])} {item['conf']:.2f}", True)
+            #           for item in items]
+            labels = [(item["box"], ITEM_NAMES.get(item["label"], item["label"])
+                       + ("" if item.get("conf") is None else f" {item['conf']:.2f}"), True) for item in items]
         else:
             detections = [(face["bbox"], NAMES.get(face["name"], face["name"] if face["name"] in NAMES.values() else None))
                           for face in (faces or ())] if phase == "face" else []
             labels = [(box, name or "확인 중", bool(name)) for box, name in detections]
         for box, name, known in labels:
-            boxes.append({"name": name, "known": known, "xyxy": [max(0., min(1., float(v / s)))
-                                                                  for v, s in zip(box, (w, h, w, h))]})
+            # boxes.append({"name": name, "known": known, "xyxy": [max(0., min(1., float(v / s)))
+            #                                                       for v, s in zip(box, (w, h, w, h))]})
+            entry = {"name": name, "known": known,
+                     "xyxy": [max(0., min(1., float(v / s))) for v, s in zip(box, (w, h, w, h))]}
+            if items is not None and cards is None:
+                entry["kind"] = "item"
+            boxes.append(entry)
         if w > 640:
             frame = cv2.resize(frame, (640, round(h * 640 / w)))
         ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
         if ok:
             with self.condition:
-                if self.state["phase"] != phase or (phase not in CAMERA_PHASES and self.state["drawer"] != "viewing"):
+                # if self.state["phase"] != phase or (phase not in CAMERA_PHASES and self.state["drawer"] != "viewing"):
+                if self.state["phase"] != phase or (phase not in CAMERA_PHASES and self.state["drawer"] != "viewing"
+                                                    and not self.scan_live()):
                     return
                 # Give the current inference frame priority so its boxes match its image.
                 if (phase in BOX_PHASES and faces is None and cards is None and self.image and self.image[1]
@@ -391,8 +449,11 @@ def handler_for(panel):
                     return self.send(404)
                 with panel.condition:
                     image = next((entry for entry in reversed(panel.images) if entry[2] == key), None)
-                    permitted = panel.state["drawer"] == "viewing" if admin else panel.state["phase"] in CAMERA_PHASES
-                if permitted and image and image[2] == key and time.monotonic() - image[3] < 2:
+                    # permitted = panel.state["drawer"] == "viewing" if admin else panel.state["phase"] in CAMERA_PHASES
+                    scanning = not admin and panel.scan_live()
+                    permitted = panel.state["drawer"] == "viewing" if admin else panel.state["phase"] in CAMERA_PHASES or scanning
+                # if permitted and image and image[2] == key and time.monotonic() - image[3] < 2:
+                if permitted and image and image[2] == key and time.monotonic() - image[3] < 2 + (SCAN_HOLD_SECONDS if scanning else 0):
                     return self.send(200, image[0], "image/jpeg")
                 return self.send(404)
             if route in PUBLIC:

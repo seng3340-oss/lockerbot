@@ -119,6 +119,23 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(np.all(placement.polygon[:, 0] > 5.) and np.all(placement.polygon[:, 0] < 195.))
         self.assertTrue(np.all(placement.polygon[:, 1] > 5.) and np.all(placement.polygon[:, 1] < 145.))
 
+    def test_drawer_keepout_blocks_the_finger_sweep_even_when_the_item_fits(self):
+        floor = record()
+        floor["work_area"] = {"left_inset_mm": 10., "keepout_rects_base_mm": [[0., 60., 36., 85.]]}
+        obs = space.DrawerObservation(floor_points())
+        unrestricted = space.build_occupancy(record(), obs)
+        restricted = space.build_occupancy(floor, obs)
+        shape = space.ItemShape("key", box(14, 14), 40., 0., 14.)
+
+        def fits_at(occupancy, xy):
+            col, row = occupancy.grid.to_px(xy).astype(int)
+            return (row, col) in space._fits(occupancy, shape, rotation=0.)
+
+        self.assertTrue(fits_at(unrestricted, (64., 70.)))
+        self.assertFalse(fits_at(restricted, (64., 70.)))
+        self.assertTrue(fits_at(restricted, (92., 70.)))
+        self.assertTrue(fits_at(restricted, (64., 110.)))
+
     def test_area_alone_is_not_enough_an_outline_that_cannot_fit_is_refused(self):
         shape = space.ItemShape("long", box(230, 20), 40., 0., 20.)  # area 4600 mm2 < floor 30000 mm2
         placement, reason = space.plan_slot(self.occupancy(), shape)
@@ -171,6 +188,21 @@ class PlannerTests(unittest.TestCase):
         none, reason = space.plan_slot(self.occupancy(), shape, accept=lambda p: False)
         self.assertIsNone(none)
         self.assertIn("도달", reason)
+
+    def test_aligned_items_choose_the_lower_wrist_cost_and_reserve_retrieval_space(self):
+        occupancy = self.occupancy()
+        occupancy.item_clearance_mm = 20.
+        outline = space.rotate(np.asarray(box(48, 20), dtype=float), 32.)
+        alignment = space.long_axis_to_x(outline)
+        rotations = (alignment, alignment + 180.)
+        shapes = [space.ItemShape(label, outline, 42., 122., 20., rotations) for label in ("a", "b")]
+        placed, failed = space.plan_items(occupancy, shapes, rotation_cost=lambda _, p: abs(p.rotation_deg - rotations[1]))
+        self.assertEqual(2, len(placed), failed)
+        for placement in placed.values():
+            self.assertAlmostEqual(rotations[1], placement.rotation_deg)
+            self.assertAlmostEqual(48., float(np.ptp(placement.polygon[:, 0])), places=4)
+            self.assertAlmostEqual(20., float(np.ptp(placement.polygon[:, 1])), places=4)
+        self.assertTrue(occupancy.retrieval_reserved.any())
 
     def test_items_are_packed_toward_the_back_corner_so_three_fit_where_centering_would_fit_two(self):
         wide = QUAD * [0.95, 0.67, 1.]  # 190 x 100 mm floor

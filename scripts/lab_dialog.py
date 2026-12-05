@@ -58,6 +58,17 @@ def keyword_intent(text):
     return "UNKNOWN"
 
 
+def merge_item_request(first, second):
+    """'립밤 줘' + '외출할게(차키도)' -> 두 문장의 물품 조건을 합친 last_task. 한쪽만 LLM 결과가 있으면 그것을 쓴다."""
+    text = " ".join(part for part in (first.get("text", ""), second.get("text", "")) if part)
+    a, b = first.get("parsed"), second.get("parsed")
+    if not (a and b):
+        return {"text": text, "parsed": a or b}
+    union = lambda key: list(dict.fromkeys([*a.get(key, []), *b.get(key, [])]))
+    scope = b.get("scope", "DEFAULT") if b.get("scope", "DEFAULT") != "DEFAULT" else a.get("scope", "DEFAULT")
+    return {"text": text, "parsed": {**a, **b, "include": union("include"), "exclude": union("exclude"), "scope": scope}}
+
+
 class Dialog:
     def __init__(self, voice_dir, *, speak=True, typed=False, input_fn=input, runner=None):
         self.voice_dir = Path(voice_dir)
@@ -66,6 +77,7 @@ class Dialog:
         self._prewarm_ok = runner is None  # a test double has no real microphone process to warm up
         self._runner = runner or self._subprocess
         self._mic_failed = False
+        self.last_task = None
         self._listener = None
         atexit.register(self.close)
 
@@ -225,8 +237,28 @@ class Dialog:
                 self.say("출근하시는 건가요, 아니면 외출하고 돌아오신 건가요?")
                 continue
             if intent in TASK_INTENTS:
+                self.last_task = {"text": text, "parsed": parsed}  # 외출·퇴근에서 함께 말한 물품 조건
                 return intent
             self.say("죄송해요, 잘 이해하지 못했어요. 출근, 외출, 복귀, 퇴근 중에 어떤 일이신지 말씀해 주세요.")
+        return None
+
+    def ask_departure(self, employee, *, attendance="OFF_DUTY", attempts=2):
+        """물품만 달라고 했을 때('립밤 줘'): 외출인지 퇴근인지 되묻는다 -> 'GO_OUT' / 'CHECK_OUT' / None.
+
+        물품은 외출·퇴근 때 꺼내 준다. 처음 말한 물품 조건(last_task)은 그대로 두고, 대답에서 물품을 더 말하면 합친다."""
+        first = self.last_task or {"text": "", "parsed": None}
+        self.say("물품을 꺼내 드릴게요. 외출하시는 건가요, 퇴근하시는 건가요?")
+        for _ in range(attempts):
+            text = self.hear()
+            if not text:
+                self.say("잘 듣지 못했어요. 외출인지 퇴근인지 한 번 더 말씀해 주시겠어요?")
+                continue
+            parsed = self.understand(text, employee, attendance=attendance)
+            intent = parsed["intent"] if parsed else keyword_intent(text)
+            if intent in ("GO_OUT", "CHECK_OUT"):
+                self.last_task = merge_item_request(first, {"text": text, "parsed": parsed})
+                return intent
+            self.say("외출인지 퇴근인지 말씀해 주시겠어요?")
         return None
 
     def ask_yes_no(self, question, employee, *, attempts=2):

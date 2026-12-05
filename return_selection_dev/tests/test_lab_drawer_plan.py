@@ -201,6 +201,7 @@ class PlannedStoreTests(unittest.TestCase):
         motion.teaching = {
             "tray_corner_a": {"tcp": [200., -100., 0.]}, "tray_corner_b": {"tcp": [500., 100., 0.]},
             "tray_pick_axis": {"tcp": [0., 0., 0., 0., 180., 0.]},
+            "tray_scan": {"joints": [0.] * 6},
         }
         motion.drawer, motion.taught, motion.joint = self.activity.drawer, self.activity.taught, self.activity.joint
         motion.line, motion.robot = self.activity.line, self.activity.robot
@@ -209,6 +210,7 @@ class PlannedStoreTests(unittest.TestCase):
         motion.save_observation = Mock()
         motion.save_occupancy_image = Mock()  # never overwrite the operator's real occupancy pictures
         motion.robot.tcp.return_value = ([0.] * 6, 0)
+        motion.robot.camera_target_joints.side_effect = lambda pose, current, solution: np.zeros(6)
         self.motion = motion
         self.floors = {1: floor(1), 2: floor(2)}
         self.record = self.activity.record
@@ -235,7 +237,8 @@ class PlannedStoreTests(unittest.TestCase):
         grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
         # 30 mm item + 22 mm margin = 520. Force is first brought to the 20 N contact level (16 x 'd' to the floor,
         # then 8 x 'i' = 20 N), the gripper closes, and only then +10 N more (4 x 'i') for the heavy car key; no full open.
-        self.assertEqual(["520"] + ["d"] * 16 + ["i"] * 8 + ["c"] + ["i"] * 4 + ["520"], grippers)
+        self.assertEqual(["520"] + ["d"] * 16 + ["i"] * 8 + ["c"] + ["i"] * 4
+                         + ["520", str(lab.RG2_IDLE_OPENING)], grippers)
         self.activity.record.assert_called_once_with("car_key", "BELONGING", "drawer:main:level:2")
         slots = [c.args[0] for c in self.activity.line.mock_calls if c.kwargs.get("speed") == lab.PLACE_FINAL_SPEED_MM_S]
         place = slots[-1]
@@ -254,7 +257,31 @@ class PlannedStoreTests(unittest.TestCase):
         calls = self.activity.mock_calls
         release = max(i for i, c in enumerate(calls) if c == call.robot.gripper("520"))
         self.assertLess(calls.index(call.line(*final.args, **final.kwargs)), release)
+        self.assertEqual("line", calls[release + 1][0])
+        self.assertEqual(call.robot.gripper(str(lab.RG2_IDLE_OPENING)), calls[release + 2])
         self.assertEqual(-3., lab.PLACE_GAP_MM)  # 5 mm lower than the former +2 mm
+
+    def placed_with_gap(self, gap):
+        self.activity.reset_mock()
+        self.motion.place_gap_mm = gap
+        self.motion.lower_to_place = self.activity.lower_to_place
+        free = space.DrawerObservation(floor_points(), [])
+        self.run_store([item("car_key")], {2: free, 1: free})
+        lower = self.activity.lower_to_place.call_args
+        lines = [c for c in self.activity.line.mock_calls if c.args]
+        hover = next(c for c in reversed(lines) if c.kwargs.get("speed") == 35.)
+        return lower.args[0], lower.args[1], hover.args[0]
+
+    def test_with_the_force_watch_the_item_goes_ten_mm_further_down_than_the_camera_floor(self):
+        # the camera reads the drawer floor ~10 mm high: aiming at it released the item in the air
+        plain, plain_extra, _ = self.placed_with_gap(0.)
+        target, extra, hover = self.placed_with_gap(-3.)
+        self.assertEqual(0., plain_extra)
+        self.assertEqual(lab.DRAWER_PLACE_EXTRA_DOWN_MM, extra)
+        self.assertAlmostEqual(plain[2] - 3. - lab.DRAWER_PLACE_EXTRA_DOWN_MM, target[2], places=6)
+        self.assertEqual(plain[:2], target[:2])
+        # the fast approach still ends where it did: the extra 10 mm are covered slowly under the force watch
+        self.assertAlmostEqual(plain[2] - 3. + lab.PLACE_HOVER_MM, hover[2], places=6)
         self.assertEqual(13., space.FINGER_THICKNESS_MM)  # measured on the real fingers
         self.assertEqual(21., space.FINGER_LENGTH_MM)
 
@@ -263,13 +290,15 @@ class PlannedStoreTests(unittest.TestCase):
         self.run_store([item("lip_balm", width=20.)], {2: free, 1: free})
         grippers = [c.args[0] for c in self.activity.robot.gripper.mock_calls]
         # 20 + 22 = 42 mm -> 420 ; contact 12.5 N = 5 x 'i', final 20 N = 3 more
-        self.assertEqual(["420"] + ["d"] * 16 + ["i"] * 5 + ["c"] + ["i"] * 3 + ["420"], grippers)
+        self.assertEqual(["420"] + ["d"] * 16 + ["i"] * 5 + ["c"] + ["i"] * 3
+                         + ["420", str(lab.RG2_IDLE_OPENING)], grippers)
 
     def test_no_soft_grip_keeps_the_old_full_force_close(self):
         self.motion.soft_grip = False
         free = space.DrawerObservation(floor_points(), [])
         self.run_store([item("car_key")], {2: free, 1: free})
-        self.assertEqual(["520", "c", "520"], [c.args[0] for c in self.activity.robot.gripper.mock_calls])
+        self.assertEqual(["520", "c", "520", str(lab.RG2_IDLE_OPENING)],
+                         [c.args[0] for c in self.activity.robot.gripper.mock_calls])
 
     def test_a_full_preferred_level_sends_the_item_to_the_other_level(self):
         wall = np.array([[x, y, 10. + 40.] for x in np.arange(-5, 205, 1.5) for y in np.arange(-5, 155, 1.5)])
@@ -330,6 +359,27 @@ class PlannedStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "윤곽"):
             self.run_store([item("car_key", footprint=())], {2: free, 1: free})
         self.activity.drawer.assert_not_called()
+
+    def test_one_item_motion_failure_recovers_places_remaining_item_and_closes_drawer(self):
+        free = space.DrawerObservation(floor_points(), [])
+        calls = {"grip": 0}
+
+        def grip_once_fail(label):
+            calls["grip"] += 1
+            if calls["grip"] == 1:
+                raise RuntimeError("첫 물품 파지 실패")
+
+        self.motion.grip_item = grip_once_fail
+        self.motion.retreat_to_safe = Mock()
+        with patch.object(lab, "operator"), patch.object(lab, "announce"), patch.object(lab.time, "sleep"):
+            failed = self.motion.store_items_planned(
+                [item("car_key", y=-40.), item("lip_balm", y=40., width=20., footprint=box(30, 20))],
+                (2, 1), self.floors, self.vision({2: free, 1: free}), np.eye(4), -10., self.record,
+            )
+        self.assertEqual(["car_key"], failed)
+        self.motion.retreat_to_safe.assert_called_once()
+        self.record.assert_called_once_with("lip_balm", "BELONGING", "drawer:main:level:2")
+        self.assertIn(call.drawer(2, False), self.activity.mock_calls)
 
 
 class FloorClickTests(unittest.TestCase):
@@ -447,9 +497,57 @@ class ObserveDrawerTests(unittest.TestCase):
         mask[200:260, 380:460] = 255
         depth[mask > 0] = 0
         vision, predict = self.make(depth, mask, None)
+        # camera 100 mm above the floor looking down, so the centre ray meets the floor inside the drawer square
+        vision._tracker.transform_points = lambda p, f, c: np.asarray(p, float) * [0.1, 0.1, -0.1] + [0., 0., 100.]
         with predict:
             observation = vision.observe_drawer(Mock(), np.eye(4), {"corners_base_mm": [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0]]})
         self.assertEqual(1, observation.unprojected)
+
+    floor = {"corners_base_mm": [[0, 0, 0], [100, 0, 0], [100, 100, 0], [0, 100, 0]]}
+
+    def test_a_detection_that_cannot_be_located_at_all_is_ignored(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        mask = np.zeros((480, 848), np.uint8)
+        mask[0:40, 0:60] = 255
+        depth[mask > 0] = 0  # no depth, no footprint, and its ray never reaches the floor (looking up)
+        vision, predict = self.make(depth, mask, None)
+        with predict, patch("builtins.print") as printed:
+            observation = vision.observe_drawer(Mock(), np.eye(4), self.floor)
+        self.assertEqual(0, observation.unprojected)
+        self.assertTrue(any("위치를 알 수 없어" in str(c) for c in printed.call_args_list))
+
+    def test_a_detection_far_outside_the_drawer_square_is_ignored(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        mask = np.zeros((480, 848), np.uint8)
+        mask[200:260, 780:840] = 255   # a foot beside the drawer (the stub puts it 400 mm away)
+        vision, predict = self.make(depth, mask, np.array([[400., 400.], [420., 400.], [420., 420.]], np.float32))
+        vision._tracker.transform_points = lambda p, f, c: np.array([400., 400., 5.])  # 300 mm away from the drawer
+        with predict, patch("builtins.print") as printed:
+            observation = vision.observe_drawer(Mock(), np.eye(4), self.floor)
+        self.assertEqual(0, len(observation.item_polygons))
+        self.assertEqual(0, observation.unprojected)
+        self.assertTrue(any("밖이라 무시" in str(call) for call in printed.call_args_list))
+
+    def test_an_unlocatable_foot_outside_the_square_does_not_make_the_level_untrusted(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        mask = np.zeros((480, 848), np.uint8)
+        mask[200:260, 780:840] = 255
+        depth[mask > 0] = 0  # no depth: located only by projecting the silhouette on the floor
+        vision, predict = self.make(depth, mask, np.array([[400., 400.], [420., 400.], [420., 420.]], np.float32))
+        with predict:
+            observation = vision.observe_drawer(Mock(), np.eye(4), self.floor)
+        self.assertEqual(0, observation.unprojected)
+        self.assertEqual(0, len(observation.item_polygons))
+
+    def test_an_item_inside_or_against_the_drawer_wall_is_kept(self):
+        depth = np.full((480, 848), 300, np.uint16)
+        mask = np.zeros((480, 848), np.uint8)
+        mask[200:260, 380:460] = 255
+        vision, predict = self.make(depth, mask, np.array([[1., 1.], [30., 1.], [30., 20.], [1., 20.]], np.float32))
+        with predict:
+            observation = vision.observe_drawer(Mock(), np.eye(4), self.floor)  # centre ~ (0, 0): on the corner, within the margin
+        self.assertEqual(1, len(observation.item_polygons))
+
 
 
 class ModelAnchorTests(unittest.TestCase):

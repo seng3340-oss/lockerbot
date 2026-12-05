@@ -57,6 +57,11 @@
         <section class="view" id="v-task" aria-label="로봇 작업">
           <div class="t-head" id="thead"></div>
           <div class="now" id="now" aria-live="polite"></div>
+          <!-- 외출·퇴근 중 로봇이 서랍·트레이를 관측/스캔하는 동안만 보이는 카메라와 물품 인식 박스 -->
+          <figure class="drawer-camera t-cam" id="tcam" hidden>
+            <figcaption><span id="tcamCap">로봇 카메라</span><span class="live"><i></i>실시간</span></figcaption>
+            <div class="drawer-preview"><img class="live-img" id="tcam-img" alt="로봇 카메라 물품 인식 영상" hidden><div class="drawer-boxes" id="tcam-boxes" data-fit="contain"></div></div>
+          </figure>
           <div class="track"><div class="rail" aria-hidden="true"><i class="tok" id="tok"></i></div><div id="stns" style="display:contents"></div></div>
           <div class="cabm" id="cabm" aria-label="보관함 작업 상태"></div>
           <div class="t-foot" id="tfoot"></div>

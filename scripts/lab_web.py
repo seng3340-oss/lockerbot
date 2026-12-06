@@ -459,7 +459,9 @@ class Panel:
         import sounddevice
         from scipy.signal import firwin, lfilter, lfilter_zi
 
-        if isinstance(device, str) and device.isdecimal():
+        if device == "default":
+            device = None
+        elif isinstance(device, str) and device.isdecimal():
             device = int(device)
         info = sounddevice.query_devices(device, "input")
         rate = int(info["default_samplerate"])

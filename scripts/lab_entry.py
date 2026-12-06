@@ -284,8 +284,9 @@ def ready_local_mic(device, level):
     """Find the laptop microphone and set its capture level; fall back to the tablet mic when it is missing."""
     import sounddevice
 
+    query = None if device == "default" else (int(device) if device.isdecimal() else device)
     try:
-        name = sounddevice.query_devices(int(device) if device.isdecimal() else device, "input")["name"]
+        name = sounddevice.query_devices(query, "input")["name"]
     except (ValueError, sounddevice.PortAudioError):
         print("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
               f"[UI] 노트북 마이크 '{device}'를 찾지 못했어요. USB 연결을 확인하세요.\n"
@@ -293,7 +294,7 @@ def ready_local_mic(device, level):
               "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n", file=sys.stderr, flush=True)
         return None
     card = re.search(r"\(hw:(\d+),", name)
-    if level >= 0 and card:
+    if device != "default" and level >= 0 and card:
         done = subprocess.run(["amixer", "-q", "-c", card[1], "sset", "Mic", str(level)], check=False,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"[UI] 마이크 감도 {level}/16" + ("" if done.returncode == 0 else " 설정 실패(현재 값 유지)"), flush=True)

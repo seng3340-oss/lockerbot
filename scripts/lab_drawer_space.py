@@ -173,13 +173,20 @@ def load_space(path, levels=LEVELS):
     except (OSError, ValueError) as error:
         raise SpaceError(f"{path}를 읽을 수 없습니다: {error}") from error
     floors = data.get("floors", {}) if isinstance(data, dict) else {}
+    work_areas = data.get("work_areas", {}) if isinstance(data, dict) else {}
+    if not isinstance(work_areas, dict):
+        raise SpaceError("서랍 작업영역은 층별 설정이어야 합니다.")
     result, missing = {}, []
     for level in levels:
         record = floors.get(str(level))
         if record is None:
             missing.append(level)
         else:
-            result[level] = validate_floor_record(record, level)
+            record = validate_floor_record(record, level)
+            if str(level) in work_areas:
+                record = {**record, "work_area": work_areas[str(level)]}
+                work_area_geometry(record)
+            result[level] = record
     if missing:
         raise SpaceError(f"{'·'.join(str(v) for v in missing)}층 바닥 교시가 없습니다.\n{teach_hint(missing)}")
     return result
@@ -267,7 +274,7 @@ class DrawerObject:
 @dataclass
 class Occupancy:
     grid: Grid
-    quad: np.ndarray  # uint8 mask of the clicked floor quadrilateral
+    quad: np.ndarray  # uint8 mask of the usable floor, including any work-area exclusions
     occupied: np.ndarray  # bool: anything that must not be covered
     coverage: float  # fraction of the usable floor with trusted depth
     trusted: bool
@@ -276,6 +283,8 @@ class Occupancy:
     push_directions: tuple = None  # allowed push directions (default: PUSH_DIRECTIONS); the caller limits it to the drawer's sides
     hole_mm2: float = 0.  # floor area (inside the wall margin) with no valid depth at all, e.g. a lamp reflection
     specks: int = 0  # tiny tall patches ignored as depth noise
+    item_clearance_mm: float = ITEM_CLEARANCE_MM  # item outline to a neighbouring item when planning a slot here
+    retrieval_reserved: np.ndarray | None = None
 
     def add_item(self, polygon, label="", height_mm=20.):
         self.grid.fill(polygon, self.occupied.view(np.uint8))
@@ -292,7 +301,7 @@ class Occupancy:
         copy = Occupancy(self.grid, self.quad, self.occupied.copy(), self.coverage, self.trusted, self.detail,
                          [DrawerObject(o.label, o.polygon.copy(), o.height_mm, o.mask_polygon,
                                        None if o.center is None else o.center.copy()) for o in self.objects],
-                         self.push_directions, self.hole_mm2, self.specks)
+                         self.push_directions, self.hole_mm2, self.specks, self.item_clearance_mm)
         obj = copy.objects[index]
         copy._erase(obj.polygon)
         obj.polygon = obj.polygon + np.asarray(shift, dtype=float)
@@ -341,10 +350,38 @@ def depth_outline(grid, tall, polygon):
     return hull, center
 
 
+def work_area_geometry(floor):
+    """Return the usable perimeter and fixed exclusion rectangles without changing the taught floor plane."""
+    corners = np.array(floor["corners_base_mm"], dtype=float)
+    area = floor.get("work_area", {})
+    if not isinstance(area, dict):
+        raise SpaceError("서랍 작업영역 설정은 객체여야 합니다.")
+    try:
+        inset = float(area.get("left_inset_mm", 0.))
+        if not math.isfinite(inset) or inset < 0.:
+            raise ValueError("왼쪽 여유는 0 이상의 유한한 거리여야 합니다.")
+        left = np.argsort(corners[:, 0])[:2]
+        corners[left, 0] += inset
+        if inset:
+            validate_corners(np.column_stack((corners[:, :2], np.zeros(4))))
+        rectangles = np.asarray(area.get("keepout_rects_base_mm", []), dtype=float)
+        if rectangles.size == 0:
+            rectangles = rectangles.reshape(0, 4)
+        if (rectangles.ndim != 2 or rectangles.shape[1] != 4 or not np.isfinite(rectangles).all()
+                or np.any(rectangles[:, :2] >= rectangles[:, 2:])):
+            raise ValueError("제외 구역은 BASE [최소 X, 최소 Y, 최대 X, 최대 Y] 순서여야 합니다.")
+    except (TypeError, ValueError) as error:
+        raise SpaceError(f"{floor['level']}층 서랍 작업영역 설정 오류: {error}") from error
+    return corners[:, :2], rectangles
+
+
 def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_blocks=True):
     corners = np.asarray(floor["corners_base_mm"], dtype=float)
     grid = make_grid(corners[:, :2])
-    quad = grid.fill(corners[:, :2])
+    work_perimeter, keepouts = work_area_geometry(floor)
+    quad = grid.fill(work_perimeter)
+    for x0, y0, x1, y1 in keepouts:
+        grid.fill([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], quad, value=0)
     core = cv2.erode(quad, _disc(WALL_MARGIN_MM))
     a, b, c = floor_plane(floor)
     hit = np.zeros((grid.height, grid.width), np.uint8)
@@ -387,6 +424,13 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_bl
     # unknown_blocks=False: only measured height (tall) and detected item outlines block; a spot with no depth at all
     # (lamp glare) is free, because nothing but the trained items can be in the drawer
     occupied = (tall > 0) | ((unknown > 0) if unknown_blocks else False)
+    if "work_area" in floor:
+        occupied &= quad > 0  # wall and handle depth here is already blocked by the fixed work boundary
+    if "work_area" in floor:
+        # the drawer walls are tall too: an item against a wall must not take the wall's cells into its outline
+        # (a lip balm against the back wall came out 108 mm long and reaching over the wall)
+        tall &= (quad > 0).astype(tall.dtype)
+        low &= (quad > 0).astype(low.dtype)
     objects = []
     labels = list(observation.item_labels) + [""] * (len(observation.item_polygons) - len(observation.item_labels))
     for polygon, label in zip(observation.item_polygons, labels):
@@ -407,6 +451,8 @@ def build_occupancy(floor, observation, *, min_coverage=MIN_COVERAGE, unknown_bl
     detail = f"깊이 신뢰 면적 {coverage * 100:.0f}% (최소 {min_coverage * 100:.0f}%), 높이 점유 셀 {int((tall > 0).sum())}개, " \
              f"세그멘테이션 물품 {len(observation.item_polygons)}개, 윤곽 투영 실패 {observation.unprojected}개" \
              + (f", 깊이 구멍 {hole_mm2:.0f} mm²({'막힘으로 봄' if unknown_blocks else '빈 곳으로 봄'})" if hole_mm2 >= 100. else "") + (f", 잡티 {specks}개 무시" if specks else "")
+    if "work_area" in floor:
+        detail += f", 왼쪽 여유 {floor['work_area'].get('left_inset_mm', 0)} mm, 고정 제외 구역 {len(keepouts)}개"
     return Occupancy(grid, quad, occupied, coverage, trusted, detail, objects, PUSH_DIRECTIONS, hole_mm2, specks)
 
 
@@ -418,6 +464,7 @@ class ItemShape:
     opening_mm: float  # RG2 opening while releasing
     closing_axis_deg: float  # BASE angle of the closing axis at pick time
     grip_width_mm: float | None = None  # item width between the pads at release start
+    alignment_rotations: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -457,6 +504,37 @@ def finger_polygons(opening_mm, closing_axis_deg, grip_width_mm=None):
     return tuple(pads)
 
 
+def long_axis_to_x(outline):
+    corners = cv2.boxPoints(cv2.minAreaRect(np.asarray(outline, dtype=np.float32)))
+    edges = np.roll(corners, -1, axis=0) - corners
+    x, y = edges[int(np.argmax(np.linalg.norm(edges, axis=1)))]
+    return -math.degrees(math.atan2(y, x)) % 180.
+
+
+RETRIEVAL_OPENING_MARGIN_MM = 32.  # 22 mm pickup opening + ±5 mm extra per side for placement/depth error
+
+
+def retrieval_fingers(polygon):
+    """Vertical short-side pickup, with clearance for depth/placement error."""
+    outline = np.asarray(polygon, dtype=np.float32)
+    corners = cv2.boxPoints(cv2.minAreaRect(outline))
+    edges = np.roll(corners, -1, axis=0) - corners
+    lengths = np.linalg.norm(edges, axis=1)
+    side = edges[int(np.argmin(lengths))]
+    width = float(lengths.min())
+    angle = math.degrees(math.atan2(side[1], side[0]))
+    pads = finger_polygons(width + RETRIEVAL_OPENING_MARGIN_MM, angle, width)
+    center = corners.mean(axis=0)
+    return tuple(pad + center for pad in pads)
+
+
+def reserve_retrieval(occupancy, polygon):
+    if occupancy.retrieval_reserved is None:
+        occupancy.retrieval_reserved = np.zeros_like(occupancy.quad)
+    for pad in retrieval_fingers(polygon):
+        occupancy.grid.fill(pad, occupancy.retrieval_reserved)
+
+
 def _blocked_overlap(blocked, kernel, half):
     """True where the kernel overlaps a blocked cell. Cells outside the raster count as blocked."""
     padded = cv2.copyMakeBorder(blocked, half, half, half, half, cv2.BORDER_CONSTANT, value=1.0)
@@ -467,7 +545,8 @@ def _blocked_overlap(blocked, kernel, half):
 def _maps(occupancy):
     occupied = occupancy.occupied.astype(np.uint8)
     quad = occupancy.quad
-    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | (cv2.dilate(occupied, _disc(ITEM_CLEARANCE_MM)) > 0)
+    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | \
+                   (cv2.dilate(occupied, _disc(occupancy.item_clearance_mm)) > 0)
     finger_blocked = (cv2.erode(quad, _disc(FINGER_WALL_MARGIN_MM)) == 0) | \
                      (cv2.dilate(occupied, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0)
     return item_blocked.astype(np.float32), finger_blocked.astype(np.float32)
@@ -484,23 +563,29 @@ def _fits(occupancy, shape, rotation):
     return list(zip(rows.tolist(), cols.tolist()))
 
 
-def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
+def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG, rotation_cost=None):
     """Best free position/rotation for one item, or (None, reason).
 
     ``accept(Placement) -> bool`` lets the caller veto candidates (e.g. unreachable poses).
+    ``rotation_cost(Placement)`` ranks the first reachable position at each allowed rotation;
+    None from the callback rejects an unreachable placement.
     """
-    grid, quad, occupied = occupancy.grid, occupancy.quad, occupancy.occupied.astype(np.uint8)
-    outside = quad == 0
-    item_blocked = (cv2.erode(quad, _disc(WALL_MARGIN_MM)) == 0) | (cv2.dilate(occupied, _disc(ITEM_CLEARANCE_MM)) > 0)
-    finger_blocked = (cv2.erode(quad, _disc(FINGER_WALL_MARGIN_MM)) == 0) | \
-                     (cv2.dilate(occupied, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0)
-    item_map, finger_map = item_blocked.astype(np.float32), finger_blocked.astype(np.float32)
-    clearance = cv2.distanceTransform((~(outside | (occupied > 0))).astype(np.uint8), cv2.DIST_L2, 3) * RASTER_MM
+    grid = occupancy.grid
+    item_map, finger_map = _maps(occupancy)
+    free = (occupancy.quad > 0) & ~occupancy.occupied
+    clearance = cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, 3) * RASTER_MM
     outline = np.asarray(shape.outline, dtype=float)
+    if occupancy.retrieval_reserved is not None:
+        item_map = np.maximum(item_map, occupancy.retrieval_reserved.astype(np.float32))
     candidates, item_fits, finger_fits = [], False, False
-    for rotation in np.arange(0., 360., angle_step):
+    rotations = shape.alignment_rotations
+    if rotations is None:
+        rotations = np.arange(0., 360., angle_step)
+    for rotation in rotations:
         item_kernel, item_half = _kernel([rotate(outline, rotation)])
         pads = finger_polygons(shape.opening_mm, shape.closing_axis_deg + rotation, shape.grip_width_mm)
+        if shape.alignment_rotations is not None:
+            pads = (*pads, *retrieval_fingers(rotate(outline, rotation)))
         finger_kernel, finger_half = _kernel(pads)
         item_bad = _blocked_overlap(item_map, item_kernel, item_half)
         finger_bad = _blocked_overlap(finger_map, finger_kernel, finger_half)
@@ -522,21 +607,33 @@ def plan_slot(occupancy, shape, *, accept=None, angle_step=ANGLE_STEP_DEG):
             return None, "윤곽은 들어가지만 RG2 손가락 접근·놓기·후퇴 여유가 없습니다."
         return None, "윤곽과 손가락 여유를 동시에 만족하는 자리가 없습니다."
     candidates.sort(key=lambda entry: -entry[0])
-    checked = 0
+    checked = {}
+    options = []
     for score, row, col, rotation in candidates:
+        key = rotation if rotation_cost is not None else None
+        if checked.get(key, 0) >= MAX_ACCEPT_CHECKS:
+            if rotation_cost is None:
+                break
+            continue
+        checked[key] = checked.get(key, 0) + 1
         xy = (grid.x0 + col * grid.step, grid.y0 + row * grid.step)
         placement = Placement(
             xy, rotation, float(clearance[row, col]), rotate(outline, rotation) + xy,
             tuple(pad + xy for pad in finger_polygons(shape.opening_mm, shape.closing_axis_deg + rotation, shape.grip_width_mm)))
-        if accept is None or accept(placement):
+        if accept is not None and not accept(placement):
+            continue
+        if rotation_cost is None:
             return placement, ""
-        checked += 1
-        if checked >= MAX_ACCEPT_CHECKS:
-            break
+        cost = rotation_cost(placement)
+        if cost is not None:
+            options.append((cost, -score, placement))
+            checked[key] = MAX_ACCEPT_CHECKS  # retain the best feasible position for each orientation
+    if options:
+        return min(options, key=lambda option: option[:2])[2], ""
     return None, "빈 자리는 있지만 로봇이 도달하거나 접근할 수 없는 자세입니다."
 
 
-def plan_items(occupancy, shapes, *, accept=None):
+def plan_items(occupancy, shapes, *, accept=None, rotation_cost=None):
     """Plan several items on one level, largest first; each placement becomes occupied for the next.
 
     Returns (placed: {index: Placement}, failed: {index: reason}).
@@ -545,12 +642,15 @@ def plan_items(occupancy, shapes, *, accept=None):
     placed, failed = {}, {}
     for index in order:
         checker = None if accept is None else (lambda placement, i=index: accept(i, placement))
-        placement, reason = plan_slot(occupancy, shapes[index], accept=checker)
+        cost = None if rotation_cost is None else (lambda placement, i=index: rotation_cost(i, placement))
+        placement, reason = plan_slot(occupancy, shapes[index], accept=checker, rotation_cost=cost)
         if placement is None:
             failed[index] = reason
         else:
             placed[index] = placement
             occupancy.add_item(placement.polygon)
+            if shapes[index].alignment_rotations is not None:
+                reserve_retrieval(occupancy, placement.polygon)
     return placed, failed
 
 
@@ -607,6 +707,21 @@ def rear_face_point(polygon, center, direction):
     return center + direction * min(hits)
 
 
+def others_mask(occupancy, index):
+    """uint8 occupancy without object `index` (its outline and the depth cells of its side faces next to it)."""
+    grid, polygon = occupancy.grid, occupancy.objects[index].polygon
+    others = occupancy.occupied.astype(np.uint8)
+    own = cv2.dilate(grid.fill(polygon), _disc(6.)) > 0
+    # the object's own depth cells can stick out of its outline (side faces): drop the blob that touches it
+    count, labels = cv2.connectedComponents(others, connectivity=8)
+    touching = {int(v) for v in np.unique(labels[own & (others > 0)]) if v}
+    near = cv2.dilate(grid.fill(polygon), _disc(12.)) > 0
+    for component in touching:
+        others[(labels == component) & near] = 0
+    others[own] = 0
+    return others
+
+
 def plan_push(occupancy, index, direction, explain=None):
     """Largest straight push of object `index` along `direction` that stays clear of walls and neighbours.
 
@@ -621,15 +736,7 @@ def plan_push(occupancy, index, direction, explain=None):
             explain.append(f"{obj.label} {tuple(int(v) for v in direction)}: {reason}")
         return None
     grid, polygon = occupancy.grid, obj.polygon
-    others = occupancy.occupied.astype(np.uint8)
-    own = cv2.dilate(grid.fill(polygon), _disc(6.)) > 0
-    # the object's own depth cells can stick out of its outline (side faces): drop the blob that touches it
-    count, labels = cv2.connectedComponents(others, connectivity=8)
-    touching = {int(v) for v in np.unique(labels[own & (others > 0)]) if v}
-    near = cv2.dilate(grid.fill(polygon), _disc(12.)) > 0
-    for component in touching:
-        others[(labels == component) & near] = 0
-    others[own] = 0
+    others = others_mask(occupancy, index)
     item_blocked = _blocked_by_walls(occupancy, WALL_MARGIN_MM) | (cv2.dilate(others, _disc(PUSH_NEIGHBOR_CLEARANCE_MM)) > 0)
     reach = 0.
     for distance in np.arange(PUSH_STEP_MM, PUSH_MAX_MM + 1e-9, PUSH_STEP_MM):
@@ -797,3 +904,206 @@ def _apply_push(occupancy, push):
     occupancy.grid, occupancy.occupied, occupancy.objects = moved.grid, moved.occupied, moved.objects
     return occupancy
 
+
+
+# ----------------------------------------------------------------------------- taking an item out
+FINGER_OVERLAP_TOLERANCE_MM2 = 20.  # a pad touching another item's clearance zone by less than this is depth noise
+SLIDE_STEP_MM = 2.
+SLIDE_MAX_MM = 40.  # never drag an item farther than this in one press-slide
+SLIDE_MIN_MM = 4.
+SLIDE_CLEARANCE_MM = 6.  # the dragged item keeps this far from walls and other items
+
+
+def object_grasp(obj, label=None):
+    """(width mm, closing axis deg or None, axis period deg) of a drawer object from its depth outline."""
+    from lab_entry_vision import LabVision
+
+    return LabVision._grasp_from_footprint(np.asarray(obj.polygon, dtype=np.float32), label or obj.label)
+
+
+def grasp_clearance(occupancy, index, opening_mm, closing_deg, width_mm, center=None):
+    """None when the two RG2 pads can open to `opening_mm` around object `index` (centre `center`) without touching
+    a wall or another item, else the reason."""
+    obj = occupancy.objects[index]
+    point = np.asarray(obj.center if center is None else center, dtype=float)
+    others = others_mask(occupancy, index)
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(others, connectivity=8)
+    for number in range(1, count):  # specks of depth noise are not items: they must not stop a grasp
+        if stats[number, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            others[patch == number] = 0
+    walls = cv2.erode(occupancy.quad, _disc(FINGER_WALL_MARGIN_MM)) == 0
+    near_items = cv2.dilate(others, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0
+    for number, pad in enumerate(finger_polygons(opening_mm, closing_deg, width_mm), 1):
+        pad = pad + point
+        pixels = occupancy.grid.to_px(pad)
+        if np.any(pixels < 0) or np.any(pixels[:, 0] >= occupancy.grid.width) or np.any(pixels[:, 1] >= occupancy.grid.height):
+            return f"손가락 {number}이 서랍 벽 밖으로 나갑니다"
+        cells = occupancy.grid.fill(pad) > 0
+        if np.any(cells & walls):
+            return f"손가락 {number}이 서랍 벽(여유 {FINGER_WALL_MARGIN_MM:g} mm)에 닿습니다"
+        overlap = float((cells & near_items).sum()) * RASTER_MM * RASTER_MM
+        if overlap > FINGER_OVERLAP_TOLERANCE_MM2:
+            return f"손가락 {number}이 다른 물품(여유 {FINGER_ITEM_CLEARANCE_MM:g} mm)에 {overlap:.0f} mm² 겹칩니다"
+    return None
+
+
+@dataclass(frozen=True)
+class Slide:
+    """Press object `object_index` from above and drag it straight along `direction` by `distance_mm`."""
+    object_index: int
+    label: str
+    direction: tuple
+    distance_mm: float
+    start_xy: tuple  # centre of the item's top face (where the closed fingertips press)
+    end_xy: tuple
+    room_mm: float = None  # plan_best_slide: room the finger pads get at end_xy
+
+
+def plan_best_slide(occupancy, index, opening_mm, closing_deg, width_mm, *, accept=None):
+    """Where to drag object `index` so the fingers have the MOST room, found from the observed drawer itself.
+
+    No fixed drag length: every place the item could be dragged to in a straight line is scored.
+      - a target is usable when the dragged outline stays on the floor and clear of the other items for the whole
+        straight path (the same rules as plan_center_slide: SLIDE_CLEARANCE_MM from neighbours, never closer to a
+        wall than it already is) and the two finger pads fit there (the same test as grasp_clearance);
+      - its score is the room the pads get: the smallest distance from the pads to a wall or another item;
+      - the best room wins, and of places with the same room (within one raster cell) the shortest drag.
+    `accept(slide)` may veto a target (e.g. the robot cannot reach it); the next best is tried.
+    Returns (Slide, "") or (None, reason).
+    """
+    obj = occupancy.objects[index]
+    grid = occupancy.grid
+    start = np.asarray(obj.center, dtype=float)
+    polygon = np.asarray(obj.polygon, dtype=float)
+    others = others_mask(occupancy, index)
+    count, patch, stats, _ = cv2.connectedComponentsWithStats(others, connectivity=8)
+    for number in range(1, count):  # depth specks are not items
+        if stats[number, cv2.CC_STAT_AREA] * RASTER_MM * RASTER_MM < SPECK_AREA_MM2:
+            others[patch == number] = 0
+    floor = occupancy.quad > 0
+    # room for the fingers: distance (mm) from every free cell to the nearest wall or other item
+    room_mm = cv2.distanceTransform((floor & (others == 0)).astype(np.uint8), cv2.DIST_L2, 5) * grid.step
+    finger_walls = cv2.erode(occupancy.quad, _disc(FINGER_WALL_MARGIN_MM)) == 0
+    finger_items = cv2.dilate(others, _disc(FINGER_ITEM_CLEARANCE_MM)) > 0
+    # the dragged outline: never closer to a wall than now, never newly into a neighbour's clearance
+    wall_mm = cv2.distanceTransform(floor.astype(np.uint8), cv2.DIST_L2, 5) * grid.step
+    near_items = cv2.dilate(others, _disc(SLIDE_CLEARANCE_MM)) > 0
+    start_cells = grid.fill(polygon).astype(bool)
+    start_wall = float(wall_mm[start_cells].min()) if start_cells.any() else 0.
+    allowed_wall = min(SLIDE_CLEARANCE_MM, start_wall) - grid.step
+    cache = {}
+
+    def blocked_at(shift):
+        key = (int(round(shift[0] / grid.step)), int(round(shift[1] / grid.step)))
+        if key not in cache:
+            cells = grid.fill(polygon + np.asarray(key, dtype=float) * grid.step).astype(bool)
+            cache[key] = (not cells.any() or float(wall_mm[cells].min()) < allowed_wall
+                          or bool((cells & near_items & ~start_cells).any()))
+        return cache[key]
+
+    pads_at_origin = finger_polygons(opening_mm, closing_deg, width_mm)
+
+    def finger_room(center):
+        """Smallest room around the pads at `center`, or None when a pad hits a wall or an item."""
+        worst = math.inf
+        for pad in pads_at_origin:
+            pixels = grid.to_px(pad + center)
+            if (np.any(pixels < 0) or np.any(pixels[:, 0] >= grid.width) or np.any(pixels[:, 1] >= grid.height)):
+                return None
+            cells = grid.fill(pad + center) > 0
+            if np.any(cells & finger_walls):
+                return None
+            if float((cells & finger_items).sum()) * RASTER_MM * RASTER_MM > FINGER_OVERLAP_TOLERANCE_MM2:
+                return None
+            worst = min(worst, float(room_mm[cells].min()) if cells.any() else 0.)
+        return worst
+
+    # candidate targets: every other raster cell of the floor
+    rows, cols = np.nonzero(floor)
+    keep = (rows % 2 == 0) & (cols % 2 == 0)
+    targets = np.column_stack((grid.x0 + cols[keep] * grid.step, grid.y0 + rows[keep] * grid.step))
+    scored = []
+    for target in targets:
+        shift = target - start
+        distance = float(np.linalg.norm(shift))
+        if distance < SLIDE_MIN_MM or blocked_at(shift):
+            continue
+        room = finger_room(target)
+        if room is not None:
+            scored.append((-round(room / grid.step), distance, room, target))
+    if not scored:
+        return None, "서랍 안 어디로 끌어도 손가락 자리가 생기지 않습니다"
+    scored.sort(key=lambda entry: (entry[0], entry[1]))
+    blocked_paths = 0
+    for _, distance, room, target in scored:
+        direction = (target - start) / distance
+        steps = np.arange(SLIDE_STEP_MM, distance, SLIDE_STEP_MM)
+        if any(blocked_at(direction * d) for d in steps):
+            blocked_paths += 1
+            continue  # the straight drag would run into a neighbour or toward a wall
+        slide = Slide(index, obj.label, tuple(float(v) for v in direction), distance,
+                      tuple(float(v) for v in start), tuple(float(v) for v in target), room)
+        if accept is None or accept(slide):
+            return slide, ""
+    return None, (f"손가락 자리가 생기는 곳 {len(scored)}곳 모두 곧게 끌 길이 막혔거나({blocked_paths}곳) "
+                  "로봇이 갈 수 없습니다")
+
+
+
+def plan_center_slide(occupancy, index, opening_mm, closing_deg, width_mm):
+    """Shortest drag of object `index` toward the middle of the drawer after which the fingers have room.
+
+    Candidate directions: straight to the middle, and the X / Y parts of it. Each step of the drag keeps the item
+    SLIDE_CLEARANCE_MM from walls and other items. Returns (Slide, "") or (None, reason).
+    """
+    obj = occupancy.objects[index]
+    start = np.asarray(obj.center, dtype=float)
+    delta = drawer_center_mm(occupancy) - start
+    if float(np.linalg.norm(delta)) < SLIDE_MIN_MM:
+        return None, "물품이 이미 서랍 가운데에 있습니다"
+    directions = [delta / np.linalg.norm(delta)]
+    for axis in (0, 1):
+        if abs(delta[axis]) >= SLIDE_MIN_MM:
+            unit = np.zeros(2)
+            unit[axis] = math.copysign(1., delta[axis])
+            directions.append(unit)
+    others = others_mask(occupancy, index)
+    near_items = cv2.dilate(others, _disc(SLIDE_CLEARANCE_MM)) > 0
+    # Walls: the item may not come CLOSER to a wall than it already is (or than SLIDE_CLEARANCE_MM, whichever is less),
+    # with one raster cell of tolerance. Counting every newly covered cell of the wall band instead stopped the drag
+    # of an item lying against a slightly slanted wall at 0 mm: one 2 mm cell along its end, while moving AWAY.
+    wall_mm = cv2.distanceTransform((occupancy.quad > 0).astype(np.uint8), cv2.DIST_L2, 5) * occupancy.grid.step
+    start_cells = occupancy.grid.fill(obj.polygon).astype(bool)
+    start_wall = float(wall_mm[start_cells].min()) if start_cells.any() else 0.
+    allowed_wall = min(SLIDE_CLEARANCE_MM, start_wall) - occupancy.grid.step
+
+    def blocked_at(shift):
+        cells = occupancy.grid.fill(obj.polygon + shift).astype(bool)
+        if not cells.any():
+            return True
+        # neighbours: an item already beside another starts inside its clearance; only cells it NEWLY covers count
+        return float(wall_mm[cells].min()) < allowed_wall or bool((cells & near_items & ~start_cells).any())
+
+    best, reasons = None, []
+    for direction in directions:
+        limit = min(SLIDE_MAX_MM, float(abs(delta @ direction)))
+        for distance in np.arange(SLIDE_STEP_MM, limit + 1e-9, SLIDE_STEP_MM):
+            shift = direction * distance
+            if blocked_at(shift):
+                reasons.append(f"{tuple(round(float(v), 2) for v in direction)} 방향은 {distance - SLIDE_STEP_MM:.0f} mm 에서 막힘")
+                break
+            if distance < SLIDE_MIN_MM:
+                continue
+            moved = occupancy.moved(index, shift)
+            moved.objects[index].center = start + shift
+            if grasp_clearance(moved, index, opening_mm, closing_deg, width_mm) is None:
+                slide = Slide(index, obj.label, tuple(float(v) for v in direction), float(distance),
+                              tuple(float(v) for v in start), tuple(float(v) for v in start + shift))
+                if best is None or slide.distance_mm < best.distance_mm:
+                    best = slide
+                break
+        else:
+            reasons.append(f"{tuple(round(float(v), 2) for v in direction)} 방향으로 {limit:.0f} mm 끌어도 손가락 자리가 생기지 않음")
+    if best is None:
+        return None, "; ".join(reasons) or "끌 방향이 없습니다"
+    return best, ""

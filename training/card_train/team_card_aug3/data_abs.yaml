@@ -1,9 +1,0 @@
-path: /home/ms-03/lockerbot/training/card_train/team_card_aug3
-train: train/images
-val: valid/images
-test: test/images
-names:
-  0: hojin_card
-  1: jihwan_card
-  2: seungmuk_card
-  3: soeun_card

@@ -153,8 +153,8 @@ def validate_session(request, session, now):
 
 def validate_context(request, session, now):
     validate_session(request, session, now)
-    if request.task_type not in ("GO_OUT", "CHECK_OUT"):
-        raise SelectionError(Code.INVALID_REQUEST, "외출(GO_OUT)·퇴근(CHECK_OUT)만 지원합니다.")
+    if request.task_type not in ("GO_OUT", "CHECK_OUT", "RETRIEVE_ITEMS"):
+        raise SelectionError(Code.INVALID_REQUEST, "외출(GO_OUT)·퇴근(CHECK_OUT)·물품 반환(RETRIEVE_ITEMS)만 지원합니다.")
     if type(request.return_access_card) is not bool:
         raise SelectionError(Code.INVALID_REQUEST, "return_access_card는 bool이어야 합니다.")
     if (isinstance(request.timeout_seconds, bool)
@@ -208,14 +208,17 @@ def select_return_targets(request, session, items, *, now):
                                  "출입증은 포함·제외 배열이 아닌 별도 반환 정책으로 처리합니다.")
 
     include, exclude = set(request.include_item_ids), set(request.exclude_item_ids)
-    needs_card = request.task_type == "CHECK_OUT" or request.return_access_card
+    needs_card = request.task_type == "CHECK_OUT" or (request.task_type != "RETRIEVE_ITEMS" and request.return_access_card)
     targets, skipped, issues = [], [], []
     if needs_card and not any(i.kind == "ACCESS_CARD" for i in by_id.values()):
         issues.append(Issue(Code.NOT_FOUND, "반환할 출입증 등록 정보를 찾지 못했습니다."))
     for item in sorted(by_id.values(), key=lambda i: i.item_id):
         card = item.kind == "ACCESS_CARD"
         if card and not needs_card:
-            skipped.append(SkippedItem(item.item_id, "외출 시 출입증 보관 유지"))
+            skipped.append(SkippedItem(
+                item.item_id,
+                "물품 반환 시 출입증 보관 유지" if request.task_type == "RETRIEVE_ITEMS" else "외출 시 출입증 보관 유지",
+            ))
             continue
         if not card and (item.item_id in exclude or (include and item.item_id not in include)):
             skipped.append(SkippedItem(item.item_id, "사용자의 포함·제외 조건"))

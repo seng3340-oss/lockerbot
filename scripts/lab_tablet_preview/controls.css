@@ -1,0 +1,65 @@
+#scenario-preview {
+  position: fixed;
+  z-index: 1000;
+  right: 12px;
+  bottom: 12px;
+  color: #15282b;
+  font: 14px/1.45 system-ui, sans-serif;
+}
+#scenario-preview .scenario-bar,
+#scenario-drawer {
+  background: #f9faf8;
+  border: 1px solid #98aba8;
+  border-radius: 8px;
+  box-shadow: 0 4px 18px #17282c24;
+}
+#scenario-preview .scenario-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+}
+#scenario-preview button,
+#scenario-preview select,
+#scenario-preview input {
+  font: inherit;
+  color: inherit;
+  background: #fff;
+  border: 1px solid #98aba8;
+  border-radius: 4px;
+  padding: 5px 7px;
+}
+#scenario-preview button { cursor: pointer; white-space: nowrap; }
+#scenario-preview button:disabled { opacity: .55; cursor: default; }
+#scenario-preview button[aria-pressed="true"],
+#scenario-settings button { background: #245a51; border-color: #245a51; color: white; }
+#scenario-mode { padding-right: 4px; color: #405452; }
+#scenario-drawer {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  width: min(490px, calc(100vw - 24px));
+  max-height: calc(100dvh - 75px);
+  overflow: auto;
+  padding: 16px;
+}
+#scenario-drawer h2 { font-size: 16px; margin: 0 0 9px; }
+#scenario-drawer p { margin: 5px 0; }
+#scenario-preview .scenario-selects { display: flex; flex-wrap: wrap; gap: 8px; }
+#scenario-preview .scenario-selects label { display: grid; gap: 4px; }
+#scenario-drawer table { width: 100%; text-align: left; margin: 8px 0; border-collapse: collapse; }
+#scenario-drawer th,
+#scenario-drawer td { padding: 4px 0; border-bottom: 1px solid #dce5e2; }
+#scenario-drawer td select { width: 100%; }
+#scenario-save { margin-left: 5px; }
+#scenario-settings { margin-bottom: 16px; }
+#scenario-input { margin: 10px 0; }
+#scenario-input div { display: flex; gap: 6px; margin-top: 4px; }
+#scenario-input input { flex: 1; min-width: 0; }
+#scenario-turns article { padding: 8px 0; border-top: 1px solid #dce5e2; }
+#scenario-turns summary { cursor: pointer; color: #245a51; }
+#scenario-turns pre { overflow: auto; max-height: 250px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+@media (max-width: 530px) {
+  #scenario-preview { left: 12px; }
+  #scenario-preview .scenario-bar { flex-wrap: wrap; }
+}

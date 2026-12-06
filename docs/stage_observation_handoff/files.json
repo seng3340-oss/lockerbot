@@ -1,0 +1,686 @@
+{
+  "schema": "lockerbot-stage-handoff-files-v1",
+  "snapshot_date": "2026-12-06",
+  "root": "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/lockerbot_main",
+  "branch": "main",
+  "local_head": "73ec3d87a7aff236ac61c671e97ab3f3956fb183",
+  "comparison_commit": "166c26b6313c958541a0696f897e37aecd90a8d7",
+  "remote_refreshed_for_this_document": false,
+  "contents": "path and content identities only; not a source archive or installation package",
+  "excluded": [
+    "operational databases",
+    "face/card identity data",
+    "model weights and datasets",
+    "runs and raw sensor recordings",
+    "unrelated lab_drawer_overlap development",
+    "external Python and DSR installations"
+  ],
+  "external_dependencies": {
+    "python": "/home/rokey/Documents/ChatGPT/ROKEY 협동로봇 2 2/lockerbot_checkout/runtime/app/.venv/bin/python",
+    "dsr_workspace": "/home/rokey/ws_cobot_pjt/ws_dsr",
+    "item_weights": "training/object_train/runs/segment/dummy_object/weights/best.pt"
+  },
+  "file_count": 110,
+  "files": [
+    {
+      "path": "config/lab/lab-drawer-space.json",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 3760,
+      "sha256": "5a887a2990f735037178c5fba5af015ce7f4ddf08416aa2516bce6dfcb1a42cf"
+    },
+    {
+      "path": "config/lab/lab-teaching.json",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 785,
+      "sha256": "a1c282a30b8c969180e50cb264a5cfc057c1800c3ff2891c8a3abad8bcc1fc55"
+    },
+    {
+      "path": "config/lab/stage-observation-test.json",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 3243,
+      "sha256": "f37bc3c5339b04c00cedc692c87c204351d6b1e516651a399212e3978519ef96"
+    },
+    {
+      "path": "config/lab/stage-observation.json",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 2883,
+      "sha256": "b571add82b9b934f3f29c8fe5e920ed433070e3306f05441a117289157e1d1f6"
+    },
+    {
+      "path": "docs/stage_observation.md",
+      "role": "related_documentation",
+      "bytes": 24991,
+      "sha256": "aa82894b2f94b1239bda23bbc3dc3528b50b6fb478d4a0888abbfe0f1774d7a8"
+    },
+    {
+      "path": "docs/stage_observation_handoff/NEXT_AGENT_PROMPT.md",
+      "role": "handoff_evidence",
+      "bytes": 5842,
+      "sha256": "02c4e150b197f26d3889999aa645cb6353755c83e0d051bd781a6b72a58409ca"
+    },
+    {
+      "path": "docs/stage_observation_handoff/README.md",
+      "role": "handoff_evidence",
+      "bytes": 36684,
+      "sha256": "e975d3e071ba174810840f48e63a7a8340414eef60226def21733399ebed4c97"
+    },
+    {
+      "path": "docs/stage_observation_handoff/git-status.txt",
+      "role": "handoff_evidence",
+      "bytes": 7733,
+      "sha256": "7cab1a316707f5a6121d4068320726353eb5af579e75b314b0bfb01e5182fc58"
+    },
+    {
+      "path": "docs/stage_observation_handoff/verification.json",
+      "role": "handoff_evidence",
+      "bytes": 501,
+      "sha256": "6fa835603a01a696e8a5885ea9236c7e3cb7d7ade3baa187a4c703ff381bf35c"
+    },
+    {
+      "path": "docs/stage_observation_integration.md",
+      "role": "related_documentation",
+      "bytes": 12897,
+      "sha256": "42e4d0fa98c2b262fe6f550fa187016db1cfdba94aeea621816bc53f3af900e3"
+    },
+    {
+      "path": "docs/stage_observation_latest_contract.md",
+      "role": "related_documentation",
+      "bytes": 13053,
+      "sha256": "4aefab8f1306fa63cd6d700fbac73ba7ddb249c8508588fa93945ec479333a78"
+    },
+    {
+      "path": "docs/stage_observation_main.md",
+      "role": "related_documentation",
+      "bytes": 11207,
+      "sha256": "5be8a7af5fb69984de0921fe7d3aa64a398dfc549d4fe9ccb7a491bcb2ab3381"
+    },
+    {
+      "path": "docs/stage_observation_risk_review.md",
+      "role": "related_documentation",
+      "bytes": 10234,
+      "sha256": "dd7a33e30b86800d6e3a98051858792552efc6093a73663dc5db1813d183ef95"
+    },
+    {
+      "path": "docs/stage_observation_runbook.md",
+      "role": "related_documentation",
+      "bytes": 24066,
+      "sha256": "3641cfdc7bd9d76719f997adf9eb286ee57a9ac9de3dd9c778994599e1a6213b"
+    },
+    {
+      "path": "docs/stage_observation_storage_update.md",
+      "role": "related_documentation",
+      "bytes": 10560,
+      "sha256": "e79a1441707414150a67add93ec20f4142858eb4abb988c341b0691c4cb5841a"
+    },
+    {
+      "path": "return_selection_dev/tests/fixtures/native-source-166c26b.json",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 1004,
+      "sha256": "eabf0d6249a69f5cb7c2dd427647ae10627d8c9db40fa62b9aa3213f1daaf516"
+    },
+    {
+      "path": "return_selection_dev/tests/native_source_baseline.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 1924,
+      "sha256": "b4c13bb9af58d73ec14ece08465a6bb5b5c215ec7678853f121af2537a3bc42f"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_assets.py",
+      "role": "stage_tests",
+      "bytes": 3875,
+      "sha256": "cc1f2850f8652cfed3e55be410230834d12e185090bc9fc4a8b37b6d76a88e34"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_automatic.py",
+      "role": "stage_tests",
+      "bytes": 10542,
+      "sha256": "c51eedf326b2ac22fdb5fc0e274c253cbb8889ef347a6711265e0409050ff786"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_camera_metadata.py",
+      "role": "stage_tests",
+      "bytes": 25419,
+      "sha256": "b2f7141d31b3d234ee33dcbfa0ea8a070671a4c7e2a0a88adbdb63c979ae05fb"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_cleanup.py",
+      "role": "stage_tests",
+      "bytes": 6815,
+      "sha256": "0da3764872b51bb29dee4df80629837e21aa69a5c600fff011801f8a90c85e5b"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_completion_contract.py",
+      "role": "stage_tests",
+      "bytes": 9664,
+      "sha256": "76e882303eed716bf890fe0c8bfa30ba504b048845d4931721fb4021ee50eeb7"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_eventlog.py",
+      "role": "stage_tests",
+      "bytes": 6143,
+      "sha256": "31d0483c8a60362dd272acd295e8770c0c3996e601aa5354ab89ada3f78aa270"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_failure_regressions.py",
+      "role": "stage_tests",
+      "bytes": 7147,
+      "sha256": "b6120d147020b4bba558ba806d6e088b880a44e88cd97bad9a1a558fad261b3c"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_handoff.py",
+      "role": "stage_tests",
+      "bytes": 28751,
+      "sha256": "1eafc8146215eb314294a3912d0bafc653b3728cddb1f3795996d547297a5caf"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_import_check.py",
+      "role": "stage_tests",
+      "bytes": 5224,
+      "sha256": "c167aadab5f69ac289e63330a8e9c893b8cc3119851ea51936be5e2dd8c89039"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_latest_runner.py",
+      "role": "stage_tests",
+      "bytes": 5733,
+      "sha256": "b505f4b1cb89829f0213319d0e80a902a4fd9fd3b3bc21ff18bf26ec1776a535"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_launcher.py",
+      "role": "stage_tests",
+      "bytes": 13223,
+      "sha256": "143acda0890bd6694e33129ec7edb3b79d6a5aa3c6416f8822ca8bd9006d701a"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_main_entry.py",
+      "role": "stage_tests",
+      "bytes": 23008,
+      "sha256": "c9ccb28f628a303c70616c43e56a23375a5afbf7e92925ce814c567753a8a229"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_module_auto_flow.py",
+      "role": "stage_tests",
+      "bytes": 3524,
+      "sha256": "8c9886214c90549b6898c505c1b588efc55c4392a66f6611edfbdd08a4507795"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_module_launcher.py",
+      "role": "stage_tests",
+      "bytes": 15641,
+      "sha256": "0806e46249a7c59103e4cef5bb76436d38ad23de18a6c4c3cbff9ad6dc4e20bc"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_module_preflight.py",
+      "role": "stage_tests",
+      "bytes": 16785,
+      "sha256": "edc3ba76866d87d8d55b9c3ef46480aa3be1dd75878f7ee0e1478d03fc30f255"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_module_runner.py",
+      "role": "stage_tests",
+      "bytes": 15353,
+      "sha256": "4077159f3e789467e5b9bcf98fdc373f20e1d75be4996580c61824ee2d908e35"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_native_efficiency.py",
+      "role": "stage_tests",
+      "bytes": 14170,
+      "sha256": "4d0abd5b0ddc655542b6b2081ce865cace34ee356d9e3e9f7e3eb683f5a6ab83"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_native_scan_contract.py",
+      "role": "stage_tests",
+      "bytes": 11480,
+      "sha256": "086c57a6c1621fb5b48b3443f11db5397eddd29b15b13850249b9bfbbf5f6d49"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_observation.py",
+      "role": "stage_tests",
+      "bytes": 28680,
+      "sha256": "d8d8a0d707229fdb6b4abfb3301c7cd776fe09f05093b523f050c6b9f9d8d702"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_runtime.py",
+      "role": "stage_tests",
+      "bytes": 26481,
+      "sha256": "c9f379290804c962bca657604fe19549976e3e2add12de11ba9f1e679f868a0a"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_startup.py",
+      "role": "stage_tests",
+      "bytes": 6105,
+      "sha256": "4c567374c1b628402c44c30d4778f7c936f81df081c4cc7b01091bc1cbe31683"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_storage_policy.py",
+      "role": "stage_tests",
+      "bytes": 13635,
+      "sha256": "692d09386bdfa9fd5c03c17b6a777f666a6515597bc5a5a2b3cb6c2cd9e1f395"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_stage_teach.py",
+      "role": "stage_tests",
+      "bytes": 12506,
+      "sha256": "0dddeceab257b1b2c9a10f406f4c6b7a5beeae740a5910e558bd539b62178e3b"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_clearance.py",
+      "role": "tray_tests",
+      "bytes": 6756,
+      "sha256": "5ea36269c4b7501d3d13f3fe83f4472236f484bb6186114ca8ec9e21676a2ac0"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_diagnostics.py",
+      "role": "tray_tests",
+      "bytes": 14089,
+      "sha256": "7ab381c5fee6ed352d17de6f2bcdfac674dd4b02ea02aa8956c588402ff08a22"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_dialog.py",
+      "role": "tray_tests",
+      "bytes": 3964,
+      "sha256": "db877f9e85e239fa29c8e7feda0dd937fbb6c4c44e38cc52057ec0dc8e4c917c"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_dispatch_regressions.py",
+      "role": "tray_tests",
+      "bytes": 19377,
+      "sha256": "ef5a66d1ddf97e6b31d3963284032447fcc625c275a8e0dd13b22afd1a383668"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_entry.py",
+      "role": "tray_tests",
+      "bytes": 6181,
+      "sha256": "876dc827e59e6eca0f4fee0a310f71bf068ae073f92e491288bb79f97226e121"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_execution_contract.py",
+      "role": "tray_tests",
+      "bytes": 11969,
+      "sha256": "249e48f0e43035f95d8d146b2edc4989ca02248eca5e99095e2e48fbbe58ccb9"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_flow.py",
+      "role": "tray_tests",
+      "bytes": 26997,
+      "sha256": "babf73618f993b43847f5f9f489ad90613bf3f1466b1d143d44cc6a68a86ab01"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_hardware_entry.py",
+      "role": "tray_tests",
+      "bytes": 8541,
+      "sha256": "5bfcfe94e13f17e80d29c7a63238af49da849fab8b1382521e24ad4ce46a4193"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_integration.py",
+      "role": "tray_tests",
+      "bytes": 15857,
+      "sha256": "96f45eac36dbb1e32ca64463d3a1320289f73735539e5eebf47b2e5eecf58383"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_modes.py",
+      "role": "tray_tests",
+      "bytes": 12176,
+      "sha256": "73c5376a5851b5a3fea418ca81f36e1fbf47c8d2adb5709ce86c74bf31d6e263"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_native_baseline.py",
+      "role": "tray_tests",
+      "bytes": 2238,
+      "sha256": "10f777ca817624e5cb3cc4587c2d978ba9c3aad7ad32b041a1c27278bcd31297"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_nominal_face.py",
+      "role": "tray_tests",
+      "bytes": 17587,
+      "sha256": "0eba8fa5a965b16b222fe9047fd2b1e82ef4d26e1399581661e800ecdf1d7a90"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_observation.py",
+      "role": "tray_tests",
+      "bytes": 23678,
+      "sha256": "fe002c8ec76d85a0ead141ecbb5a2d98cc45a0c539045b46c390f7fa7cd01489"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_overlap.py",
+      "role": "tray_tests",
+      "bytes": 12947,
+      "sha256": "7f6ef7f6e85ef734532081a51d944f375d746158b57e35e2df3471af09356e77"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_reflection.py",
+      "role": "tray_tests",
+      "bytes": 11362,
+      "sha256": "acc22ee2ed11b425750bf13c2ea99a76f793448469772f4d54ad681a32a2655b"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_scan.py",
+      "role": "tray_tests",
+      "bytes": 3777,
+      "sha256": "1d688f282cb0d22ae7cacfc8ff0d8ffd509e7bd2b7ee81a788329daaeaf1727e"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_session.py",
+      "role": "tray_tests",
+      "bytes": 13941,
+      "sha256": "5306c6a7c8e4b5ce0f12c08123dca355d8f4159ceaf5fba054c3e4e758f641d3"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_stop_status.py",
+      "role": "tray_tests",
+      "bytes": 18760,
+      "sha256": "a6588bd2ac5bf91d4193939c09b8677eab4492e344299b985f497ff833cb97c1"
+    },
+    {
+      "path": "return_selection_dev/tests/test_lab_tray_storage.py",
+      "role": "tray_tests",
+      "bytes": 7122,
+      "sha256": "acbec90825b511e63efe07b1d3fd3e6677d5c975de879d7bc118b679312d47d9"
+    },
+    {
+      "path": "scripts/card_tracker/track_card.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 28794,
+      "sha256": "126c0076fee4a344810d014cc75f36fe6c9a97f2bd88bac043f147e28097f68a"
+    },
+    {
+      "path": "scripts/card_tracker/track_card_v2.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 22267,
+      "sha256": "7cc3cb6206f0c7815eb75c089866ee226a339f434280f73efece26f67c45f7b4"
+    },
+    {
+      "path": "scripts/card_tracker/track_card_v4.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 12767,
+      "sha256": "41b9dbab1f03313e98e41810fe4e8050e5ab83c0fd821b8d64719e69dcd3688b"
+    },
+    {
+      "path": "scripts/card_tracker/track_card_v5.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 19367,
+      "sha256": "5478c06633ad8ab8c62492b99f18adfada530003fd34877adc1f57a9ef8763ed"
+    },
+    {
+      "path": "scripts/lab_dialog.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 14458,
+      "sha256": "f2a61115fa2466e77fd1ba8ecbb1b0f1e672c9fbe258e7cb9c50af2eb04bceab"
+    },
+    {
+      "path": "scripts/lab_drawer_space.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 58606,
+      "sha256": "e4930c5aab759f94e28373682607d7c99f9bf60be38c897f56d2725ee94f429a"
+    },
+    {
+      "path": "scripts/lab_entry.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 155441,
+      "sha256": "dc39f9f8f4c5236ca380066615105f3caa84b13c6e23f91a869167fd20ca3ed8"
+    },
+    {
+      "path": "scripts/lab_entry_vision.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 73961,
+      "sha256": "9f70bc2c5288c5786b0eaf43adbe4ddc3101b672d5e8e557d733ab553d4d0942"
+    },
+    {
+      "path": "scripts/lab_model_layout.py",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 4270,
+      "sha256": "9998f30cdc655e7d523d7070fbb398a1019c7212ad85f08b6ea7a463bf3790f5"
+    },
+    {
+      "path": "scripts/lab_stage_assets.py",
+      "role": "stage_entry",
+      "bytes": 6884,
+      "sha256": "6745bff51a847889b9807049f702a1782e98424bc468c1f3bcb64c28392b5f80"
+    },
+    {
+      "path": "scripts/lab_stage_import_check.py",
+      "role": "stage_entry",
+      "bytes": 9730,
+      "sha256": "82028728c17436eedcbde8cea441febe02b295dee565ddc21cb54e2bcf981d27"
+    },
+    {
+      "path": "scripts/lab_stage_observation/__init__.py",
+      "role": "active_observation",
+      "bytes": 108,
+      "sha256": "a5356ab8e85331f74316af4b4d651f4e7a395faae066adc92dac2c57ac10722e"
+    },
+    {
+      "path": "scripts/lab_stage_observation/adaptive.py",
+      "role": "active_observation",
+      "bytes": 7546,
+      "sha256": "58b9318c780c5d659a1988d3061bb4c42e07b0e702c122563974a021cdd41deb"
+    },
+    {
+      "path": "scripts/lab_stage_observation/automatic.py",
+      "role": "active_observation",
+      "bytes": 9270,
+      "sha256": "f421481491916e350eeb184829367b858843e0ae6076dfbebf6759a6568e5ff0"
+    },
+    {
+      "path": "scripts/lab_stage_observation/borrowed.py",
+      "role": "active_observation",
+      "bytes": 8122,
+      "sha256": "faad0bef69c69ae51328da5e12449adc0fd4835344b4e21f63f96a6fed293cb4"
+    },
+    {
+      "path": "scripts/lab_stage_observation/camera_metadata.py",
+      "role": "active_observation",
+      "bytes": 21320,
+      "sha256": "cde8b6cdcdd949a5f2d821dd15893369bcd5757ea2f5aeac9f7f05513d1c0a0c"
+    },
+    {
+      "path": "scripts/lab_stage_observation/config.py",
+      "role": "active_observation",
+      "bytes": 5836,
+      "sha256": "e7f1f1eb2cdc0fad9572bd682479f5b2ff481812de52264d9a5a8ea8b3ba9dff"
+    },
+    {
+      "path": "scripts/lab_stage_observation/demo.py",
+      "role": "active_observation",
+      "bytes": 3537,
+      "sha256": "d9de924fbcd505424d2289422fd3332a500c0aaf1980c3021d9f9211c6df7f29"
+    },
+    {
+      "path": "scripts/lab_stage_observation/entry.py",
+      "role": "active_observation",
+      "bytes": 14651,
+      "sha256": "d23ebe72b0df3128a73b1a5127c52fd9640fa0c125418ec26b14d3c71cd46bbb"
+    },
+    {
+      "path": "scripts/lab_stage_observation/eventlog.py",
+      "role": "active_observation",
+      "bytes": 3551,
+      "sha256": "81a4139f2ddb7866b80addb0f984e28e3f081e4bd02564cbf36e1abb516c2500"
+    },
+    {
+      "path": "scripts/lab_stage_observation/factory.py",
+      "role": "active_observation",
+      "bytes": 6222,
+      "sha256": "d48df17f4bb048e31b70f1346d220a4cc0b21391184f188186dfa6293f27a605"
+    },
+    {
+      "path": "scripts/lab_stage_observation/freshness.py",
+      "role": "active_observation",
+      "bytes": 947,
+      "sha256": "da1c890ed786a826807c465db684495c375652b62f34751c8ab9ba26c9465532"
+    },
+    {
+      "path": "scripts/lab_stage_observation/geometry.py",
+      "role": "active_observation",
+      "bytes": 8428,
+      "sha256": "963a500c1276ee6347637f2c75e18fbd0322ef4ab79323eacfb84d876bfc28c8"
+    },
+    {
+      "path": "scripts/lab_stage_observation/handoff.py",
+      "role": "active_observation",
+      "bytes": 22447,
+      "sha256": "feccd1a9800267747b41322578d6353428c4ca550c648c234a266628e444b5d2"
+    },
+    {
+      "path": "scripts/lab_stage_observation/occlusion.py",
+      "role": "active_observation",
+      "bytes": 6540,
+      "sha256": "03291536b76976e9dcf7ef6080d8eefd70d450335196696d2808e80b9d00d2ae"
+    },
+    {
+      "path": "scripts/lab_stage_observation/perception.py",
+      "role": "active_observation",
+      "bytes": 22644,
+      "sha256": "698190da08c0cfc16258a145b1829ea4db9bd1746b928a006135d57ef7b71bfe"
+    },
+    {
+      "path": "scripts/lab_stage_observation/planner.py",
+      "role": "active_observation",
+      "bytes": 23386,
+      "sha256": "e9cdd9cd27336453d10b9bd608a43bab5649dc767dfe1483517cfd411ed936f5"
+    },
+    {
+      "path": "scripts/lab_stage_observation/recording.py",
+      "role": "active_observation",
+      "bytes": 9041,
+      "sha256": "2bb89f23655d6a8de8620ebb4f779ea8bce35e4be66144b1b15c209604ef3d8d"
+    },
+    {
+      "path": "scripts/lab_stage_observation/runtime.py",
+      "role": "active_observation",
+      "bytes": 27801,
+      "sha256": "53b767dc7db4c275fcfe08afd6ad7ae625a6606215b7c3cdc6eaa3d92079a962"
+    },
+    {
+      "path": "scripts/lab_stage_observation/session.py",
+      "role": "active_observation",
+      "bytes": 20179,
+      "sha256": "effb4a860eaa90c8d4184b17311df1bb4b696e881b0f531c3ab634e7a5250bd3"
+    },
+    {
+      "path": "scripts/lab_stage_observation/types.py",
+      "role": "active_observation",
+      "bytes": 11067,
+      "sha256": "c9187c1ee8344895b1d7ad42d5e31f1c9101e8b94c27018021b351d9a55159d7"
+    },
+    {
+      "path": "scripts/lab_stage_preflight.py",
+      "role": "stage_entry",
+      "bytes": 32839,
+      "sha256": "3be003fc7ebe01c8d44cdce6a97ef15536a82e4ab7a75c09510ea78178bec1a4"
+    },
+    {
+      "path": "scripts/lab_stage_scan.py",
+      "role": "stage_entry",
+      "bytes": 5845,
+      "sha256": "4204f9c37f79035ca8915cb709d01009b7714bdeb7476759243e2983d0e87a85"
+    },
+    {
+      "path": "scripts/lab_stage_teach.py",
+      "role": "stage_entry",
+      "bytes": 16218,
+      "sha256": "74506bfc16e53ee145085c4121f57427d7c245bba099c041afbd4294f93786b9"
+    },
+    {
+      "path": "scripts/lab_stage_test.py",
+      "role": "stage_entry",
+      "bytes": 13608,
+      "sha256": "d6ecdfed3a5469e2dc484457f3785ac861cec4155df8503386aa512ab22106b0"
+    },
+    {
+      "path": "scripts/lab_tray_flow.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 17406,
+      "sha256": "0346be0ad37c6d231616279751ceb91e5515b09f19814c5794281c53e881deb4"
+    },
+    {
+      "path": "scripts/lab_tray_grasp.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 19941,
+      "sha256": "2e18023bc00c2f5bd20b2c2b3df367d29504612bb395d4b7b34d2dbe373c7c11"
+    },
+    {
+      "path": "scripts/lab_tray_integration.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 12928,
+      "sha256": "a4370f9dd58e91326a51c6b56d4bf29e783bdaece7c578a985972792c35ffc4d"
+    },
+    {
+      "path": "scripts/lab_tray_motion.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 20264,
+      "sha256": "84a5d8d6066bb8642cc727e50c73c32220a01cd8dca85edc1698813f4f45657c"
+    },
+    {
+      "path": "scripts/lab_tray_original.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 10967,
+      "sha256": "382382103271de04ab3ceac94b058e0a56bd7d4d41c19a27d5256956f24c7777"
+    },
+    {
+      "path": "scripts/lab_tray_overlap.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 29063,
+      "sha256": "1be5cf1a9cd807d04bc0016948eeb7d8063afe6d527e8a84024d9631663afb78"
+    },
+    {
+      "path": "scripts/lab_tray_scan_contract.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 2505,
+      "sha256": "eeaa7f157b82c4a3b6029082c29e8667012f69c9dcf5fd17dca046a9e4cf3534"
+    },
+    {
+      "path": "scripts/lab_tray_test.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 13193,
+      "sha256": "49a24351c7580e04fb52410f0283858e764b18ddbebe0cdfc0183c0136fb35c0"
+    },
+    {
+      "path": "scripts/lab_tray_types.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 5513,
+      "sha256": "46baa9fd62758b94ae0484bf96f736321e603d549e7b831053f5fbfa5e7079b7"
+    },
+    {
+      "path": "scripts/lab_tray_vision.py",
+      "role": "tray_reused_or_adapter",
+      "bytes": 31715,
+      "sha256": "d907acab4e0b4550e6cc19001b42861dc8b9440b5a9ffb870b88832bc2eb3025"
+    },
+    {
+      "path": "scripts/requirements-lab.txt",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 1001,
+      "sha256": "66fd30edb70832c03484d5f51627c24b649bb9b7061d1d50a9274f25119618bf"
+    },
+    {
+      "path": "scripts/run_lockerbot_stage.sh",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 12920,
+      "sha256": "397c2de20d0c03aa539cf30fa3e60c968a5b8ad27a3ca6cdbf50c27326eaade1"
+    },
+    {
+      "path": "scripts/run_lockerbot_stage_test.sh",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 12110,
+      "sha256": "57a5d7802c39777d568db2636c8b6d1c345da34accea6eede56b58f3780de1f4"
+    },
+    {
+      "path": "scripts/start_lockerbot_lab_driver.sh",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 21395,
+      "sha256": "f42364e77d23991d2d13b67b7c512a6bad6a5fd7592374d762d4eb19a2668d85"
+    },
+    {
+      "path": "ws_cobot2/src/lockerbot_perception/config/handover_hand_eye.json",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 555,
+      "sha256": "9983c61e0b90159079dd03b87430d2ba2ffecb2d41cfced7c7afe1ca7488927a"
+    },
+    {
+      "path": "ws_cobot2/src/lockerbot_perception/config/handover_poses_v5.json",
+      "role": "shared_source_or_runtime_config",
+      "bytes": 489,
+      "sha256": "9fa7044099c5c359b3d21f84988aafa1831b5287c3a9729977edd181e514c837"
+    }
+  ]
+}

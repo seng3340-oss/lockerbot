@@ -136,21 +136,24 @@ def train(args, data_yaml: Path, device: str):
         workers=args.workers,      # 사진 읽는 일꾼 수. 도커에서 에러 나면 0~2로
         plots=True,                # 학습 곡선, 예측 예시 그림 저장
 
-        # ---- YOLO 자체 증강: 이미 증강된 데이터라 약하게 ----
-        hsv_h=0.005,     # 색조: 카드 색이 바뀌지 않게 아주 작게 (기본 0.015)
-        hsv_s=0.3,       # 채도 (기본 0.7)
-        hsv_v=0.3,       # 밝기 (기본 0.4)
-        degrees=args.degrees,  # 회전 (카드: augment_mild.py 에서 이미 했으므로 0)
-        translate=0.1,   # 위치 이동 ±10%
-        scale=args.scale,      # 크기 변화 (카메라 거리 변화 흉내)
+        # ---- YOLO 자체 증강 ----
+        hsv_h=0.0 if args.gray else args.hsv_h,
+        hsv_s=0.0 if args.gray else args.hsv_s,
+        hsv_v=0.4 if args.gray else args.hsv_v,
+        degrees=args.degrees,
+        translate=args.translate,
+        scale=args.scale,
         shear=0.0,
-        perspective=0.0, # 원근: 이미 했으므로 0
-        fliplr=args.fliplr,    # 좌우 뒤집기 (카드는 글자가 뒤집히니 0, 물체는 0.5 추천)
-        flipud=0.0,
-        mosaic=args.mosaic,    # 사진 4장 이어 붙이기 (배경/크기 다양화)
-        close_mosaic=10, # 마지막 10 epoch 는 mosaic 끄고 실제 사진 그대로 학습
-        mixup=0.0,       # 사진 두 장 겹치기: 카드에는 부자연스러워서 끔
-        copy_paste=args.copy_paste,  # 물체를 다른 학습 사진에 붙이기 (세그멘테이션 전용)
+        perspective=0.0,
+        fliplr=args.fliplr,
+        flipud=args.flipud,
+        mosaic=args.mosaic,
+        close_mosaic=args.close_mosaic,
+        mixup=args.mixup,
+        copy_paste=args.copy_paste,
+        erasing=args.erasing,
+        cos_lr=args.cos_lr,
+        weight_decay=args.weight_decay,
     )
     save_dir = Path(results.save_dir) if results is not None else Path(model.trainer.save_dir)
     return save_dir
@@ -252,12 +255,23 @@ def main():
     ap.add_argument("--name", default="card", help="이번 학습 이름 (runs/segment/card)")
     # --- YOLO 학습 중 증강 (기본값은 카드 학습용. 물체 학습은 docstring 의 추천값 참고) ---
     ap.add_argument("--fliplr", type=float, default=0.0, help="좌우 뒤집기 확률 (물체 추천 0.5)")
-    ap.add_argument("--degrees", type=float, default=0.0, help="회전 각도 범위 (물체 추천 10)")
+    ap.add_argument("--flipud", type=float, default=0.0, help="상하 뒤집기 확률 (탑뷰 물체 추천 0.5)")
+    ap.add_argument("--degrees", type=float, default=0.0, help="회전 각도 범위 (물체 추천 15)")
+    ap.add_argument("--translate", type=float, default=0.1, help="위치 이동 범위 (추천 0.2)")
     ap.add_argument("--scale", type=float, default=0.3, help="크기 변화 범위 (물체 추천 0.5)")
     ap.add_argument("--mosaic", type=float, default=0.5, help="mosaic 확률 (물체 추천 1.0)")
-    ap.add_argument("--copy-paste", type=float, default=0.0, help="copy-paste 확률 (물체 추천 0.3)")
+    ap.add_argument("--close-mosaic", type=int, default=10, help="마지막 N epoch mosaic 끄기 (추천 15)")
+    ap.add_argument("--mixup", type=float, default=0.0, help="mixup 확률 (과신/과적합 방지 추천 0.1)")
+    ap.add_argument("--copy-paste", type=float, default=0.0, help="copy-paste 확률 (물체 추천 0.4)")
+    ap.add_argument("--erasing", type=float, default=0.0, help="Random Erasing 부분 가림 확률 (과적합 방지 추천 0.25)")
+    ap.add_argument("--cos-lr", action="store_true", help="Cosine LR 스케줄러 사용 (추천)")
+    ap.add_argument("--weight-decay", type=float, default=0.0005, help="L2 정규화 (추천 0.001)")
+    ap.add_argument("--hsv-h", type=float, default=0.005, help="색조 변화 (물체 추천 0.04)")
+    ap.add_argument("--hsv-s", type=float, default=0.3, help="채도 변화 (추천 0.4)")
+    ap.add_argument("--hsv-v", type=float, default=0.3, help="밝기 변화 (추천 0.4)")
     ap.add_argument("--viz-dir", default=None, help="train_viz.py 가 있는 폴더")
     ap.add_argument("--no-viz", action="store_true", help="시각화 건너뛰기")
+    ap.add_argument("--gray", action="store_true", help="Grayscale 데이터셋 학습용 (hsv_h=0, hsv_s=0 적용)")
     args = ap.parse_args()
 
     device = check_gpu(args.device, args.allow_cpu)

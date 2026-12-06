@@ -314,3 +314,53 @@ class WorldModel:
             data.update(user=user, attendance=self.attendance(user), stored=self.rows("stored_items", user=user),
                         occludes=sorted(self.runtime["occludes"]))
         return data
+
+    def lexicon_catalog(self):
+        """Ontology item kinds, aliases and purposes for phonetic matching & STT biasing."""
+        kinds = {}
+        for row in self.rows("kind_lexicon"):
+            k = row["kind"]
+            entry = kinds.setdefault(k, {"kind": k, "name": row["name"], "aliases": set(), "purpose": row["purpose"]})
+            entry["aliases"].add(row["name"])
+            if row["alias"]:
+                entry["aliases"].add(row["alias"])
+        for entry in kinds.values():
+            entry["aliases"] = sorted(entry["aliases"], key=len, reverse=True)
+        return kinds
+
+    def purpose_catalog(self):
+        out = {}
+        for row in self.rows("purpose_cues"):
+            p = row["purpose"]
+            entry = out.setdefault(p, {"purpose": p, "description": row["description"], "cues": []})
+            if row["cue"] and row["cue"] not in entry["cues"]:
+                entry["cues"].append(row["cue"])
+        return out
+
+    def situation_catalog(self):
+        out = {}
+        for row in self.rows("situations"):
+            s = row["situation"]
+            entry = out.setdefault(s, {"situation": s, "label": row["label"], "description": row["description"], "cues": []})
+            if row["cue"] and row["cue"] not in entry["cues"]:
+                entry["cues"].append(row["cue"])
+        return out
+
+    def rich_context(self, user):
+        """Full non-restrictive world context for Neuro-Symbolic Explorer & STT Contextual Biasing."""
+        loc_labels = {r["location"]: r["label"] for r in self.rows("locations")}
+        stored = []
+        for r in self.rows("stored_items", user=user):
+            stored.append({
+                **r,
+                "loc_label": loc_labels.get(r.get("location"), r.get("location") or ""),
+            })
+        return {
+            "user": user,
+            "attendance": self.attendance(user) or "OFF_DUTY",
+            "stored_items": stored,
+            "all_user_items": self.rows("all_user_items", user=user),
+            "lexicon": self.lexicon_catalog(),
+            "purposes": self.purpose_catalog(),
+            "situations": self.situation_catalog(),
+        }

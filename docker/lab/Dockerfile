@@ -32,6 +32,7 @@ RUN python3 -m venv /opt/lockerbot/venv \
     && /opt/lockerbot/venv/bin/pip install --no-cache-dir --upgrade pip wheel \
     && /opt/lockerbot/venv/bin/pip install --no-cache-dir -r /opt/lockerbot/requirements-lab.txt \
     && /opt/lockerbot/venv/bin/pip install --no-cache-dir --no-deps openwakeword==0.6.0 \
+    && /opt/lockerbot/venv/bin/pip install --no-cache-dir --no-deps mediapipe==1.3.0 \
     && /opt/lockerbot/venv/bin/pip install --no-cache-dir owlrl==7.1.4 py-trees==2.6.0 pytest
 # openWakeWord 0.6 은 Linux Python 3.12 용 tflite-runtime 이 없어 LiteRT 로 대신한다(scripts/setup_lab.sh 와 같음).
 # 특징 추출 모델(embedding, melspectrogram)도 미리 받아 둔다.

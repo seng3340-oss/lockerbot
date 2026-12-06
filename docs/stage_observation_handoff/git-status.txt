@@ -1,0 +1,166 @@
+Snapshot date: 2026-12-06 Asia/Seoul
+Branch: main
+HEAD: 73ec3d87a7aff236ac61c671e97ab3f3956fb183
+This snapshot precedes generation of files.json and this status file.
+No commit, merge or branch change was performed.
+
+ M .gitignore
+ M config/lab/lab-drawer-space.json
+ M docs/lab_entry_guide.md
+ M docs/ros_interfaces.md
+ M docs/ros_interfaces_summary.md
+ M return_selection_dev/tests/test_card_follow.py
+ M return_selection_dev/tests/test_lab_card_holder.py
+ M return_selection_dev/tests/test_lab_dialog.py
+ M return_selection_dev/tests/test_lab_drawer_plan.py
+ M return_selection_dev/tests/test_lab_drawer_space.py
+ M return_selection_dev/tests/test_lab_entry_motion.py
+ M return_selection_dev/tests/test_lab_push_force.py
+ M return_selection_dev/tests/test_lab_viewer.py
+ M return_selection_dev/tests/test_lab_wall_push.py
+ M scripts/card_tracker/track_card.py
+ M scripts/card_tracker/track_card_v2.py
+ M scripts/card_tracker/track_card_v5.py
+ M scripts/lab_dialog.py
+ M scripts/lab_drawer_space.py
+ M scripts/lab_entry.py
+ M scripts/lab_entry_vision.py
+ M scripts/lab_push_force.py
+ M scripts/lab_voice_worker.py
+ M scripts/lockerbot.sh
+ M scripts/requirements-lab.txt
+ M scripts/setup_lab.sh
+ M scripts/start_lockerbot_lab_driver.sh
+ M scripts/voice/voice_input.py
+ M ws_cobot2/src/lockerbot_interfaces/CMakeLists.txt
+ M ws_cobot2/src/lockerbot_interfaces/action/ExecuteTask.action
+ M ws_cobot2/src/lockerbot_perception/lockerbot_perception/vendor/card_motion/track_card.py
+ M ws_cobot2/src/lockerbot_perception/lockerbot_perception/vendor/card_motion/track_card_v2.py
+ M ws_cobot2/src/lockerbot_storage/lockerbot_storage/database.py
+?? config/lab/drawer-overlap-test.json
+?? config/lab/stage-observation-test.json
+?? config/lab/stage-observation.json
+?? docker/
+?? docs/lab_drawer_overlap.md
+?? docs/lab_web.md
+?? docs/stage_observation.md
+?? docs/stage_observation_handoff/
+?? docs/stage_observation_integration.md
+?? docs/stage_observation_latest_contract.md
+?? docs/stage_observation_main.md
+?? docs/stage_observation_risk_review.md
+?? docs/stage_observation_runbook.md
+?? docs/stage_observation_storage_update.md
+?? return_selection_dev/tests/data_lip_balm_against_slanted_wall_2F.npz
+?? return_selection_dev/tests/data_lip_balm_against_wall_1F.npz
+?? return_selection_dev/tests/fixtures/
+?? return_selection_dev/tests/native_source_baseline.py
+?? return_selection_dev/tests/test_lab_departure.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_backend_regressions.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_connection.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_floor.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_followup_verification.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_geometry_regressions.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_held_neighbors.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_latest.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_native_reuse.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_native_reuse_verification.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_ros_context.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_runner.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_runner_verification.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_tcp_offset.py
+?? return_selection_dev/tests/test_lab_drawer_overlap_verification.py
+?? return_selection_dev/tests/test_lab_face_camera.py
+?? return_selection_dev/tests/test_lab_item_boxes.py
+?? return_selection_dev/tests/test_lab_item_request.py
+?? return_selection_dev/tests/test_lab_mic.py
+?? return_selection_dev/tests/test_lab_stage_assets.py
+?? return_selection_dev/tests/test_lab_stage_automatic.py
+?? return_selection_dev/tests/test_lab_stage_camera_metadata.py
+?? return_selection_dev/tests/test_lab_stage_cleanup.py
+?? return_selection_dev/tests/test_lab_stage_completion_contract.py
+?? return_selection_dev/tests/test_lab_stage_eventlog.py
+?? return_selection_dev/tests/test_lab_stage_failure_regressions.py
+?? return_selection_dev/tests/test_lab_stage_handoff.py
+?? return_selection_dev/tests/test_lab_stage_import_check.py
+?? return_selection_dev/tests/test_lab_stage_latest_runner.py
+?? return_selection_dev/tests/test_lab_stage_launcher.py
+?? return_selection_dev/tests/test_lab_stage_main_entry.py
+?? return_selection_dev/tests/test_lab_stage_module_auto_flow.py
+?? return_selection_dev/tests/test_lab_stage_module_launcher.py
+?? return_selection_dev/tests/test_lab_stage_module_preflight.py
+?? return_selection_dev/tests/test_lab_stage_module_runner.py
+?? return_selection_dev/tests/test_lab_stage_native_efficiency.py
+?? return_selection_dev/tests/test_lab_stage_native_scan_contract.py
+?? return_selection_dev/tests/test_lab_stage_observation.py
+?? return_selection_dev/tests/test_lab_stage_runtime.py
+?? return_selection_dev/tests/test_lab_stage_startup.py
+?? return_selection_dev/tests/test_lab_stage_storage_policy.py
+?? return_selection_dev/tests/test_lab_stage_teach.py
+?? return_selection_dev/tests/test_lab_tray_clearance.py
+?? return_selection_dev/tests/test_lab_tray_diagnostics.py
+?? return_selection_dev/tests/test_lab_tray_dialog.py
+?? return_selection_dev/tests/test_lab_tray_dispatch_regressions.py
+?? return_selection_dev/tests/test_lab_tray_entry.py
+?? return_selection_dev/tests/test_lab_tray_execution_contract.py
+?? return_selection_dev/tests/test_lab_tray_flow.py
+?? return_selection_dev/tests/test_lab_tray_hardware_entry.py
+?? return_selection_dev/tests/test_lab_tray_integration.py
+?? return_selection_dev/tests/test_lab_tray_modes.py
+?? return_selection_dev/tests/test_lab_tray_native_baseline.py
+?? return_selection_dev/tests/test_lab_tray_nominal_face.py
+?? return_selection_dev/tests/test_lab_tray_observation.py
+?? return_selection_dev/tests/test_lab_tray_overlap.py
+?? return_selection_dev/tests/test_lab_tray_reflection.py
+?? return_selection_dev/tests/test_lab_tray_scan.py
+?? return_selection_dev/tests/test_lab_tray_session.py
+?? return_selection_dev/tests/test_lab_tray_stop_status.py
+?? return_selection_dev/tests/test_lab_tray_storage.py
+?? return_selection_dev/tests/test_lab_web.py
+?? return_selection_dev/tests/test_lab_world.py
+?? runs/
+?? scripts/lab_departure.py
+?? scripts/lab_departure_reset.py
+?? scripts/lab_drawer_overlap_backend.py
+?? scripts/lab_drawer_overlap_baseline.py
+?? scripts/lab_drawer_overlap_connection.py
+?? scripts/lab_drawer_overlap_flow.py
+?? scripts/lab_drawer_overlap_geometry.py
+?? scripts/lab_drawer_overlap_grasp.py
+?? scripts/lab_drawer_overlap_test.py
+?? scripts/lab_drawer_overlap_types.py
+?? scripts/lab_drawer_overlap_validation.py
+?? scripts/lab_drawer_overlap_vision.py
+?? scripts/lab_mic.py
+?? scripts/lab_stage_assets.py
+?? scripts/lab_stage_import_check.py
+?? scripts/lab_stage_observation/
+?? scripts/lab_stage_preflight.py
+?? scripts/lab_stage_scan.py
+?? scripts/lab_stage_teach.py
+?? scripts/lab_stage_test.py
+?? scripts/lab_tray_flow.py
+?? scripts/lab_tray_grasp.py
+?? scripts/lab_tray_integration.py
+?? scripts/lab_tray_motion.py
+?? scripts/lab_tray_original.py
+?? scripts/lab_tray_overlap.py
+?? scripts/lab_tray_scan_contract.py
+?? scripts/lab_tray_test.py
+?? scripts/lab_tray_types.py
+?? scripts/lab_tray_vision.py
+?? scripts/lab_web.py
+?? scripts/lab_web/
+?? scripts/lab_world.py
+?? scripts/run_lab_drawer_overlap_test.sh
+?? scripts/run_lab_tray_center_test.sh
+?? scripts/run_lab_tray_reflection_test.sh
+?? scripts/run_lab_tray_test.sh
+?? scripts/run_lockerbot_stage.sh
+?? scripts/run_lockerbot_stage_test.sh
+?? scripts/setup_voice_models.sh
+?? scripts/ui_mic_check.py
+?? tools/
+?? ws_cobot2/src/lockerbot_interfaces/srv/QueryWorld.srv
+?? ws_cobot2/src/lockerbot_voice/
+?? ws_cobot2/src/lockerbot_world/

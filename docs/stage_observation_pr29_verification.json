@@ -1,0 +1,26 @@
+{
+  "observation_and_tray": {
+    "run": 439,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "elapsed_s": 91.25418851699214,
+    "failure_details": []
+  },
+  "latest_shared_mock_only": {
+    "run": 36,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "elapsed_s": 0.10344134189654142,
+    "failure_details": []
+  },
+  "integration_extra": {
+    "run": 15,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "elapsed_s": 0.05833156197331846,
+    "failure_details": []
+  }
+}

@@ -119,9 +119,19 @@ class HandoverRobot(GraspRobotV4):
 
         # 관절각이 없는 교시 파일에서 팔꿈치·어깨 구성은 유지한다.
         # 같은 팔 구성에서 가능한 두 손목 방향만 비교한다.
-        candidates = []
-        for wrist_solution in (solution, solution ^ 1):
-            answer = self.request("ik", pos=destination, sol_space=wrist_solution, ref=0)
+        candidates = list(self.camera_ik_options(destination, current, (solution, solution ^ 1)))
+
+        if not candidates:
+            raise PathRejected(
+                "저장한 손끝 자세와 맞는 관절 목표를 확인하지 못했어. "
+                "run_v5.sh --teach로 관절각을 함께 저장해 줘."
+            )
+        return min(candidates, key=lambda candidate: candidate[0])[2]
+
+    def camera_ik_options(self, destination, current, solutions):
+        """Query the controller for FK-verified joint goals without commanding motion."""
+        for solution in solutions:
+            answer = self.request("ik", pos=destination, sol_space=solution, ref=0)
             if answer is None:
                 continue
             try:
@@ -134,17 +144,9 @@ class HandoverRobot(GraspRobotV4):
             except PathRejected:
                 continue
 
-            # 가장 오래 움직이는 관절을 먼저 줄이고, 같으면 전체 회전량을 비교한다.
             changes = np.abs(angles - current)
             cost = (float(np.max(changes)), float(np.linalg.norm(changes)))
-            candidates.append((cost, angles))
-
-        if not candidates:
-            raise PathRejected(
-                "저장한 손끝 자세와 맞는 관절 목표를 확인하지 못했어. "
-                "run_v5.sh --teach로 관절각을 함께 저장해 줘."
-            )
-        return min(candidates, key=lambda candidate: candidate[0])[1]
+            yield cost, solution, angles
 
     def move_camera_view(self, start, destination):
         _, solution = self.require_path_start(start)
@@ -392,11 +394,12 @@ def execute_card_grasp(robot, view, plan):
     print("[집기] 카드 확인 자세로 복귀해 RG2를 열었어.", flush=True)
 
 
-def prepare_handover(robot, poses):
+def prepare_handover(robot, poses, *, opening="o"):
     """실기 시작 시 그리퍼를 먼저 열고 저장한 대기 자세로 이동한다."""
     robot.require_standby()
-    print("[시작 준비] RG2 열기.", flush=True)
-    robot.gripper("o")
+    print("[시작 준비] RG2 열기." if opening == "o" else
+          f"[시작 준비] RG2 {int(opening) / 10:g} mm 열기.", flush=True)
+    robot.gripper(opening)
     restore_waiting_view(robot, poses)
 
 

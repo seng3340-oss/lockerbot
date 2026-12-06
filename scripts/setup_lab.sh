@@ -62,6 +62,7 @@ if (( docker_needed )); then
     [[ -f /opt/ros/jazzy/setup.bash ]] && ok "ROS 2 Jazzy" || manual+=("ROS 2 Jazzy 설치: https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html (ros-jazzy-desktop)")
     command -v colcon >/dev/null && ok "colcon" || apt_missing+=(python3-colcon-common-extensions)
     dpkg -s libpoco-dev >/dev/null 2>&1 && ok "libpoco-dev" || apt_missing+=(libpoco-dev)
+    dpkg -s libpcre3 >/dev/null 2>&1 && ok "libpcre3" || apt_missing+=(libpcre3)
 fi
 dpkg -s libportaudio2 >/dev/null 2>&1 && ok "libportaudio2(마이크)" || apt_missing+=(libportaudio2)
 command -v ffplay >/dev/null && ok "ffplay(음성 재생)" || apt_missing+=(ffmpeg)
@@ -78,12 +79,12 @@ echo "== 2) 파이썬 환경(.venv) =="
 req_stamp="$venv/.requirements.sha256"
 req_sum="$(cat "$requirements" "${BASH_SOURCE[0]}" | sha256sum | cut -d' ' -f1)"
 if (( in_container )); then
-    if [[ -x "${LOCKERBOT_LAB_PYTHON:-}" ]] && "$LOCKERBOT_LAB_PYTHON" -c 'import sherpa_onnx, openwakeword, ultralytics, insightface, openai' 2>/dev/null; then
+    if [[ -x "${LOCKERBOT_LAB_PYTHON:-}" ]] && "$LOCKERBOT_LAB_PYTHON" -c 'import sherpa_onnx, openwakeword, ultralytics, insightface, openai, open3d, plotly, mediapipe' 2>/dev/null; then
         ok "이미지의 파이썬 환경 $LOCKERBOT_LAB_PYTHON"
     else
         manual+=("이미지의 파이썬 환경이 불완전합니다($LOCKERBOT_LAB_PYTHON). 이미지를 다시 받거나 빌드하세요: docker/lab/README.md")
     fi
-elif [[ -x "$venv/bin/python" && -f "$req_stamp" && "$(cat "$req_stamp")" == "$req_sum" ]]; then
+elif [[ -x "$venv/bin/python" && -f "$req_stamp" && "$(cat "$req_stamp")" == "$req_sum" ]] && "$venv/bin/python" -c 'import open3d, plotly, mediapipe' 2>/dev/null; then
     ok ".venv 준비됨"
 else
     need ".venv 만들기·패키지 설치 (처음 수 분, 약 2GB)"; todo+=(venv)
@@ -149,6 +150,8 @@ for step in "${todo[@]}"; do
             # openWakeWord 0.6 requires tflite-runtime, which has no Linux Python 3.12 wheel.
             # Its other runtime dependencies are in requirements-lab.txt.
             "$venv/bin/python" -m pip install --no-deps openwakeword==0.6.0
+            # mediapipe pulls opencv-contrib-python -> numpy>=2 if installed with deps; keep numpy==1.26.4 intact.
+            "$venv/bin/python" -m pip install --no-deps mediapipe==1.3.0
             VIRTUAL_WAKE_MODEL="$project_root/scripts/voice/hello_rokey_8332_32.tflite" "$venv/bin/python" - <<'PY_WAKE'
 import os
 from pathlib import Path

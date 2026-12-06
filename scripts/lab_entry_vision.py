@@ -20,6 +20,7 @@ from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
+from itertools import product
 import math
 import sys
 import threading
@@ -38,6 +39,10 @@ CAMERA_SIZE = (848, 480)  # same size as the v5 close-range camera (CLOSE_CAMERA
 MAX_MISSING_FRAMES = 30
 STATIONARY_MM = 0.5  # same stop tolerances as track_card_v3.read_card
 STATIONARY_DEG = 0.25
+DRAWER_DETECT_MARGIN_MM = 15.  # a detection whose centre is farther than this outside the drawer's taught floor is not in the drawer
+TRAY_FINGER_MARGIN_MM = 6.
+TRAY_FINGER_REACH_BEHIND_TCP_MM = 60.
+TRAY_FINGER_DEPTH_MARGIN_MM = 20.
 
 
 
@@ -55,6 +60,7 @@ RELAXED_MATCH_MM = 15.
 RELAXED_MATCH_DEG = 15.
 ANY_CARD_CONF = 0.35  # --accept-any-card test mode only
 CARD_GRASP_CONF = 0.50  # Independent of the badge identity test override.
+TABLET_ITEM_CONF = 0.50  # 관리자 서랍 점검 화면의 물품 박스(observe_drawer 기본값과 같음)
 
 VIEWER_WINDOW = "Lockerbot RealSense (live)"
 VIEWER_ANNOTATION_SECONDS = 1.5  # an annotated frame stays on screen this long after the last recognition step
@@ -256,6 +262,31 @@ def pixel_to_base(depth_mm, intr, pixel, flange, calibration, transform, *, half
     return np.asarray(transform(camera, flange, calibration), dtype=float), z
 
 
+def tray_finger_regions(shape, intr, tcp, flange, calibration, opening_mm):
+    """Project each empty RG2 finger separately, with a maximum camera depth for that finger."""
+    from scipy.spatial.transform import Rotation
+
+    grip_rotation, flange_rotation = Rotation.from_euler("ZYZ", [tcp[3:], flange[3:]], degrees=True)
+    near = opening_mm / 2. - TRAY_FINGER_MARGIN_MM
+    far = opening_mm / 2. + drawer_space.FINGER_THICKNESS_MM + TRAY_FINGER_MARGIN_MM
+    half_length = drawer_space.FINGER_LENGTH_MM / 2. + TRAY_FINGER_MARGIN_MM
+    regions = []
+    for side in (-1., 1.):
+        local = np.array(list(product((side * near, side * far), (-half_length, half_length),
+                                      (-TRAY_FINGER_REACH_BEHIND_TCP_MM, TRAY_FINGER_MARGIN_MM))))
+        base = grip_rotation.apply(local) + tcp[:3]
+        flange_points = flange_rotation.inv().apply(base - flange[:3])
+        camera = (flange_points - calibration[:3, 3]) @ calibration[:3, :3]
+        if np.any(camera[:, 2] <= 0.):
+            continue
+        x, y, z = camera.T
+        pixels = np.column_stack((intr.fx * x / z + intr.cx, intr.fy * y / z + intr.cy))
+        region = np.zeros(shape, dtype=np.uint8)
+        cv2.fillConvexPoly(region, cv2.convexHull(np.rint(pixels).astype(np.int32)), 1)
+        regions.append((region.astype(bool), float(z.max()) + TRAY_FINGER_DEPTH_MARGIN_MM))
+    return regions
+
+
 class LabVision:
     """Face / badge / item recognition on one shared RealSense pipeline.
 
@@ -367,11 +398,17 @@ class LabVision:
         except SystemExit as error:
             raise LabVisionError(f"face model setup failed: {error}") from error
         self._face_test = face_test
+        # face_camera: faces from a separate webcam (index, /dev/videoN or part of its name, e.g. "C270");
+        # badge / item / drawer vision keep the RealSense. None = faces from the RealSense too (as before).
+        self._face_camera_spec = config.get("camera")
 
     # -------------------------------------------------------------- lifecycle
     def close(self):
         self.stop_tablet()
         self.stop_viewer()
+        camera, self._face_camera = getattr(self, "_face_camera", None), None
+        if camera is not None:
+            camera.release()
         with self._lock:
             self._closed = True
             source, self._source = self._source, None
@@ -379,6 +416,47 @@ class LabVision:
                 source.release()
 
     # ------------------------------------------------------------ live viewer
+    def _tablet_scan(self, title):
+        """외출·퇴근 등 작업 중 관측·스캔하는 동안 태블릿 작업 화면에 카메라를 띄운다(태블릿 UI 가 없으면 아무것도 안 함)."""
+        tablet = getattr(self, "_tablet", None)
+        view = getattr(tablet, "scan_view", None)
+        return view(title) if view is not None else nullcontext()
+
+    def _tablet_scan_frame(self, image, outlines):
+        """관측·스캔 한 장과 그 인식 윤곽(_preview 의 outlines)을 바운딩 박스로 태블릿에 보낸다. 무시한 검출은 빼고."""
+        tablet = getattr(self, "_tablet", None)
+        if image is None or not hasattr(tablet, "scan_view"):
+            return
+        items = []
+        for mask, text in outlines:
+            if "무시" in text:  # 서랍 밖·위치 불명: 이번 작업에서 쓰지 않는 검출
+                continue
+            x, y, w, h = cv2.boundingRect(mask)
+            if w == 0 or h == 0:
+                continue
+            label, _, rest = text.partition(" ")
+            try:
+                conf = float(rest.split()[0])
+            except (IndexError, ValueError):
+                conf = None
+            items.append({"label": label, "conf": conf, "box": [x, y, x + w, y + h]})
+        try:
+            tablet.publish(image, items=items)
+        except cv2.error as error:
+            print(f"[태블릿 표시 실패(무시)] {error}", flush=True)
+
+    def _tablet_items(self, image):
+        """관리자 서랍 점검 화면에 그릴 물품 인식 결과. 그릴 때가 아니거나 모델을 다른 작업이 쓰는 중이면 None."""
+        wants = getattr(self._tablet, "wants_items", None)
+        if getattr(self, "_item_model", None) is None or wants is None or not wants():
+            return None
+        if not self._lock.acquire(blocking=False):  # 로봇 작업이 인식 모델을 쓰는 중: 박스 없이 영상만 보낸다
+            return None
+        try:
+            return _predict(self._item_model, image, conf=TABLET_ITEM_CONF, imgsz=self._imgsz, device=self._device)
+        finally:
+            self._lock.release()
+
     def start_tablet(self, panel):
         self._tablet = panel
         self._tablet_stop = threading.Event()
@@ -392,7 +470,9 @@ class LabVision:
                     if self._tablet.wants_image():
                         image = source.try_read() if not self._preview_enabled else source.latest
                         if image is not None and time.monotonic() - source.latest_time < .4:
-                            panel.publish(image)
+                            # panel.publish(image)
+                            items = self._tablet_items(image)
+                            panel.publish(image) if items is None else panel.publish(image, items=items)
                 except (RuntimeError, cv2.error):
                     continue
 
@@ -543,6 +623,57 @@ class LabVision:
         raise LabVisionError("RealSense returned no color frames")
 
     # ------------------------------------------------------------------- face
+    @staticmethod
+    def _webcam_source(spec):
+        """cv2.VideoCapture source for `spec`: a number, a /dev/video path, or part of a V4L2 device name.
+
+        By name the lowest-numbered capture node is used (a RealSense or a webcam exposes several /dev/video nodes;
+        only the one with index 0 delivers the colour image)."""
+        spec = str(spec)
+        if spec.isdecimal():
+            return int(spec)
+        if spec.startswith("/dev/"):
+            return spec
+        nodes = []
+        for folder in Path("/sys/class/video4linux").glob("video*"):
+            try:
+                name = (folder / "name").read_text().strip()
+                index = int((folder / "index").read_text().strip() or 0)
+            except (OSError, ValueError):
+                continue
+            if spec.lower() in name.lower() and index == 0:
+                nodes.append((int(folder.name[5:]), name))
+        if not nodes:
+            raise LabVisionError(f"얼굴 인식 웹캠 '{spec}'을(를) 찾지 못했습니다(/sys/class/video4linux 의 장치 이름).")
+        number, _ = min(nodes)
+        return f"/dev/video{number}"
+
+    def _read_face(self):
+        """One colour frame for face recognition: from the face webcam when one is set, else the RealSense."""
+        spec = getattr(self, "_face_camera_spec", None)
+        if spec is None:
+            image, _ = self._read()
+            return image
+        self._require_open()
+        camera = getattr(self, "_face_camera", None)
+        if camera is None:
+            source = self._webcam_source(spec)
+            camera = cv2.VideoCapture(source, cv2.CAP_V4L2)
+            if not camera.isOpened():
+                raise LabVisionError(f"얼굴 인식 웹캠을 열지 못했습니다: {source}")
+            camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            for _ in range(5):  # let exposure settle
+                camera.read()
+            self._face_camera = camera
+            width, height = camera.get(cv2.CAP_PROP_FRAME_WIDTH), camera.get(cv2.CAP_PROP_FRAME_HEIGHT)
+            print(f"[얼굴 인식] 웹캠 {source} ({width:.0f}x{height:.0f})으로 얼굴을 봅니다.", flush=True)
+        for _ in range(MAX_MISSING_FRAMES):
+            ok, image = camera.read()
+            if ok and image is not None:
+                return image
+        raise LabVisionError("얼굴 인식 웹캠에서 영상을 받지 못했습니다")
+
     def _analyze_faces(self, image):
         if self._matcher is None:  # empty_db test mode: detect only, nobody can match
             return [{**face, "name": self._face_test.UNKNOWN}
@@ -551,47 +682,80 @@ class LabVision:
 
     FACE_WINDOW_SECONDS = 2.5  # frames older than this no longer count towards a decision
 
-    def get_face(self, timeout=10.0, *, confirm_frames=3, min_det_score=0.6, min_face_px=60):
-        """Name of the one person in view, or face_test.UNKNOWN ('Unknown').
+    @staticmethod
+    def _face_target(results, depth, image_shape, tracked):
+        """Pick a central, nearby face, then keep its screen position for this attempt."""
+        if depth is None:
+            return results[0] if tracked is None and len(results) == 1 else None
+        height, width = image_shape[:2]
+        candidates = []
+        for result in results:
+            x1, y1, x2, y2 = result["bbox"]
+            x, y = (x1 + x2) / 2, (y1 + y2) / 2
+            centrality = math.hypot(x / width - .5, y / height - .5)
+            if not (.25 <= x / width <= .75 and .15 <= y / height <= .85):
+                continue
+            rx, ry = max(1, int((x2 - x1) / 6)), max(1, int((y2 - y1) / 6))
+            sample = depth[max(0, int(y) - ry):int(y) + ry + 1, max(0, int(x) - rx):int(x) + rx + 1]
+            valid = sample[np.isfinite(sample) & (sample > 0)]
+            if valid.size < 5:
+                continue
+            z = float(np.median(valid))
+            if tracked is None:
+                candidates.append((z + 400. * centrality, result, (x, y, z)))
+            else:
+                dx, dy = x - tracked[0], y - tracked[1]
+                dz = abs(z - tracked[2])
+                if math.hypot(dx, dy) <= max(width, height) * .12 and dz <= 250.:
+                    candidates.append((math.hypot(dx, dy) + dz * .25, result, (x, y, z)))
+        candidates.sort(key=lambda candidate: candidate[0])
+        if not candidates:
+            return None
+        ambiguity = 45. if tracked is None else 15.
+        if len(candidates) > 1 and candidates[1][0] - candidates[0][0] < ambiguity:
+            return None
+        return candidates[0][1], candidates[0][2]
 
-        Every frame is judged on its own (nothing carries over from a frame without a face). A decision needs
-        `confirm_frames` frames with exactly one genuine face (detector score and size) agreeing on the same name
-        inside the last FACE_WINDOW_SECONDS: a single flickering or blurred frame no longer restarts the count.
-        If two different registered people alternate in the window the decision waits. Nothing usable until the
-        deadline raises LabVisionTimeout (with a count of why frames were rejected); that case is never turned
-        into 'Unknown'.
-        """
+    def get_face(self, timeout=10.0, *, confirm_frames=3, min_det_score=0.6, min_face_px=60):
+        """Confirm one central face tracked across frames. Never choose a known name over a closer face."""
         with self._lock:
             started = time.monotonic()
             deadline = started + timeout
-            recent = []  # (time, name) of frames with exactly one genuine face
+            recent, tracked, missed_tracked = [], None, 0
             rejected, frames, best_seen = Counter(), 0, 0.
             while time.monotonic() < deadline:
-                image, _ = self._read()
+                if getattr(self, "_face_camera_spec", None) is None:
+                    image, depth = self._read()
+                else:
+                    image, depth = self._read_face(), None
                 frames += 1
                 seen = self._analyze_faces(image)
                 if seen:
                     best_seen = max(best_seen, max(r["score"] for r in seen))
-                results = [
-                    r for r in seen
-                    if r["score"] >= min_det_score and r["bbox"][2] - r["bbox"][0] >= min_face_px
-                ]
+                results = [r for r in seen if r["score"] >= min_det_score
+                           and r["bbox"][2] - r["bbox"][0] >= min_face_px]
+                target = self._face_target(results, depth, image.shape, tracked)
+                if target is not None and depth is not None:
+                    target, tracked = target
+                    missed_tracked = 0
+                elif tracked is not None:
+                    missed_tracked += 1
+                    if missed_tracked >= confirm_frames:
+                        tracked, missed_tracked = None, 0
                 if getattr(self, "_tablet", None):
-                    self._tablet.publish(image, results)
-                self._preview(image, ["FACE ID", f"faces: {len(seen)} (need exactly 1)"],
+                    self._tablet.publish(image, [target] if target is not None else [])
+                self._preview(image, ["FACE ID", f"faces: {len(seen)}"],
                               boxes=[(r["bbox"], f"{r['name']} {r['score']:.2f}"
-                                      + ("" if r in results else " (small/low)")) for r in seen])
-                if len(results) != 1:
-                    if not seen:
-                        rejected["no face"] += 1
-                    elif not results:
-                        rejected["face too small or low score"] += 1
-                    else:
-                        rejected[f"{len(results)} faces"] += 1
+                                      + (" (selected)" if r is target else "")) for r in seen])
+                if target is None:
+                    reason = ("no face" if not seen else "face too small or low score" if not results
+                              else f"{len(results)} faces: no unambiguous central target")
+                    rejected[reason] += 1
                     continue
                 now = time.monotonic()
-                recent = [(t, n) for t, n in recent if now - t <= self.FACE_WINDOW_SECONDS]
-                recent.append((now, results[0]["name"]))
+                window = max(self.FACE_WINDOW_SECONDS, (now - started) / frames * (confirm_frames + 1))
+                recent = [(t, n) for t, n in recent if now - t <= window]
+                recent.append((now, target["name"]))
                 registered = {n for _, n in recent if n != self._face_test.UNKNOWN}
                 if len(registered) > 1:
                     rejected["two registered names alternate"] += 1
@@ -601,7 +765,7 @@ class LabVision:
                         return name
             average = (time.monotonic() - started) / max(frames, 1)
             why = ", ".join(f"{reason} {count}" for reason, count in rejected.most_common()) or "-"
-            raise LabVisionTimeout(f"stable single face not seen within {timeout:.1f}s: {frames} frames "
+            raise LabVisionTimeout(f"stable central face not seen within {timeout:.1f}s: {frames} frames "
                                    f"({average:.2f} s each), rejected: {why}; best detector score {best_seen:.2f}")
 
     # ------------------------------------------------------------------ badge
@@ -872,7 +1036,8 @@ class LabVision:
         corners = np.asarray(floor["corners_base_mm"], dtype=float)
         low, high = corners[:, :2].min(axis=0) - margin_mm, corners[:, :2].max(axis=0) + margin_mm
         transform = self._tracker.transform_points
-        with self._lock:
+        # with self._lock:
+        with self._tablet_scan("서랍 관측"), self._lock:
             self._require_open()
             intr = self._source.intr
             stack, image, flange = [], None, None
@@ -892,13 +1057,44 @@ class LabVision:
                     & (base[:, 1] >= low[1]) & (base[:, 1] <= high[1]))
             base = base[keep]
             polygons, labels, unprojected, shown = [], [], 0, []
+            floor_z = float(np.mean(corners[:, 2]))
+            contour = corners[:, :2].astype(np.float32).reshape(-1, 1, 2)
             for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz, device=self._device):
                 mask = item["mask"]
+                point = self._mask_point(mask, depth, intr, 100., 1000.)
+                center = None if point is None else np.asarray(transform(point, flange, calibration), dtype=float)
+                # Where is it? Only what is inside the drawer's floor square matters: a person's foot or anything else
+                # the camera sees around the drawer is ignored (it used to make the whole level untrusted and stop the run).
+                place = None if center is None else center[:2]
+                if place is None:
+                    seen_on_floor = self._mask_footprint(mask, intr, np.array([0., 0., floor_z]), flange, calibration)
+                    if seen_on_floor is not None and len(seen_on_floor) >= 3:
+                        place = np.asarray(seen_on_floor, dtype=float)[:, :2].mean(axis=0)
+                if place is None:  # one ray through the mask's centre pixel, down to the drawer floor height
+                    rows_, cols_ = np.nonzero(mask)
+                    if len(rows_):
+                        u0, v0 = float(cols_.mean()), float(rows_.mean())
+                        ray = np.array([[(u0 - intr.cx) / intr.fx * z, (v0 - intr.cy) / intr.fy * z, z] for z in (100., 1000.)])
+                        near, far = np.asarray(transform(ray, flange, calibration), dtype=float).reshape(-1, 3)
+                        if abs(far[2] - near[2]) > 1e-6:
+                            t = (floor_z - near[2]) / (far[2] - near[2])
+                            if t > 0.:
+                                place = (near + t * (far - near))[:2]
+                if place is None:
+                    shown.append((mask, f"{item['label']} {item['conf']:.2f} (위치 불명, 무시)"))
+                    print(f"[서랍 관측] {item['label']} {item['conf']:.2f}: 위치를 알 수 없어(깊이·바닥 투영 모두 실패) 서랍 물품으로 "
+                          "세지 않습니다.", flush=True)
+                    continue
+                if place is not None:
+                    outside = -float(cv2.pointPolygonTest(contour, (float(place[0]), float(place[1])), True))
+                    if outside > DRAWER_DETECT_MARGIN_MM:
+                        shown.append((mask, f"{item['label']} {item['conf']:.2f} (서랍 밖, 무시)"))
+                        print(f"[서랍 관측] {item['label']} {item['conf']:.2f}: 중심 ({place[0]:.0f}, {place[1]:.0f}) 이 서랍 바닥 "
+                              f"네모에서 {outside:.0f} mm 밖이라 무시합니다.", flush=True)
+                        continue
                 shown.append((mask, f"{item['label']} {item['conf']:.2f}"))
                 footprint = None
-                point = self._mask_point(mask, depth, intr, 100., 1000.)
-                if point is not None:
-                    center = np.asarray(transform(point, flange, calibration), dtype=float)
+                if center is not None:
                     footprint = self._mask_footprint(mask, intr, center, flange, calibration)
                 if footprint is not None and len(footprint) >= 3:
                     polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))
@@ -916,14 +1112,28 @@ class LabVision:
                     polygons.append(cv2.convexHull(cloud[:, :2].astype(np.float32)).reshape(-1, 2).astype(float))
                     labels.append(item["label"])
                 else:
-                    unprojected += 1  # 마스크가 있는데 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
+                    # 깊이가 거의 없는 물품(반짝이는 케이스·형광등 반사): 실루엣을 서랍 바닥 높이에 투영한다.
+                    # 바닥 높이에 투영한 실루엣은 물품 전체(윗면·옆면)를 덮으므로 실제보다 크게(안전하게) 막힌다.
+                    footprint = self._mask_footprint(mask, intr, np.array([0., 0., floor_z]), flange, calibration)
+                    if footprint is not None and len(footprint) >= 3:
+                        polygons.append(cv2.convexHull(footprint).reshape(-1, 2).astype(float))
+                        labels.append(item["label"])
+                        print(f"[서랍 관측] {item['label']}: 깊이가 없어 실루엣을 바닥 높이에 투영해 막힌 곳으로 둡니다.", flush=True)
+                    else:
+                        unprojected += 1  # 화면 가장자리에 걸리고 깊이도 없어 크기를 알 수 없음: 그 층은 신뢰하지 않는다
             self._preview(image, ["DRAWER OBSERVE", f"{len(base)} floor pts, {len(polygons)} items"], outlines=shown)
+            self._tablet_scan_frame(image, shown)
             return drawer_space.DrawerObservation(base, polygons, int(good.sum()), unprojected, labels)
 
     # ------------------------------------------------------------------ items
+    # def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,
+    #                conf=0.6, labels=None, min_depth_mm=150.0, max_depth_mm=1000.0,
+    #                merge_mm=30.0, finger_opening_mm=None, max_base_z_mm=None):
+    # require_axis=False: 트레이에 놓은 뒤 확인·빈자리 보기처럼 위치·윤곽만 필요할 때. 짧은 폭 방향이 프레임마다
+    #   흔들려도 오류로 끝내지 않고 그 물품의 방향을 None 으로 돌려준다(집기용 스캔은 기본값 True 로 지금처럼 엄격).
     def scan_items(self, robot, calibration, timeout=15.0, *, samples=8, min_fraction=0.6,
                    conf=0.6, labels=None, min_depth_mm=150.0, max_depth_mm=1000.0,
-                   merge_mm=30.0):
+                   merge_mm=30.0, finger_opening_mm=None, max_base_z_mm=None, require_axis=True):
         """Stable item detections in BASE mm, including a planar short axis when identifiable.
 
         `samples` frames are taken while the arm stands still (flange unchanged across each
@@ -940,11 +1150,13 @@ class LabVision:
             raise ValueError(f"unknown item classes {sorted(wanted - names)}; trained: {sorted(names)}")
         need = max(1, math.ceil(samples * min_fraction))
 
-        with self._lock:
+        # with self._lock:
+        with self._tablet_scan("물품 스캔"), self._lock:
             self._require_open()
             intr = self._source.intr
             deadline = time.monotonic() + timeout
             clusters, depthless, taken = [], {}, 0
+            finger_regions, excluded, high = None, Counter(), Counter()
             while taken < samples:
                 if time.monotonic() >= deadline:
                     raise LabVisionTimeout(
@@ -958,27 +1170,52 @@ class LabVision:
                         or tracker.angular_error(before, after) > STATIONARY_DEG):
                     continue  # arm still moving: this frame is not a valid sample
                 taken += 1
+                if finger_opening_mm is not None and finger_regions is None:
+                    tcp, _ = robot.tcp()
+                    finger_regions = tray_finger_regions(depth.shape, intr, tcp, after, calibration, finger_opening_mm)
+                finger_pixels = None
+                if finger_regions:
+                    finger_pixels = np.zeros(depth.shape, dtype=bool)
+                    for region, far_depth in finger_regions:
+                        finger_pixels |= region & (~np.isfinite(depth) | (depth <= far_depth))
                 seen = set()
                 shown = []
                 for item in _predict(self._item_model, image, conf=conf, imgsz=self._imgsz,
                                      device=self._device):
                     if item["label"] not in wanted:
                         continue
-                    shown.append((item["mask"], f"{item['label']} {item['conf']:.2f}"))
-                    camera_point = self._mask_point(item["mask"], depth, intr, min_depth_mm,
-                                                    max_depth_mm)
+                    mask = item["mask"]
+                    mostly_finger = False
+                    if finger_pixels is not None:
+                        removed = (mask != 0) & finger_pixels
+                        if removed.any():
+                            mostly_finger = 2 * np.count_nonzero(removed) >= cv2.countNonZero(mask)
+                            mask = mask.copy()
+                            mask[removed] = 0
+                    camera_point = self._mask_point(mask, depth, intr, min_depth_mm, max_depth_mm)
                     if camera_point is None:
-                        shown[-1] = (item["mask"], f"{item['label']} {item['conf']:.2f} (no depth)")
+                        if mostly_finger:
+                            excluded[item["label"]] += 1
+                            continue
+                        shown.append((mask, f"{item['label']} {item['conf']:.2f} (no depth)"))
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
                         continue
                     base = np.asarray(tracker.transform_points(camera_point, after, calibration),
                                       dtype=float)
-                    footprint = self._mask_footprint(item["mask"], intr, base, after, calibration)
+                    if max_base_z_mm is not None and base[2] > max_base_z_mm:
+                        # something in the air (the gripper's own fingers seen from the camera), not an item on the tray
+                        high[item["label"]] += 1
+                        shown.append((mask, f"{item['label']} {item['conf']:.2f} (Z {base[2]:.0f} mm: 공중, 제외)"))
+                        continue
+                    footprint = self._mask_footprint(mask, intr, base, after, calibration)
                     grasp = None if footprint is None else self._grasp_from_footprint(footprint, item["label"])
                     if grasp is None:
+                        if mostly_finger:
+                            excluded[item["label"]] += 1
+                            continue
                         depthless[item["label"]] = depthless.get(item["label"], 0) + 1
                         continue
-                    shown[-1] = (item["mask"], f"{item['label']} {item['conf']:.2f} w={grasp[0]:.0f}mm")
+                    shown.append((mask, f"{item['label']} {item['conf']:.2f} w={grasp[0]:.0f}mm"))
                     match = self._nearest_cluster(clusters, item["label"], base, merge_mm, seen)
                     if match is None:
                         match = {"label": item["label"], "points": [], "grasps": [], "outlines": [], "hits": 0}
@@ -990,7 +1227,15 @@ class LabVision:
                     match["hits"] += 1
                     seen.add(id(match))
                 self._preview(image, ["ITEM SCAN", f"sample {taken}/{samples}, items {len(shown)}"], outlines=shown)
+                self._tablet_scan_frame(image, shown)
 
+            if high:
+                counts = ", ".join(f"{label} {count}건" for label, count in sorted(high.items()))
+                print(f"[트레이 스캔] 트레이 위 {max_base_z_mm:.0f} mm 보다 높은 곳의 검출은 물품이 아니라 공중(그리퍼 손가락 등)이라 제외: "
+                      f"{counts}", flush=True)
+            if excluded:
+                counts = ", ".join(f"{label} {count}건" for label, count in sorted(excluded.items()))
+                print(f"[트레이 스캔] 그리퍼 손가락 위치의 오검출 제외: {counts}", flush=True)
             stable = [c for c in clusters if c["hits"] >= need]
             unstable = [c for c in clusters if c["hits"] < need]
             if unstable and not stable:
@@ -1003,7 +1248,15 @@ class LabVision:
             result = []
             for cluster in stable:
                 xyz = np.median(np.asarray(cluster["points"]), axis=0)
-                width, axis, period = self._stable_grasp(cluster["grasps"])
+                # width, axis, period = self._stable_grasp(cluster["grasps"])
+                try:
+                    width, axis, period = self._stable_grasp(cluster["grasps"])
+                except LabVisionError as error:
+                    if require_axis:
+                        raise
+                    # 위치 확인용: 방향만 흔들리는 물품도 '트레이 위에 있음'으로 본다
+                    width, axis, period = max(g[0] for g in cluster["grasps"]), None, 180.
+                    print(f"[스캔] {cluster['label']}: {error} → 위치 확인용이라 방향 없이 진행합니다.", flush=True)
                 outline = self._median_outline(cluster["outlines"])
                 result.append(ItemDetection(cluster["label"], tuple(float(v) for v in xyz), width, axis, outline, period))
             result.sort(key=lambda entry: (entry.label, entry.xyz))

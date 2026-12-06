@@ -11,7 +11,7 @@
 <body>
 <div class="term" id="term" data-mode="flow">
   <header class="bar">
-    <div class="brand"><span class="mark" aria-hidden="true"></span><b>LockerBot</b><span class="where">연구실 출입 단말</span></div>
+    <div class="brand"><span class="mark" aria-hidden="true"></span><b>LockerBot</b></div>
     <nav class="seg" id="seg" aria-label="화면 선택" hidden>
       <button type="button" data-go="/" aria-selected="false">출입 처리</button>
       <button type="button" data-go="/admin" aria-selected="true">보관함 점검<i class="warn-dot" id="warnDot"></i></button>
@@ -29,10 +29,10 @@
         <section class="view" id="v-wait" aria-labelledby="wakeH">
           <div class="w-hero">
             <h1 class="wake" id="wakeH">“헬로 로키”</h1>
-            <p>로키를 부르면 카메라가 켜지고 얼굴 확인을 시작합니다. 카메라 앞에 서서 불러 주세요.</p>
-            <div class="mic"><div class="bars" id="bars" aria-hidden="true"></div><span id="mic-status" role="status"></span><button type="button" class="btn primary" id="microphone">마이크 켜기</button></div>
+            <p>카메라 앞에서 “헬로 로키”라고 불러 주세요.<br>얼굴을 확인한 뒤 출입과 물품 보관을 진행합니다.</p>
           </div>
           <dl class="devs" id="devs"></dl>
+          <div class="mic"><div class="bars" id="bars" aria-hidden="true"></div><span id="mic-status" role="status"></span><button type="button" class="btn primary" id="microphone">마이크 켜기</button></div>
           <div class="w-log"><h2>오늘 처리 내역<span class="cap" id="log-cap"></span></h2><table class="logt" id="logt"></table></div>
         </section>
 
@@ -44,10 +44,10 @@
             <div class="hud tl" id="camInfo">로봇 카메라</div>
             <div class="hud tr" id="camLive" hidden><i class="live"></i>영상 수신 중</div>
             <div class="hud bl" id="camCap"></div>
+            <div class="talk" id="talk" role="status" aria-live="polite"></div>
           </div>
           <div class="side">
-            <div><h1 class="msg" id="msg" aria-live="polite"></h1><p class="msg-sub" id="msgSub"></p></div>
-            <div class="talk" id="talk" role="status" aria-live="polite"></div>
+            <div><h1 class="msg" id="msg" aria-live="polite"></h1></div>
             <ul class="checks" id="checks"></ul>
             <div class="say" id="say" hidden></div>
             <div class="acts" id="acts"></div>
@@ -57,8 +57,13 @@
         <section class="view" id="v-task" aria-label="로봇 작업">
           <div class="t-head" id="thead"></div>
           <div class="now" id="now" aria-live="polite"></div>
-          <div class="track"><div class="rail" aria-hidden="true"><i class="tok" id="tok"></i></div><div id="stns" style="display:contents"></div></div>
-          <div class="cabm" id="cabm" aria-label="보관함 작업 상태"></div>
+          <!-- 외출·퇴근 중 로봇이 서랍·트레이를 관측/스캔하는 동안만 보이는 카메라와 물품 인식 박스 -->
+          <figure class="drawer-camera t-cam" id="tcam" hidden>
+            <figcaption><span id="tcamCap">로봇 카메라</span><span class="live"><i></i>실시간</span></figcaption>
+            <div class="drawer-preview"><img class="live-img" id="tcam-img" alt="로봇 카메라 물품 인식 영상" hidden><div class="drawer-boxes" id="tcam-boxes" data-fit="contain"></div></div>
+          </figure>
+          <div class="track"><div class="rail" aria-hidden="true"><span class="tok" id="tok"><svg viewBox="0 0 64 46" aria-hidden="true"><g class="arm-move"><rect x="14" y="34" width="36" height="8" rx="4" fill="#215E98"/><circle cx="22" cy="40" r="3" fill="#182A3F"/><circle cx="42" cy="40" r="3" fill="#182A3F"/><path d="M26 34 22 20l13-11" fill="none" stroke="#354D66" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M35 9 47 16" fill="none" stroke="#215E98" stroke-width="4.5" stroke-linecap="round"/><circle cx="22" cy="20" r="4" fill="#fff" stroke="#215E98" stroke-width="2"/><circle cx="35" cy="9" r="3.5" fill="#fff" stroke="#215E98" stroke-width="2"/><rect x="40" y="13" width="16" height="12" rx="5" fill="#182A3F"/><circle cx="45" cy="19" r="1.7" fill="#7CE8C8"/><circle cx="51" cy="19" r="1.7" fill="#7CE8C8"/><path d="M45 25v4l-3 3m9-7v4l3 3" fill="none" stroke="#354D66" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></g></svg></span></div><div id="stns" style="display:contents"></div></div>
+          <div class="t-return" id="treturn" aria-live="polite" hidden></div>
           <div class="t-foot" id="tfoot"></div>
         </section>
 
@@ -74,7 +79,6 @@
     <aside class="roster" id="roster-box" aria-label="출입 현황">
       <header><h2>출입 현황</h2><div class="counts" id="counts"></div></header>
       <ul class="grid" id="roster"></ul>
-      <p class="foot" id="roster-foot"></p>
     </aside>
   </div>
 </div>

@@ -1,0 +1,97 @@
+{
+  "schema": "lockerbot-stage-observation-v1",
+  "validation_status": "offline_initial_values_not_field_validated",
+  "coordinate_source": "caller teaching takes priority; standalone uses existing loader/model generator",
+  "policy": {
+    "retain_overview_history": true
+  },
+  "baseline_in_candidate_count": false,
+  "baseline_in_max_visits": true,
+  "physical_stage_size_mm": [
+    250,
+    250
+  ],
+  "physical_boundary_base_mm": null,
+  "candidates": [
+    {
+      "id": "view-1",
+      "rotation_base_xyz_deg": null,
+      "translation_base_mm": null,
+      "aim_offset_mm": null
+    },
+    {
+      "id": "view-2",
+      "rotation_base_xyz_deg": null,
+      "translation_base_mm": null,
+      "aim_offset_mm": null
+    },
+    {
+      "id": "view-3",
+      "rotation_base_xyz_deg": null,
+      "translation_base_mm": null,
+      "aim_offset_mm": null
+    },
+    {
+      "id": "view-4",
+      "rotation_base_xyz_deg": null,
+      "translation_base_mm": null,
+      "aim_offset_mm": null
+    },
+    {
+      "id": "view-5",
+      "rotation_base_xyz_deg": null,
+      "translation_base_mm": null,
+      "aim_offset_mm": null
+    },
+    {
+      "id": "view-6",
+      "rotation_base_xyz_deg": null,
+      "translation_base_mm": null,
+      "aim_offset_mm": null
+    },
+    {
+      "id": "view-7",
+      "rotation_base_xyz_deg": null,
+      "translation_base_mm": null,
+      "aim_offset_mm": null
+    },
+    {
+      "id": "view-8",
+      "rotation_base_xyz_deg": null,
+      "translation_base_mm": null,
+      "aim_offset_mm": null
+    }
+  ],
+  "adaptive": {
+    "max_aim_shift_mm": null,
+    "max_rotation_deg": null,
+    "min_stage_fov_fraction": 0.5,
+    "limits_status": "requires_explicit_field_configuration; synthetic tests use separate limits"
+  },
+  "gripper_occlusion": {
+    "opening_mm": null,
+    "opening_source": "lab_entry.RG2_IDLE_OPENING / 10",
+    "mounting_verified": false,
+    "margin_px": 2,
+    "source": "existing RG2Geometry TCP envelopes + caller full hand-eye/TCP transforms; opening is actual observation width"
+  },
+  "runtime": {
+    "module": "lab_stage_observation.runtime:build",
+    "max_segment_joint_change_deg": null,
+    "route_certificates": [],
+    "frame_metadata_mode": "native_stationary",
+    "calibration_source": "main caller calibration file; runtime checks complete matrix",
+    "teaching_source": "main caller teaching; existing model_teaching/loading takes priority",
+    "validation_status": "native_controller_checks_reused; swept_path_exit_and_tool_clearance_not_software_verified",
+    "validation_mode": "native"
+  },
+  "sensor_sync": {
+    "request_global_time": false,
+    "source": "native mode uses unchanged scan_items stationary before/after flange check; SDK mode remains opt-in"
+  },
+  "surface_reference": null,
+  "observation_logging": {
+    "enabled": true,
+    "directory": "runtime/stage-observation-events"
+  }
+}

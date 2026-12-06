@@ -27,7 +27,9 @@ class TrayMotion:
 
         self.lab, self.motion, self.vision, self.calibration = lab, motion, vision, calibration
         self.floors, self.level_order, self.record, self.space_file = floors, tuple(level_order), record, space_file
-        self.level, self.in_hand = None, False
+        reported_level = getattr(motion, "open_drawer_level", None)
+        self.level = reported_level if type(reported_level) is int and reported_level in (1, 2) else None
+        self.in_hand = getattr(motion, "tray_in_hand", False) is True
         self.pending, self.pushes = [], {}
         self.reason = ""
         self.max_plan_age_seconds = 15.
@@ -35,6 +37,22 @@ class TrayMotion:
         self.method, self.trace = "center_normal", None
         self.session_active = False
         self._pending_records = []
+        self.before_pick = None
+        self.execution_error = None
+        self.failed_labels = ()
+        self.last_failures = ()
+
+    def _store_failures(self, outcome):
+        """최신 수납의 반환 실패 목록을 보존한다. 기록 여부는 별도 콜백만 확정한다."""
+        values = outcome
+        if values is None:
+            values = getattr(self.motion, "last_failures", ())
+        if isinstance(values, (tuple, list, set)) and all(isinstance(label, str) for label in values):
+            self.failed_labels = tuple(dict.fromkeys(values))
+            self.last_failures = self.failed_labels
+            self.motion.last_failures = self.failed_labels
+            if self.failed_labels:
+                self.reason = "수납하지 못한 물품: " + ", ".join(self.failed_labels)
 
 
     def begin_session(self):
@@ -123,15 +141,22 @@ class TrayMotion:
         if not self.session_active:
             if self.level is not None:
                 raise RuntimeError("일반 수납 인계 전 열린 서랍 상태를 확인해 주세요.")
-            self.motion.store_items_planned(observation.scan_detections, self.level_order, self.floors,
-                                            self.vision, self.calibration, correction, record)
+            if self.before_pick is None:
+                outcome = self.motion.store_items_planned(observation.scan_detections, self.level_order, self.floors,
+                                                         self.vision, self.calibration, correction, record)
+            else:
+                from lab_tray_original import SessionStoreAdapter
+                outcome = SessionStoreAdapter(self, observation=observation).run(
+                    observation.scan_detections, correction, record)
+            self._store_failures(outcome)
             return
         from lab_tray_original import SessionStoreAdapter
         placed = []
         def placed_record(label, kind, location):
             self.queue_record(label, kind, location)
             placed.append(label)
-        SessionStoreAdapter(self).run(observation.scan_detections, correction, placed_record)
+        outcome = SessionStoreAdapter(self, observation=observation).run(observation.scan_detections, correction, placed_record)
+        self._store_failures(outcome)
         return tuple(placed)
 
     def store_overlap(self, plans, observation, correction):
@@ -149,10 +174,12 @@ class TrayMotion:
             def placed_record(label, kind, location):
                 self.queue_record(label, kind, location)
                 placed.append(label)
-            OverlapStoreAdapter(self, plan, source).run(correction, placed_record)
+            outcome = OverlapStoreAdapter(self, plan, source, observation=observation).run(correction, placed_record)
+            self._store_failures(outcome)
             if placed:
                 return plan.label
-        self.reason = "서랍에 수납할 공간이 없습니다."
+        if not self.reason:
+            self.reason = "서랍에 수납할 공간이 없습니다."
         return None
 
     # 아래 shape/place_poses/find_slots/refresh_slot/execute는 이전 별도 계획 경로의

@@ -121,15 +121,15 @@ def require_grip_width(actual_mm, expected_mm, *, upper_tol_mm=18.):
     return actual_mm
 
 
-def close_with_feedback(arm, read_width, expected_mm, open_mm):
+def close_with_feedback(arm, read_width, expected_mm, open_mm, *, upper_tol_mm=18.):
     arm.gripper("c")
     time.sleep(.7)
-    contact = require_grip_width(read_width(), expected_mm)
+    contact = require_grip_width(read_width(), expected_mm, upper_tol_mm=upper_tol_mm)
     if open_mm - contact < 4.:
         raise RuntimeError("RG2가 벌림 자세에서 실제로 닫힌 것을 확인하지 못했습니다.")
     arm.gripper("i")  # One increment from 10 N to 12.5 N.
     time.sleep(.4)
-    hold = require_grip_width(read_width(), expected_mm)
+    hold = require_grip_width(read_width(), expected_mm, upper_tol_mm=upper_tol_mm)
     if abs(hold - contact) > 4.:
         raise RuntimeError("파지력을 조금 높였을 때 폭이 크게 변해 들어 올리지 않았습니다.")
     return hold
@@ -351,8 +351,15 @@ def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_wor
     band_pts = above[band] if int(np.count_nonzero(band)) >= 10 else above
     xy_pts = band_pts[:, :2]
 
+    top_cap_thresh = max(h_max * 0.82, h_max - 0.015)
+    cap_mask = h_above >= top_cap_thresh
     top_mask = h_above >= h_max * 0.70
-    top_xy = above[top_mask, :2] if int(np.count_nonzero(top_mask)) >= 15 else xy_pts
+    if int(np.count_nonzero(cap_mask)) >= 20:
+        top_xy = above[cap_mask, :2]
+    elif int(np.count_nonzero(top_mask)) >= 15:
+        top_xy = above[top_mask, :2]
+    else:
+        top_xy = xy_pts
     xy_center = 0.5 * (np.percentile(top_xy, 5.0, axis=0) + np.percentile(top_xy, 95.0, axis=0))
 
     centered = xy_pts - xy_center
@@ -361,7 +368,10 @@ def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_wor
     yaw_pca = float(math.atan2(minor_axis[1], minor_axis[0]))
 
     floor_z = float((-offset - normal[0] * xy_center[0] - normal[1] * xy_center[1]) / max(normal[2], 1e-6))
-    pad_bottom = floor_z + float(np.clip(h_max * 0.45, 0.008, max(0.008, h_max - 0.016)))
+    pad_rel_z = float(np.clip(h_max * 0.45, 0.008, max(0.008, h_max - 0.016)))
+    pad_bottom = floor_z + pad_rel_z
+    pad_mask = (h_above >= pad_rel_z - 0.005) & (h_above <= pad_rel_z + grasp.PAD_HEIGHT_M + 0.005)
+    pad_xy = above[pad_mask, :2] if int(np.count_nonzero(pad_mask)) >= 10 else xy_pts
     max_rg2_w = 0.088
 
     if view_dir_xy is not None:
@@ -390,22 +400,33 @@ def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_wor
             0.0,
         ]
     seeds = ([np.asarray(q_seed, float)] if q_seed is not None else []) + list(robot.HOME_SEEDS_DEG)
-    best = None
-    for idx, yaw in enumerate(candidate_yaws):
+    feasible = []
+    for yaw in candidate_yaws:
         axis_a = np.array([math.cos(yaw), math.sin(yaw)], float)
         axis_b = np.array([-math.sin(yaw), math.cos(yaw)], float)
         sa = (xy_pts - xy_center) @ axis_a
         sb = (top_xy - xy_center) @ axis_b
-        a_lo, a_hi = np.percentile(sa, [4.0, 96.0])
+        sa_pad = (pad_xy - xy_center) @ axis_a
+        sb_pad = (pad_xy - xy_center) @ axis_b
+        a_lo, a_hi = np.percentile(sa, [1.5, 98.5])
         b_lo, b_hi = np.percentile(sb, [5.0, 95.0])
         width = float(a_hi - a_lo)
         if width > max_rg2_w:
             continue
         width = max(0.014, width)
-        open_width = min(0.104, width + 2.0 * grasp.APERTURE_MARGIN_M)
+        # Fallback often sees partial/curved shells whose grazing sides drop out; open slightly wider so jaws clear safely.
+        open_width = min(0.104, max(width + 2.0 * grasp.APERTURE_MARGIN_M, min(0.088, width * 1.35 + 0.024)))
         a_mid = 0.5 * (a_lo + a_hi)
         b_mid = 0.5 * (b_lo + b_hi)
         grasp_xy = xy_center + axis_a * a_mid + axis_b * b_mid
+        slice_lo, slice_hi = np.percentile(sa_pad, [1.5, 98.5])
+        slice_span = float(slice_hi - slice_lo)
+        in_pad_b = np.abs(sb_pad - b_mid) <= grasp.PAD_WIDTH_M * 0.5
+        pad_sa = sa_pad[in_pad_b]
+        left_count = int(np.count_nonzero(pad_sa <= a_lo + 0.007)) if len(pad_sa) else 0
+        right_count = int(np.count_nonzero(pad_sa >= a_hi - 0.007)) if len(pad_sa) else 0
+        # Reject single-sided thin camera-ray shells or open C-arcs with one missing back face when a solid axis exists.
+        is_solid_pair = slice_span >= 0.011 and min(left_count, right_count) >= 3
         T_flange = grasp.flange_for_grasp(grasp_xy, yaw, pad_bottom, width)
         T_pre = T_flange.copy()
         T_pre[2, 3] += grasp.APPROACH_HEIGHT_M
@@ -454,12 +475,18 @@ def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_wor
             pad_patches=np.array(patches),
             fallback=True,
         )
-        if view_dir_xy is not None:
-            # In single-view mode, take the first feasible axis perpendicular to the camera ray so width is true.
-            return cand_plan
-        if best is None or width < best.grip_width_m:
-            best = cand_plan
-    return best
+        feasible.append((is_solid_pair, width, cand_plan))
+
+    if not feasible:
+        return None
+    solid = [item for item in feasible if item[0]]
+    pool = solid if solid else feasible
+    if view_dir_xy is not None:
+        return pool[0][2]
+    # If PCA's narrowest axis was a hollow single-sided wall (rejected from `solid`), prefer its orthogonal axis over skewed +/-45 deg chords.
+    if not feasible[0][0]:
+        return pool[0][2]
+    return min(pool, key=lambda item: item[1])[2]
 
 
 def compute_place_poses(pick_T_tcp, object_xy, floor_plane, zone, *,
@@ -1167,10 +1194,16 @@ class Bench:
                                                               [initial, *arc_captures], lambda: current_camera, width=width)
         arc_result = f"{primary} · 총 {volume.frames}프레임 · {reason}"
         print(f"[스캔 종료] {arc_result}", flush=True)
-        if volume.frames < 2:
+        if volume.frames < 2 and len(cloud) < 10:
             plan, result = None, None
         else:
-            plan, result = self.prepare_scan_grasp(cloud, normals, coverage, density, arc_result, origin.joints)
+            fallback_view_dir = None
+            if volume.frames < 2 or coverage < 0.65:
+                fallback_view_dir = self.center[:2] - np.asarray(self.home[:2], float) / 1000.
+            plan, result = self.prepare_scan_grasp(
+                cloud, normals, coverage, density, arc_result, origin.joints,
+                fallback_view_dir_xy=fallback_view_dir,
+            )
             if getattr(self, "scan_cache", None) is not None:
                 self.save_scan_cache(self.scan_cache, plan, result)
         self.session.update(phase="returning", coverage=coverage, can_lift=False,
@@ -1187,7 +1220,7 @@ class Bench:
         self.plan = plan
         self.session.update(**result)
 
-    def prepare_scan_grasp(self, cloud, normals, coverage, density, arc_result, home_joints):
+    def prepare_scan_grasp(self, cloud, normals, coverage, density, arc_result, home_joints, *, fallback_view_dir_xy=None):
         quality = f"표면 복원 추정 {coverage:.0%} · 깊이 밀도 {density:.0%}"
         print(f"[복원 평가] {quality}", flush=True)
         ready = scan_is_sufficient(coverage, density)
@@ -1201,7 +1234,12 @@ class Bench:
         used_fallback = False
         if plan is None:
             print(f"[파지 후보 없음 · PCA 폴백 시도] {stats}", flush=True)
-            plan = plan_fallback_top_grasp(cloud, self.floor, home_joints, self.geometry, self.world, self.sim_mount)
+            if fallback_view_dir_xy is None and coverage < 0.65 and getattr(self, "home", None) is not None and getattr(self, "center", None) is not None:
+                fallback_view_dir_xy = self.center[:2] - np.asarray(self.home[:2], float) / 1000.
+            plan = plan_fallback_top_grasp(
+                cloud, self.floor, home_joints, self.geometry, self.world, self.sim_mount,
+                view_dir_xy=fallback_view_dir_xy,
+            )
             used_fallback = plan is not None
         if plan is None:
             print(f"[파지 후보 없음] {stats}", flush=True)
@@ -1467,11 +1505,12 @@ class Bench:
         self.session.update(message="파지 위치에 접근해 10 N으로 닫습니다.")
         self.arm.move(target, speed_mm_s=8.)
         verify_move_arrival(self.arm, target)
-        held_width = close_with_feedback(self.arm, self.settled_width, expected, actual_open)
+        upper_tol = 22. if getattr(plan, "fallback", False) else 18.
+        held_width = close_with_feedback(self.arm, self.settled_width, expected, actual_open, upper_tol_mm=upper_tol)
         self.session.update(message=f"파지 폭 확인 · 12.5 N에서 {PLACE_LIFT_HEIGHT_M * 1000:.0f} mm 들어 올립니다.")
         self.arm.move(raised, speed_mm_s=12.)
         verify_move_arrival(self.arm, raised)
-        lifted_width = require_grip_width(self.settled_width(), expected)
+        lifted_width = require_grip_width(self.settled_width(), expected, upper_tol_mm=upper_tol)
         if abs(lifted_width - held_width) > 4.:
             raise RuntimeError("들어 올린 뒤 파지 폭이 바뀌어 유지 여부를 확인할 수 없습니다.")
 
@@ -1480,7 +1519,7 @@ class Bench:
         raised_wp = self.current_waypoint()
         place_wp = self.plan_place_approach(place_above, place_target, held_width, raised_wp)
         self.move_joint(place_above, held_width, planned=place_wp, previous=raised_wp)
-        carry_width = require_grip_width(self.settled_width(), expected)
+        carry_width = require_grip_width(self.settled_width(), expected, upper_tol_mm=upper_tol)
         if abs(carry_width - held_width) > 5.:
             raise RuntimeError("이동 중 파지 폭이 크게 변해 적재를 중단했습니다.")
         if not self.arm.check_segments(place_above, (place_target, place_above), deadline=time.monotonic() + 12.):

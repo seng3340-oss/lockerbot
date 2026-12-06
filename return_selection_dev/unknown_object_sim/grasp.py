@@ -223,16 +223,25 @@ def plan_grasp(scanner, points, normals, stats=None, *, max_checked=60, keep_alt
                 if band.sum() < 10:
                     reject("NO_POINTS_IN_PAD_BAND")
                     continue
-                a_min, a_max = np.percentile(sa_all[band], [0.5, 99.5])
-                width = float(a_max - a_min)
-                if width < MIN_OBJECT_WIDTH_M or width + 2 * 0.002 > max_w - 2 * 0.004:
-                    reject("WIDTH_OUT_OF_APERTURE")
+                chosen = None
+                last_reason = "PAD_CONTACT_AREA_TOO_SMALL"
+                for q_lo, q_hi in ((0.5, 99.5), (2.5, 97.5)):
+                    a_min, a_max = np.percentile(sa_all[band], [q_lo, q_hi])
+                    width = float(a_max - a_min)
+                    if width < MIN_OBJECT_WIDTH_M or width + 2 * 0.002 > max_w - 2 * 0.004:
+                        last_reason = "WIDTH_OUT_OF_APERTURE"
+                        continue
+                    area_l, cl, pl = _pad_cells(points, normals, centroid, axis_a, axis_b, a_min, -1, lateral, z_lo, floor_z_of)
+                    area_r, cr, pr = _pad_cells(points, normals, centroid, axis_a, axis_b, a_max, +1, lateral, z_lo, floor_z_of)
+                    if min(area_l, area_r) < MIN_PAD_AREA_M2:
+                        last_reason = "PAD_CONTACT_AREA_TOO_SMALL"
+                        continue
+                    chosen = (a_min, a_max, width, area_l, cl, pl, area_r, cr, pr)
+                    break
+                if chosen is None:
+                    reject(last_reason)
                     continue
-                area_l, cl, pl = _pad_cells(points, normals, centroid, axis_a, axis_b, a_min, -1, lateral, z_lo, floor_z_of)
-                area_r, cr, pr = _pad_cells(points, normals, centroid, axis_a, axis_b, a_max, +1, lateral, z_lo, floor_z_of)
-                if min(area_l, area_r) < MIN_PAD_AREA_M2:
-                    reject("PAD_CONTACT_AREA_TOO_SMALL")
-                    continue
+                a_min, a_max, width, area_l, cl, pl, area_r, cr, pr = chosen
                 antipodal = min(cl, cr)
                 if antipodal < MIN_ANTIPODAL:
                     reject("NOT_ANTIPODAL")
@@ -247,12 +256,12 @@ def plan_grasp(scanner, points, normals, stats=None, *, max_checked=60, keep_alt
     stats["candidates_scored"] = len(candidates)
     if not candidates:
         return None
-    candidates.sort(key=lambda c: -c["score"])
+    ordered_candidates = _interleave_candidates_by_height(candidates)
 
     neighbours = _neighbour_boxes(scanner)
     checked, results = 0, []
     seen = set()
-    for cand in candidates:
+    for cand in ordered_candidates:
         key = (round(cand["yaw_deg"]), round(cand["lateral"], 3), round(cand["z_lo"], 3))
         if key in seen:
             continue
@@ -272,6 +281,30 @@ def plan_grasp(scanner, points, normals, stats=None, *, max_checked=60, keep_alt
     best.alternatives = [{"yaw_deg": round(r.yaw_deg, 1), "score": round(r.score, 3),
                           "min_area_mm2": round(min(r.area_left_m2, r.area_right_m2) * 1e6, 1)} for r in results[1:]]
     return best
+
+
+def _interleave_candidates_by_height(candidates):
+    """Order candidates round-robin across height tiers (highest score per z_lo tier, upper heights first)."""
+    tiers = {}
+    for cand in candidates:
+        tiers.setdefault(round(cand["z_lo"], 3), []).append(cand)
+    queues = []
+    for key in sorted(tiers, reverse=True):
+        bucket = tiers[key]
+        bucket.sort(key=lambda c: -c["score"])
+        queues.append(bucket)
+    ordered = []
+    idx = 0
+    while True:
+        added = False
+        for bucket in queues:
+            if idx < len(bucket):
+                ordered.append(bucket[idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return ordered
 
 
 def _neighbour_boxes(scanner, margin=0.010):
@@ -311,12 +344,42 @@ def _check_candidate(scanner, cand, points, tree, centroid, floor_z, camera_T_fl
             return None
     # closing sweep: from the open width down to 4 mm above the object width; flange fixed at the grasp height
     closing_min = np.inf
+    plane_n, plane_d = scanner.floor_plane
+    axis_a_2d = cand["axis_a"][:2]
+    axis_b_2d = cand["axis_b"][:2]
     for w in np.linspace(open_width, min(open_width, grip_width + 0.004), 6):
         parts = tool_points(geometry, T_grasp, w, camera_T_flange)
         allp = np.vstack(list(parts.values()))
-        distance, _ = tree.query(allp)
-        closing_min = min(closing_min, float(distance.min()))
-        if distance.min() < 0.002:
+        if w <= grip_width + 0.008:
+            # Ignore inner_finger samples contacting points inside the target pad pocket (TSDF radial noise <= 5 mm).
+            step_min = np.inf
+            for pname, ppts in parts.items():
+                d_part, idx_part = tree.query(ppts)
+                if pname.endswith("inner_finger"):
+                    hit = d_part < 0.002
+                    if np.any(hit):
+                        obj_hits = points[idx_part[hit]]
+                        rel = obj_hits - centroid
+                        sb_hit = np.abs(rel[:, :2] @ axis_b_2d - cand["lateral"])
+                        sa_hit = rel[:, :2] @ axis_a_2d - cand["a_mid"]
+                        h_hit = obj_hits @ plane_n + plane_d
+                        in_pad_pocket = (
+                            (sb_hit <= PAD_WIDTH_M * 0.5 + 0.004)
+                            & (h_hit >= cand["z_lo"] - 0.003)
+                            & (h_hit <= cand["z_lo"] + PAD_HEIGHT_M + 0.004)
+                            & (np.abs(sa_hit) <= grip_width * 0.5 + 0.005)
+                        )
+                        if not np.all(in_pad_pocket):
+                            step_min = min(step_min, float(d_part[hit][~in_pad_pocket].min()))
+                    if np.any(~hit):
+                        step_min = min(step_min, float(d_part[~hit].min()))
+                else:
+                    step_min = min(step_min, float(d_part.min()))
+        else:
+            d_all, _ = tree.query(allp)
+            step_min = float(d_all.min())
+        closing_min = min(closing_min, step_min)
+        if step_min < 0.002:
             reject("COLLISION_CLOSING")
             return None
         if _below_floor(allp, scanner) or _hits_neighbour(allp, neighbours):

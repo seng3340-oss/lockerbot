@@ -982,3 +982,71 @@ def test_plan_fallback_top_grasp_computes_feasible_narrow_axis_grasp():
     assert plan.open_width_m > plan.grip_width_m
     assert plan.T_tcp[2, 2] == pytest.approx(-1.0, abs=1e-5)
     assert plan.contact_centers.shape == (2, 3)
+
+
+def test_plan_fallback_top_grasp_skips_hollow_arc_and_front_shell():
+    wc = scan.scene.Workcell()
+    geo = scan.robot.RobotGeometry()
+    world = scan.build_scan_world(wc)
+    mount = scan.robot.load_hand_eye()
+    floor = (np.array([0.0, 0.0, 1.0]), -0.015)
+
+    rng = np.random.default_rng(0)
+    theta = rng.uniform(0.0, 2.0 * np.pi, 1800)
+    z = 0.015 + rng.uniform(0.005, 0.095, 1800)
+    mask_arc = np.cos(theta) < 0.35
+    arc_pts = np.column_stack((0.37 + 0.017 * np.cos(theta), 0.017 * np.sin(theta), z))[mask_arc]
+    plan_arc = scan.plan_fallback_top_grasp(arc_pts, floor, scan.LAB_TRAY_SCAN_JOINTS, geo, world, mount)
+    assert plan_arc is not None
+    assert plan_arc.grip_width_m >= 0.028
+    assert plan_arc.open_width_m >= 0.064
+
+    # Single-view curved front shell (~6 mm deep in X, ~26 mm wide in Y, plus wider base): avoid 0 deg X thickness.
+    front_shell = np.vstack((
+        np.column_stack((0.380 + rng.uniform(-0.003, 0.003, 240), rng.uniform(-0.013, 0.013, 240), rng.uniform(0.045, 0.110, 240))),
+        np.column_stack((0.388 + rng.uniform(-0.008, 0.008, 80), rng.uniform(-0.013, 0.013, 80), rng.uniform(0.022, 0.040, 80))),
+    ))
+    plan_shell = scan.plan_fallback_top_grasp(front_shell, floor, scan.LAB_TRAY_SCAN_JOINTS, geo, world, mount)
+    assert plan_shell is not None
+    assert plan_shell.grip_width_m >= 0.022
+    assert abs(abs(plan_shell.yaw_deg) - 90.0) < 30.0
+
+
+def test_prepare_scan_grasp_passes_view_dir_fallback_on_low_coverage(monkeypatch):
+    bench = scan.Bench.__new__(scan.Bench)
+    bench.session = RealSession()
+    bench.center = np.array([0.38, 0.00, 0.06])
+    bench.home = [195.0, -30.0, 165.0, 0.0, 175.0, 90.0]
+    bench.floor = (np.array([0.0, 0.0, 1.0]), -0.015)
+    bench.geometry = bench.workcell = bench.world = bench.sim_mount = None
+
+    monkeypatch.setattr(scan.grasp, "plan_grasp", lambda *_a, **_kw: None)
+    seen = {}
+    contacts = np.array([[0.38, -0.013, 0.05], [0.38, 0.013, 0.05]])
+    fallback_plan = SimpleNamespace(
+        T_tcp=np.eye(4), grip_width_m=0.022, open_width_m=0.058,
+        contact_centers=contacts, pad_patches=[contacts, contacts], fallback=True,
+    )
+
+    def fake_fallback(cloud_pts, floor, q_seed, geometry_obj, workcell_world, sim_mount, *, view_dir_xy=None):
+        seen["view_dir_xy"] = view_dir_xy
+        return fallback_plan
+
+    monkeypatch.setattr(scan, "plan_fallback_top_grasp", fake_fallback)
+    prepared, result = bench.prepare_scan_grasp(contacts, contacts, 0.35, 0.25, "단일 자세", np.zeros(6))
+    assert prepared is fallback_plan
+    assert result["can_lift"]
+    assert seen["view_dir_xy"] is not None
+    np.testing.assert_allclose(seen["view_dir_xy"], [0.185, 0.030], atol=1e-6)
+
+
+def test_close_with_feedback_supports_fallback_width_margin():
+    class FakeArm:
+        def gripper(self, _cmd):
+            pass
+
+    widths = iter([39.5, 39.5])
+    held = scan.close_with_feedback(FakeArm(), lambda: next(widths), 20.0, 58.0, upper_tol_mm=22.0)
+    assert held == pytest.approx(39.5)
+    with pytest.raises(RuntimeError, match="RG2"):
+        scan.close_with_feedback(FakeArm(), lambda: 44.0, 20.0, 58.0, upper_tol_mm=22.0)

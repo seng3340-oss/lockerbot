@@ -5,6 +5,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import socket
@@ -53,7 +54,7 @@ class Panel:
         self.state = dict(phase="starting", message="", user=None, task=None,
                           drawer="unavailable", level=None, active_level=None,
                           listening=None, notice=0, speech="", step=None,
-                          mic="local" if local_mic else "tablet", scan=None)
+                          mic="local" if local_mic else "tablet", scan=None, return_in=None)
         self.frames = deque(maxlen=25)
         self.command = None
         self.image = None
@@ -63,12 +64,22 @@ class Panel:
         self.voice = None
         self.cache = {}
         self.scan_until = None  # scan_view 가 끝난 뒤 인식 화면을 내릴 시각(monotonic). None = 아직 스캔 중
+        self.return_deadline = None  # done 상태에서 idle 로 자동 복귀할 시각(monotonic)
 
     def update(self, **values):
         with self.condition:
             if "drawer" in values and (values["drawer"] == "viewing") != (self.state["drawer"] == "viewing"):
                 self.drop_images()  # a drawer picture never outlives its viewing session
+            return_after = values.pop("return_after", None)
+            if "return_in" in values:
+                self.return_deadline = None
             self.state.update(values)
+            if self.state.get("phase") != "done":
+                self.return_deadline = None
+                self.state["return_in"] = None
+            elif return_after is not None:
+                self.return_deadline = time.monotonic() + max(0., float(return_after))
+                self.state["return_in"] = max(0, math.ceil(self.return_deadline - time.monotonic()))
             self.condition.notify_all()
 
     def drop_images(self):
@@ -220,6 +231,8 @@ class Panel:
         with self.condition:
             scanning = not admin and self.scan_live()
             data = dict(self.state)
+            if data.get("phase") == "done" and self.return_deadline is not None:
+                data["return_in"] = max(0, math.ceil(self.return_deadline - time.monotonic()))
             image = self.image
         # relevant = data["drawer"] == "viewing" if admin else data["phase"] in CAMERA_PHASES
         # data["camera"] = relevant and image is not None and time.monotonic() - image[3] < 2

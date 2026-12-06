@@ -51,6 +51,10 @@ def keyword_intent(text):
         return "CHECK_IN"
     if "외출" in line or "나갔다" in line or "나갈게" in line:
         return "GO_OUT"
+    if any(w in line for w in ("립밤", "입술", "이어폰", "사탕", "차키", "자동차키", "차열쇠", "자동차열쇠", "물품", "물건")) and any(
+        v in line for v in ("줘", "주", "꺼내", "반환", "가져", "챙겨", "찾")
+    ):
+        return "RETURN"
     if re.fullmatch(r"(?:(?:네|예|응|어|그래|좋아)(?:요)?)(?:가져가(?:세요|도돼(?:요)?)?)?|가져가(?:세요|도돼(?:요)?)", line):
         return "YES"
     if re.fullmatch(r"(?:아니|아뇨|싫어|안돼|됐어|괜찮아)(?:요)?", line):
@@ -257,6 +261,31 @@ class Dialog:
             self.say("죄송해요, 잘 이해하지 못했어요. 출근, 외출, 복귀, 퇴근 중에 어떤 일이신지 말씀해 주세요.")
         return None
 
+    def ask_item(self, employee, *, attendance="OFF_DUTY", attempts=2):
+        """물품을 특정하지 않고 꺼내 달라고 했을 때('물건 꺼내 줘'): 어떤 물품인지 되묻는다 -> 'RETRIEVE_ITEMS' / 'GO_OUT' / 'CHECK_OUT' / None."""
+        first = self.last_task or {"text": "", "parsed": None}
+        self.say("어떤 물품을 꺼내 드릴까요?")
+        item_words = ("립밤", "입술", "이어폰", "사탕", "차키", "차 키", "자동차 키", "자동차키", "차 열쇠", "자동차 열쇠", "출입증", "전부", "다")
+        for _ in range(attempts):
+            text = self.hear()
+            if not text:
+                self.say("잘 듣지 못했어요. 어떤 물품을 꺼내 드릴지 한 번 더 말씀해 주시겠어요?")
+                continue
+            parsed = self.understand(text, employee, attendance=attendance)
+            intent = parsed["intent"] if parsed else keyword_intent(text)
+            if intent in ("CANCEL", "NO"):
+                self.say("알겠어요. 물품은 그대로 보관할게요.")
+                return None
+            if intent in ("GO_OUT", "CHECK_OUT"):
+                self.last_task = merge_item_request(first, {"text": text, "parsed": parsed})
+                return intent
+            has_spec = bool(parsed and (parsed.get("include") or parsed.get("exclude") or parsed.get("scope") == "ALL"))
+            if has_spec or any(w in text for w in item_words):
+                self.last_task = merge_item_request(first, {"text": text, "parsed": parsed})
+                return "RETRIEVE_ITEMS"
+            self.say("꺼내 드릴 물품 이름을 말씀해 주시겠어요?")
+        return None
+
     def ask_departure(self, employee, *, attendance="OFF_DUTY", attempts=2):
         """물품만 달라고 했을 때('립밤 줘'): 외출인지 퇴근인지 되묻는다 -> 'GO_OUT' / 'CHECK_OUT' / None.
 
@@ -288,5 +317,5 @@ class Dialog:
                     return True
                 if intent == "NO":
                     return False
-            self.say("'네' 또는 '아니요'로 대답해 주시겠어요?")
+            self.say("수락 또는 거절 의사를 말씀해 주세요.")
         return None

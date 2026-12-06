@@ -265,7 +265,7 @@ def new_dialog(args):
 # UNSUPPORTED_TASK_TEXT = {
 #     "RETURN": "물품 반환", "NEED": "물품 반환",
 # }
-# 물품 반환(RETURN/NEED)은 외출·퇴근 반환 흐름으로 처리한다(run: ask_departure 로 외출/퇴근을 되묻는다).
+# 물품 반환(RETURN/NEED)은 출입 상태 변경 없이 RETRIEVE_ITEMS(단독 물품 반환) 흐름으로 처리한다.
 UNSUPPORTED_TASK_TEXT = {}
 ITEM_REQUEST_INTENTS = ("RETURN", "NEED")
 
@@ -2029,13 +2029,13 @@ def _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel, *, sp
         except Exception as final_err:  # noqa: BLE001
             print(f"[사이클 복구] 대기 자세 이동 실패: {final_err}", flush=True)
     if panel:
-        panel.update(phase="done", step=None, active_level=None)
+        panel.update(phase="done", step=None, active_level=None, return_after=5)
 
 
 def run_session(args, robot, vision, dialog, poses, motion, teaching, calibration, holder, floors, panel, tell):
     from lockerbot_return_selection.entry import EntryRequest, validate_entry
     from lockerbot_return_selection.selection import AuthenticatedSession
-    from lab_departure import ITEM_NAMES, run_departure, with_object_particle
+    from lab_departure import ITEM_NAMES, resolve_item_request, run_departure, with_object_particle
     import lab_card_holder
     import lab_dialog
     import lab_world
@@ -2068,13 +2068,14 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
         _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel,
                                   speech="용건을 확인하지 못했어요. 처음 자세로 돌아가 기다릴게요. 다시 불러 주세요.")
         return
-    if intent in ITEM_REQUEST_INTENTS:  # '립밤 줘': 물품은 외출·퇴근 때 꺼내 준다 -> 어느 쪽인지 되묻는다
-        intent = dialog.ask_departure(display)
+    if intent in ITEM_REQUEST_INTENTS:  # '립밤 줘', '입술이 건조해': 출입 상태 변경 없이 물품만 반환(RETRIEVE_ITEMS)
+        storage = open_storage(args.db, user, display)
+        intent = resolve_item_request(intent, storage, user, display, dialog)
         if intent is None:
             _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel,
-                                      speech="외출인지 퇴근인지 확인하지 못했어요. 처음 자세로 돌아가 기다릴게요. 다시 불러 주세요.")
+                                      speech="처음 자세로 돌아가 기다릴게요. 다시 불러 주세요.")
             return
-    if intent in ("GO_OUT", "CHECK_OUT"):
+    if intent in ("GO_OUT", "CHECK_OUT", "RETRIEVE_ITEMS"):
         if floors is None:  # 반환은 서랍 바닥 교시로 물품 위치를 다시 잡아야 한다
             import lab_drawer_space as space
 
@@ -2090,7 +2091,11 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
         closing_speech = (
             "처음 자세로 돌아가 기다릴게요. 다시 불러 주세요."
             if getattr(motion, "last_failures", ())
-            else (f"{display}님, 다녀오세요." if intent == "GO_OUT" else f"{display}님, 오늘도 수고하셨어요.")
+            else (
+                f"{display}님, 다녀오세요." if intent == "GO_OUT"
+                else f"{display}님, 오늘도 수고하셨어요." if intent == "CHECK_OUT"
+                else f"{display}님, 물품 반환을 마쳤어요."
+            )
         )
         _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel, speech=closing_speech)
         return
@@ -2298,7 +2303,7 @@ def run(args):
                 )
             if getattr(args, "once", False):
                 break
-            time.sleep(2)
+            time.sleep(5)
             if panel:
                 panel.update(phase="starting", user=None, task=None, message="", speech="", step=None, active_level=None)
             prepare_handover(robot, poses, opening=str(RG2_IDLE_OPENING))

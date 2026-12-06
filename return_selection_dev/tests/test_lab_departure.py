@@ -415,6 +415,26 @@ class FlowTests(unittest.TestCase):
         motion.drawer.assert_not_called()
         self.assertEqual(["GO_OUT"], storage.attendance)  # going out is still recorded
 
+    def test_retrieve_items_returns_chosen_items_without_changing_attendance_or_card(self):
+        said = {"text": "립밤 줘", "parsed": {"scope": "ONLY", "include": ["lip"], "exclude": []}}
+        storage, motion, returned, error = self.run_flow("RETRIEVE_ITEMS", self.ROWS, said=said)
+        self.assertIsNone(error)
+        self.assertEqual(["tray", (2, "lip_balm")], returned)
+        self.assertEqual([("lip_balm", "RETURN", "SUCCESS", "tray:1")], storage.results)
+        self.assertEqual([], storage.attendance)  # attendance stays untouched
+        self.assertEqual({}, storage.pending)
+        self.assertEqual([call(2, True), call(2, False, chain_next=False)], motion.drawer.call_args_list)
+
+    def test_retrieve_items_refuses_badge_only_without_moving_or_recording_attendance(self):
+        said = {"text": "출입증 줘", "parsed": {"scope": "ONLY", "include": ["badge"], "exclude": []}}
+        storage, motion, returned, error = self.run_flow("RETRIEVE_ITEMS", self.ROWS, said=said)
+        self.assertIsNone(error)
+        self.assertEqual([], returned)
+        motion.drawer.assert_not_called()
+        self.assertEqual([], storage.attendance)
+        spoken = " ".join(c.args[0] for c in self.last_dialog.say.call_args_list)
+        self.assertIn("출입증은 퇴근할 때 돌려드릴게요.", spoken)
+
     def test_leaving_returns_every_belonging_level_by_level_then_the_card(self):
         storage, motion, returned, error = self.run_flow("CHECK_OUT", self.ROWS)
         self.assertIsNone(error)

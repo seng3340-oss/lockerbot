@@ -1,18 +1,20 @@
 """Answers to DialogueContext questions and the offline keyword interpreter."""
 import pytest
 
-from lockerbot_voice.answers import judge_yes_no, mentioned_items, select_items, short_answer
+from lockerbot_voice.answers import (format_item_location_query, format_stored_locations, judge_yes_no,
+                                   mentioned_items, select_items, short_answer)
 from lockerbot_voice.keyword_intent import keyword_interpreter
 from lockerbot_voice.task_mapping import plan_turn
 
 
-@pytest.mark.parametrize("text", ["네", "응", "예 가져가세요", "네, 가져가도 돼요", "좋아요", "그래 부탁해",
+@pytest.mark.parametrize("text", ["네", "응", "예 가져가세요", "네, 가져가도 돼요", "어 가져가", "가져가",
+                                  "보관해줘", "승인", "수락할게요", "좋아요", "그래 부탁해",
                                   "네 진행해 주세요", "네 그렇게 해 주세요"])
 def test_yes(text):
     assert short_answer(text) == "YES"
 
 
-@pytest.mark.parametrize("text", ["아니요", "아뇨", "싫어", "됐어요", "괜찮아요", "하지 마"])
+@pytest.mark.parametrize("text", ["아니요", "아뇨", "싫어", "됐어요", "괜찮아요", "하지 마", "거절", "안 맡길게요"])
 def test_no(text):
     assert short_answer(text) == "NO"
 
@@ -51,3 +53,40 @@ def test_keyword_interpreter_exclusion_and_need():
     assert parsed["intent"] == "CHECK_OUT" and parsed["exclude"] == ["lip"]
     assert keyword_interpreter({"transcript": "입술이 건조해"}) == {"intent": "NEED", "need": "lip_care"}
     assert keyword_interpreter({"transcript": "응", "pending_offer": "립밤"}) == {"intent": "YES"}
+
+
+def test_format_stored_locations_handles_all_drawer_and_badge_combinations():
+    locs = {
+        "cabinet-top:temporary": "출입증 수납함",
+        "drawer:main:level:1": "1층 서랍",
+        "drawer:main:level:2": "2층 서랍",
+    }
+    badge = {"kind": "badge", "name": "출입증", "location": "cabinet-top:temporary"}
+    car_key = {"kind": "car_key", "name": "차키", "location": "drawer:main:level:1"}
+    lip = {"kind": "lip", "name": "립밤", "location": "drawer:main:level:1"}
+    earphone2 = {"kind": "earphone", "name": "이어폰", "location": "drawer:main:level:2"}
+    candy2 = {"kind": "candy_can", "name": "사탕캔", "location": "drawer:main:level:2"}
+
+    assert format_stored_locations([], locs) == "현재 보관 중인 물품이 없어요."
+    assert format_stored_locations([badge], locs) == "출입증은 출입증 수납함에 보관 중이에요."
+    assert format_stored_locations([car_key], locs) == "차키는 1층 서랍에 보관 중이에요."
+    assert format_stored_locations([car_key, lip], locs) == "립밤과 차키는 1층 서랍에 보관 중이에요."
+    assert format_stored_locations([earphone2], locs) == "이어폰은 2층 서랍에 보관 중이에요."
+    assert (format_stored_locations([badge, car_key], locs)
+            == "출입증은 출입증 수납함에 있고, 차키는 1층 서랍에 보관 중이에요.")
+    assert (format_stored_locations([badge, earphone2], locs)
+            == "출입증은 출입증 수납함에 있고, 이어폰은 2층 서랍에 보관 중이에요.")
+    assert (format_stored_locations([earphone2, car_key], locs)
+            == "차키는 1층 서랍에 있고, 이어폰은 2층 서랍에 보관 중이에요.")
+    assert (format_stored_locations([earphone2, badge, car_key, candy2], locs)
+            == "출입증은 출입증 수납함에 있고, 차키는 1층 서랍에, 이어폰과 사탕캔은 2층 서랍에 보관 중이에요.")
+
+
+def test_format_item_location_query_reports_found_and_missing():
+    rows = [
+        {"kind": "car_key", "name": "차키", "loc_label": "1층 서랍"},
+        {"kind": "lip", "name": "립밤", "loc_label": "2층 서랍"},
+    ]
+    assert format_item_location_query(rows, ["car_key"]) == "차키는 1층 서랍에 보관 중이에요."
+    assert (format_item_location_query(rows, ["car_key", "lip", "earphone"])
+            == "차키는 1층 서랍에 있고, 립밤은 2층 서랍에 보관 중이에요. 이어폰은 현재 보관 중이 아니에요.")

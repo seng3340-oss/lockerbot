@@ -2607,7 +2607,10 @@ def run(args):
             try:
                 run_session(args, robot, vision, dialog, poses, motion, teaching, calibration, holder, floors, panel, tell)
             except Exception as error:  # noqa: BLE001
+                import traceback
+
                 print(f"[사이클 복구] 예외 발생 — 상태를 원복하고 호출어 대기로 돌아갑니다: {error}", file=sys.stderr, flush=True)
+                traceback.print_exc()
                 _restore_cycle_to_waiting(
                     robot, motion, poses, floors, dialog, panel,
                     speech="작업 중 문제가 생겨 상태를 정리하고 처음 자세로 돌아갈게요. 다시 불러 주세요.",

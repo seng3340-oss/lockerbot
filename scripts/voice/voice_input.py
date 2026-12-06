@@ -34,6 +34,7 @@ class VoiceSession:
         self.vad = None
         self.recognizer = None
         self.active_backend = "whisper"
+        self._end_silence = end_silence
 
         if requested != "sherpa":
             try:
@@ -44,7 +45,16 @@ class VoiceSession:
                 self.whisper = None
 
         if self.whisper is None:
-            import sherpa_onnx
+            self._enable_sherpa()
+
+        self.listening = False
+        self.stream = None
+        self.previous = ""
+
+    def _enable_sherpa(self):
+        import sherpa_onnx
+
+        if self.recognizer is None:
             self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
                 tokens=str(ASR_MODEL / "tokens.txt"),
                 encoder=str(ASR_MODEL / "encoder-epoch-99-avg-1.int8.onnx"),
@@ -52,13 +62,21 @@ class VoiceSession:
                 joiner=str(ASR_MODEL / "joiner-epoch-99-avg-1.int8.onnx"),
                 sample_rate=16000, feature_dim=80, num_threads=2, provider="cpu",
                 enable_endpoint_detection=True, rule1_min_trailing_silence=10.0,
-                rule2_min_trailing_silence=end_silence, rule3_min_utterance_length=float("inf"),
+                rule2_min_trailing_silence=self._end_silence, rule3_min_utterance_length=float("inf"),
             )
-            self.active_backend = "sherpa"
+        self.whisper = None
+        self.vad = None
+        self.active_backend = "sherpa"
 
-        self.listening = False
-        self.stream = None
-        self.previous = ""
+    def _decode_pcm_with_sherpa(self, pcm):
+        stream = self.recognizer.create_stream()
+        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        stream.accept_waveform(16000, audio)
+        stream.accept_waveform(16000, np.zeros(8000, dtype=np.float32))
+        stream.input_finished()
+        while self.recognizer.is_ready(stream):
+            self.recognizer.decode_stream(stream)
+        return self.recognizer.get_result(stream).strip()
 
     def set_bias_prompt(self, prompt):
         self.bias_prompt = prompt
@@ -101,7 +119,13 @@ class VoiceSession:
                 return "timeout", ""
             if kind == "utterance":
                 self.listening = False
-                text = self.whisper.transcribe(pcm, bias_prompt=self.bias_prompt)
+                try:
+                    text = self.whisper.transcribe(pcm, bias_prompt=self.bias_prompt)
+                except Exception as error:  # noqa: BLE001 - fall back to local sherpa-onnx on API/quota errors
+                    print(f"[STT 폴백] OpenAI Whisper 오류({error}) → 로컬 Sherpa-ONNX로 전환합니다.",
+                          file=sys.stderr, flush=True)
+                    self._enable_sherpa()
+                    text = self._decode_pcm_with_sherpa(pcm)
                 return ("result" if text else "timeout"), text
             return None
 

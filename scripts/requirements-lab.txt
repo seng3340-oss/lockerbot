@@ -30,3 +30,8 @@ edge-tts==7.4.2
 
 # 세계 모델(온톨로지·SPARQL): "나 왔어"를 DB의 근무 상태로 판단 (scripts/lab_world.py)
 rdflib==7.6.0
+
+# 미인증 물체 3D TSDF 스캔·충돌 검사·뷰어 및 손 관절 추적 보조(mediapipe 는 numpy 1.26 보호를 위해 setup_lab.sh 에서 --no-deps 설치)
+open3d==0.20.0
+plotly>=5,<7
+absl-py>=2.1

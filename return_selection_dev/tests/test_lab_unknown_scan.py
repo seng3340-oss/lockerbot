@@ -913,3 +913,50 @@ def test_compute_unknown_bin_camera_view_aims_rgb_camera_vertically_at_bin_cente
     np.testing.assert_allclose(T_cam[:2, 3], zone_c[:2], atol=0.003)
     np.testing.assert_allclose(T_cam[2, 3], zone_c[2] + scan.UNKNOWN_BIN_VIEW_HEIGHT_M, atol=0.003)
     np.testing.assert_allclose(T_cam[:3, 2], [0.0, 0.0, -1.0], atol=0.01)
+
+
+def test_direct_script_execution_resolves_scripts_package_from_any_cwd():
+    """Regression test: running lab_entry.py directly as a script (cwd=/tmp, sys.path[0]=scripts/) must resolve scripts.*."""
+    import subprocess
+
+    code = (
+        "import sys; sys.path = ['/home/dbwlghks321/ws_cobot_pjt2/scripts'] + [p for p in sys.path if 'ws_cobot_pjt2' not in p]; "
+        "import lab_entry; lab_entry.configure_imports(); "
+        "from scripts.lab_unknown_scan import run_integrated_unknown_storage, compute_unknown_bin_camera_view; "
+        "from scripts.lab_unknown_inspect import UnknownInspectController; "
+        "print('SCRIPT_IMPORT_OK')"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd="/tmp", capture_output=True, text=True, check=True)
+    assert "SCRIPT_IMPORT_OK" in proc.stdout
+
+
+def test_detect_unknown_tucks_wide_gripper_and_join_first_fragments():
+    from return_selection_dev.unknown_object_sim import perception
+
+    # 1) Nearby fragments (8 mm apart) merge; separate objects (45 mm apart) stay rejected.
+    floor = (np.array([0., 0., 1.]), -0.024)
+    c1 = perception.Candidate("UNKNOWN", np.array([[0.320, 0.000, 0.035], [0.325, 0.002, 0.045]]),
+                              (10, 10, 20, 20), np.array([0.322, 0.001, 0.040]), 0.021, 1.0,
+                              np.array([[0.320, 0.0], [0.325, 0.0], [0.325, 0.005]]), np.array([0.005, 0.005, 0.01]))
+    c2_near = perception.Candidate("UNKNOWN", np.array([[0.331, 0.001, 0.036], [0.335, 0.003, 0.046]]),
+                                   (22, 10, 30, 20), np.array([0.333, 0.002, 0.041]), 0.022, 1.0,
+                                   np.array([[0.331, 0.0], [0.335, 0.0], [0.335, 0.005]]), np.array([0.004, 0.005, 0.01]))
+    c2_far = perception.Candidate("UNKNOWN", np.array([[0.380, 0.040, 0.036], [0.385, 0.042, 0.046]]),
+                                  (60, 10, 70, 20), np.array([0.382, 0.041, 0.041]), 0.022, 1.0,
+                                  np.array([[0.380, 0.04], [0.385, 0.04], [0.385, 0.045]]), np.array([0.005, 0.005, 0.01]))
+    assert scan.join_first_fragments([c1, c2_near], floor) is not None
+    assert scan.join_first_fragments([c1, c2_far], floor) is None
+
+    # 2) Wide gripper (~108 mm after drawer pulse(2)) is narrowed to RG2_IDLE_OPENING (55 mm) before tray_scan.
+    bench = scan.Bench.__new__(scan.Bench)
+    grip_cmds, moved_widths = [], []
+    widths = iter([108.0, 55.0])
+    bench.check_mount = lambda: None
+    bench.settled_width = lambda: next(widths)
+    bench.arm = SimpleNamespace(gripper=grip_cmds.append)
+    bench.move_to_tray_scan = moved_widths.append
+    bench.observe = lambda **_: (_ for _ in ()).throw(RuntimeError("EMPTY"))
+    is_unk, _, _, _ = bench.detect_unknown_on_tray()
+    assert not is_unk
+    assert grip_cmds == ["550"]
+    assert moved_widths == [55.0]

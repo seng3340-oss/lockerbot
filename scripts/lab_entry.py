@@ -16,6 +16,12 @@ from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+if __name__ == "__main__":
+    sys.modules.setdefault("lab_entry", sys.modules[__name__])
+    sys.modules.setdefault("scripts.lab_entry", sys.modules[__name__])
 # Everything the demo needs lives in this repository (set up once with `bash scripts/lockerbot.sh setup`).
 TRACKER = ROOT / "scripts/card_tracker"  # track_card*.py: robot services, hand-eye, card pose
 VOICE = ROOT / "scripts/voice"  # wake word, Korean STT, GPT intent
@@ -127,8 +133,15 @@ DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
 
 
 def configure_imports():
-    sys.path[:0] = [str(TRACKER), str(ROOT / "return_selection_dev"),
-                    str(ROOT / "ws_cobot2/src/lockerbot_storage")]
+    for path in reversed((
+        str(ROOT),
+        str(ROOT / "scripts"),
+        str(TRACKER),
+        str(ROOT / "return_selection_dev"),
+        str(ROOT / "ws_cobot2/src/lockerbot_storage"),
+    )):
+        if path not in sys.path:
+            sys.path.insert(0, path)
 
 
 class CardRetry(RuntimeError):
@@ -2489,7 +2502,10 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
                 panel=panel, tell=tell,
             )
         except Exception as error:  # noqa: BLE001
+            import traceback
+
             print(f"[미인증 물체 보관 실패] {error}", flush=True)
+            traceback.print_exc()
             session_failures.append("미인증 물체")
 
     unique_failures = list(dict.fromkeys(session_failures))

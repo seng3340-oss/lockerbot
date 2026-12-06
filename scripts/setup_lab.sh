@@ -83,7 +83,7 @@ if (( in_container )); then
     else
         manual+=("이미지의 파이썬 환경이 불완전합니다($LOCKERBOT_LAB_PYTHON). 이미지를 다시 받거나 빌드하세요: docker/lab/README.md")
     fi
-elif [[ -x "$venv/bin/python" && -f "$req_stamp" && "$(cat "$req_stamp")" == "$req_sum" ]]; then
+elif [[ -x "$venv/bin/python" && -f "$req_stamp" && "$(cat "$req_stamp")" == "$req_sum" ]] && "$venv/bin/python" -c 'import open3d, plotly, mediapipe' 2>/dev/null; then
     ok ".venv 준비됨"
 else
     need ".venv 만들기·패키지 설치 (처음 수 분, 약 2GB)"; todo+=(venv)
@@ -149,6 +149,8 @@ for step in "${todo[@]}"; do
             # openWakeWord 0.6 requires tflite-runtime, which has no Linux Python 3.12 wheel.
             # Its other runtime dependencies are in requirements-lab.txt.
             "$venv/bin/python" -m pip install --no-deps openwakeword==0.6.0
+            # mediapipe pulls opencv-contrib-python -> numpy>=2 if installed with deps; keep numpy==1.26.4 intact.
+            "$venv/bin/python" -m pip install --no-deps mediapipe==1.3.0
             VIRTUAL_WAKE_MODEL="$project_root/scripts/voice/hello_rokey_8332_32.tflite" "$venv/bin/python" - <<'PY_WAKE'
 import os
 from pathlib import Path

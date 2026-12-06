@@ -7,11 +7,17 @@ import json
 import math
 from pathlib import Path
 from queue import Queue
+import sys
 from threading import Lock, Thread
 import time
 from types import SimpleNamespace
 import warnings
 import webbrowser
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_ROOT), str(_ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import cv2
 import numpy as np
@@ -210,6 +216,32 @@ def join_observation_fragments(candidates, reference, floor_plane):
     normal, offset = floor_plane
     return perception.Candidate(
         reference.label, points, tuple(map(int, (*low, *high))), points.mean(axis=0),
+        float(np.percentile(points @ normal + offset, 97)), min(part.valid_ratio for part in candidates),
+        cv2.convexHull(points[:, :2].astype(np.float32)).reshape(-1, 2), np.ptp(points, axis=0),
+    )
+
+
+def join_first_fragments(candidates, floor_plane, tolerance=.015):
+    """Merge first-view depth fragments only when all clusters belong to one contiguous object (<= 15 mm gap)."""
+    from scipy.spatial import cKDTree
+
+    connected = [candidates[0].points_base]
+    remaining = list(candidates[1:])
+    while remaining:
+        tree = cKDTree(np.vstack(connected)[:, :2])
+        matching = [i for i, part in enumerate(remaining)
+                    if tree.query(part.points_base[:, :2])[0].min() <= tolerance]
+        if not matching:
+            return None
+        for i in reversed(matching):
+            connected.append(remaining.pop(i).points_base)
+    points = np.vstack(connected)
+    boxes = np.asarray([candidate.pixel_bbox for candidate in candidates])
+    low = boxes[:, :2].min(axis=0)
+    high = boxes[:, 2:].max(axis=0)
+    normal, offset = floor_plane
+    return perception.Candidate(
+        candidates[0].label, points, tuple(map(int, (*low, *high))), points.mean(axis=0),
         float(np.percentile(points @ normal + offset, 97)), min(part.valid_ratio for part in candidates),
         cv2.convexHull(points[:, :2].astype(np.float32)).reshape(-1, 2), np.ptp(points, axis=0),
     )
@@ -429,7 +461,7 @@ def clean_cloud(points, normals):
 
 class Bench:
     def __init__(self, arm, source, mount, corners, session, *, tray_scan, scan_cache=None,
-                 item_model=None, item_conf=0.50):
+                 item_model=None, item_conf=0.50, model_lock=None):
         from sensor_msgs.msg import JointState
         from rclpy.qos import qos_profile_sensor_data
 
@@ -438,6 +470,7 @@ class Bench:
         self.scan_cache = Path(scan_cache) if scan_cache is not None else None
         self.item_model = item_model
         self.item_conf = float(item_conf)
+        self.model_lock = model_lock
         intr = source.intr
         # Color and aligned depth are read at the lab camera profile, then scaled together.
         self.camera = robot.CameraModel(424, 240, intr.fx / 2, intr.fy / 2, (intr.cx + .5) / 2 - .5, (intr.cy + .5) / 2 - .5)
@@ -535,7 +568,10 @@ class Bench:
                 raise RuntimeError(f"깊이 군집 {len(result.candidates)}개가 기존 물체의 한 관측으로 이어지지 않습니다.")
             print(f"[프레임 사용] 깊이 군집 {len(result.candidates)}개를 기존 물체의 관측으로 합쳤습니다.", flush=True)
         else:
-            raise RuntimeError(f"첫 관측에 깊이 군집이 {len(result.candidates)}개로 나뉘었습니다. 위치를 바꿔 다시 스캔하세요.")
+            candidate = join_first_fragments(result.candidates, result.floor_plane)
+            if candidate is None:
+                raise RuntimeError(f"첫 관측에 깊이 군집이 {len(result.candidates)}개로 나뉘었습니다. 위치를 바꿔 다시 스캔하세요.")
+            print(f"[첫 관측 병합] 인접 깊이 군집 {len(result.candidates)}개를 한 물체로 합쳤습니다.", flush=True)
         if show_candidate:
             crop = crop_jpeg(image, self._image_bbox(image, candidate.pixel_bbox))
             self.last_crop = crop
@@ -683,7 +719,12 @@ class Bench:
         if model is None:
             return False, None, 0.0, "미확인 물체 (분류 모델 미사용)"
         threshold = float(getattr(self, "item_conf", 0.50))
-        res = model.predict(image, conf=0.15, iou=0.5, imgsz=640, verbose=False)[0]
+        lock = getattr(self, "model_lock", None)
+        if lock is not None:
+            with lock:
+                res = model.predict(image, conf=0.15, iou=0.5, imgsz=640, verbose=False)[0]
+        else:
+            res = model.predict(image, conf=0.15, iou=0.5, imgsz=640, verbose=False)[0]
         names = getattr(model, "names", None) or {}
         best_label, best_conf = None, 0.0
         if res.boxes is not None and len(res.boxes):
@@ -1268,6 +1309,9 @@ class Bench:
         """Inspect the tray at tray_scan and report whether an unregistered object remains."""
         self.check_mount()
         width = self.settled_width()
+        if width > 65.0:  # drawer(False) pulse(2) leaves RG2 wide open (~110 mm); tuck to 55 mm so fingers stay clear of FOV
+            self.arm.gripper(str(lab.RG2_IDLE_OPENING))
+            width = self.settled_width()
         self.move_to_tray_scan(width)
         try:
             image, _, _, self.floor, self.floor_band_m, candidate = self.observe(show_candidate=True)
@@ -1333,11 +1377,13 @@ def run_integrated_unknown_storage(
     if source is None:
         raise RuntimeError("RealSense 카메라가 열려 있지 않아 미확인 물체 스캔을 실행할 수 없습니다.")
     item_model = getattr(vision, "_item_model", None)
+    model_lock = getattr(vision, "_lock", None)
     session = RealSession(scan_only=False)
     bench = Bench(
         robot_arm, source, mount, corners, session,
         tray_scan=tray_scan, scan_cache=scan_cache,
         item_model=item_model, item_conf=item_conf,
+        model_lock=model_lock,
     )
     try:
         is_unknown, _, _, summary = bench.detect_unknown_on_tray()

@@ -45,10 +45,10 @@ HAND_CONNECTIONS = (
 
 @dataclass
 class TeleopParams:
-    pinch_engage_ratio: float = 0.35
-    pinch_release_ratio: float = 0.48
-    pinch_debounce_s: float = 0.12
-    hand_loss_timeout_s: float = 0.25
+    pinch_engage_ratio: float = 0.44
+    pinch_release_ratio: float = 0.58
+    pinch_debounce_s: float = 0.08
+    hand_loss_timeout_s: float = 0.40
     deadzone_deg: float = 2.0
     gain: float = 0.85
     filter_alpha: float = 0.35
@@ -370,9 +370,16 @@ class PinchClutchTeleop:
 
 
 class MediaPipeHandTracker:
-    """Wrapper around MediaPipe Tasks HandLandmarker (CPU, 21 3D landmarks)."""
+    """Wrapper around MediaPipe Tasks HandLandmarker (CPU, 21 3D landmarks, VIDEO tracking mode)."""
 
-    def __init__(self, model_path=DEFAULT_HAND_LANDMARKER_MODEL, *, min_confidence=0.6):
+    def __init__(
+        self,
+        model_path=DEFAULT_HAND_LANDMARKER_MODEL,
+        *,
+        min_detection_confidence=0.40,
+        min_presence_confidence=0.35,
+        min_tracking_confidence=0.35,
+    ):
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions
         from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions, RunningMode
@@ -384,20 +391,23 @@ class MediaPipeHandTracker:
                 "hand_landmarker.task 파일을 config/lab/models/에 배치하세요."
             )
         self._mp = mp
+        self._last_ts_ms = 0
         options = HandLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=str(model_path)),
-            running_mode=RunningMode.IMAGE,
+            running_mode=RunningMode.VIDEO,
             num_hands=1,
-            min_hand_detection_confidence=float(min_confidence),
-            min_hand_presence_confidence=float(min_confidence),
-            min_tracking_confidence=float(min_confidence),
+            min_hand_detection_confidence=float(min_detection_confidence),
+            min_hand_presence_confidence=float(min_presence_confidence),
+            min_tracking_confidence=float(min_tracking_confidence),
         )
         self._landmarker = HandLandmarker.create_from_options(options)
 
     def detect(self, frame_bgr):
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
-        res = self._landmarker.detect(mp_img)
+        ts_ms = max(self._last_ts_ms + 1, int(time.monotonic() * 1000))
+        self._last_ts_ms = ts_ms
+        res = self._landmarker.detect_for_video(mp_img, ts_ms)
         if not res.hand_landmarks:
             return HandObservation(detected=False)
         lm2d = np.array([[p.x, p.y] for p in res.hand_landmarks[0]], float)

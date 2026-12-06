@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 import time
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_ROOT), str(_ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import cv2
 import numpy as np
@@ -496,3 +503,144 @@ class UnknownInspectController:
                 self._unsubscribe_gripper()
                 self.panel.drop_inspect_images()
                 self.panel.update(drawer="idle", level=None, inspect=None)
+
+
+def run_in_place_hand_teleop_test(argv=None):
+    """Standalone test: rotate the robot in place from its CURRENT pose using laptop webcam hand gestures."""
+    import argparse
+    from pathlib import Path
+    from scripts import lab_entry as lab
+
+    parser = argparse.ArgumentParser(description="현재 로봇 자세에서 제자리 손 제스처 3축 회전 테스트")
+    parser.add_argument("--prefix", default="/dsr01/dsr_controller2")
+    parser.add_argument("--hand-camera", default=None, help="노트북 웹캠 번호 또는 /dev/videoN (기본 config 값 0)")
+    parser.add_argument("--inspect-config", type=Path, default=lab.LAB_CONFIG / "inspect-camera.json")
+    parser.add_argument("--calibration", type=Path, default=lab.PERCEPTION_CONFIG / "handover_hand_eye.json")
+    parser.add_argument("--no-window", action="store_true", help="OpenCV 미리보기 창 없이 터미널 로그만 출력")
+    args = parser.parse_args(argv)
+
+    lab.configure_imports()
+    from card_follow import ServolStream, robot_mode
+    from track_card import load_calibration
+    from track_card_v4 import stop_if_needed
+
+    cfg = InspectCameraConfig.load(args.inspect_config, hand_camera_override=args.hand_camera)
+    mount = _normalize_mount(load_calibration(args.calibration))
+    wc = scene.Workcell()
+    geo = robot.RobotGeometry()
+    world = build_scan_world(wc)
+
+    arm = None
+    servol = None
+    cap = None
+    tracker = None
+    try:
+        arm = lab.open_robot(args)
+        arm.require_standby()
+        if arm.request("tcp_name").info != "grip":
+            raise RuntimeError("활성 TCP를 grip으로 지정하세요.")
+        if robot_mode(arm) != 1:
+            raise RuntimeError("servol 테스트는 컨트롤러 자율(AUTONOMOUS) 모드에서만 동작합니다.")
+
+        tcp_0, _ = arm.tcp()
+        q_0 = np.asarray(arm.request("joints").pos, float)
+        T_flange_0 = as_matrix(arm.flange())
+        T_tcp_0 = as_matrix(tcp_0)
+        flange_to_grip = geometry.invert(T_flange_0) @ T_tcp_0
+        sim_mount = geometry.invert(robot.flange_pose(q_0)) @ T_flange_0 @ mount
+        pivot = T_tcp_0[:3, 3].copy()
+
+        cap = _open_capture(cfg.hand_camera, width=640, height=480)
+        if cap is None:
+            raise RuntimeError(f"손 추적 웹캠을 열지 못했습니다: {cfg.hand_camera}")
+        tracker = MediaPipeHandTracker()
+        servol = ServolStream(arm)
+
+        teleop = PinchClutchTeleop(cfg.camera_rotation_base(), cfg.teleop)
+        teleop.reset(T_tcp_0, pivot)
+        servo_params = SimpleNamespace(
+            max_speed=cfg.teleop.max_lin_speed_mm_s,
+            max_ang_speed=cfg.teleop.max_ang_speed_deg_s,
+            accel=320.0,
+            ang_accel=160.0,
+        )
+        period = 1.0 / max(5.0, float(cfg.teleop.rate_hz))
+        was_moving = False
+        print(
+            f"[제자리 손 제스처 테스트 시작] 현재 TCP {[round(v, 1) for v in tcp_0[:3]]} mm 기준 제자리 회전\n"
+            "  · 엄지-검지를 오므린 상태로 회전 → 로봇 추종 | 벌리면 즉시 정지\n"
+            "  · 창에서 r: 시작 자세로 복귀 · q / Esc / Ctrl+C: 종료",
+            flush=True,
+        )
+        while True:
+            t0 = time.monotonic()
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            obs = tracker.detect(frame)
+            out = teleop.update(obs, now=t0)
+            limit_hit = bool(out.limit_hit)
+
+            if out.should_move and out.target_T_tcp is not None:
+                q_live = np.asarray(arm.request("joints").pos, float)
+                safe, _, reason = validate_teleop_target(
+                    out.target_T_tcp, q_live, world, geo, sim_mount, flange_to_grip, 0.04,
+                )
+                if not safe:
+                    limit_hit = True
+                    out.limit_hit = True
+                    out.status_text = f"LIMIT: {reason}"
+                    if was_moving:
+                        curr_pose, _ = arm.tcp()
+                        servol.publish_servol(curr_pose, servo_params, scale=0.4)
+                        was_moving = False
+                else:
+                    servol.publish_servol(as_pose(out.target_T_tcp), servo_params, scale=1.0)
+                    was_moving = True
+            elif was_moving:
+                curr_pose, _ = arm.tcp()
+                servol.publish_servol(curr_pose, servo_params, scale=0.4)
+                was_moving = False
+
+            if not args.no_window:
+                vis = draw_hand_overlay(frame, obs, out)
+                cv2.imshow("LockerBot In-Place Hand Teleop Test (r: reset, q: quit)", vis)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                if key == ord("r"):
+                    servol.end()
+                    arm.request("view_movej", timeout=20.0, pos=q_0.tolist(), vel=14.0, acc=20.0,
+                                radius=0.0, mode=0, sync_type=0)
+                    teleop.reset(T_tcp_0, pivot)
+                    was_moving = False
+            elapsed = time.monotonic() - t0
+            if elapsed < period:
+                time.sleep(period - elapsed)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if servol is not None:
+            try:
+                servol.end()
+            except Exception:  # noqa: BLE001
+                pass
+        if tracker is not None:
+            tracker.close()
+        if cap is not None:
+            cap.release()
+        if not args.no_window:
+            try:
+                cv2.destroyAllWindows()
+            except cv2.error:
+                pass
+        if arm is not None:
+            try:
+                stop_if_needed(arm)
+            except Exception:  # noqa: BLE001
+                pass
+            arm.close()
+
+
+if __name__ == "__main__":
+    run_in_place_hand_teleop_test()

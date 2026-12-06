@@ -129,7 +129,7 @@ def find_candidates(depth_mm, camera, T_base_cam, tray_polygon_xy, tray_z, *, de
     xy_ok = geo.polygon_contains(tray_polygon_xy, pts_all[:, :2])
     zone_pts = pts_all[xy_ok]
     # floor: dominant plane of the points at/near the taught tray height (rejects object points by RANSAC)
-    near_floor = zone_pts[np.abs(zone_pts[:, 2] - tray_z) < 0.03]
+    near_floor = zone_pts[np.abs(zone_pts[:, 2] - tray_z) < 0.045]
     plane, rms = (None, np.inf)
     if len(near_floor) >= 2000:
         plane, rms = fit_plane_ransac(near_floor, seed=seed, floor_depth_step_m=floor_depth_step_m)
@@ -166,6 +166,8 @@ def find_candidates(depth_mm, camera, T_base_cam, tray_polygon_xy, tray_z, *, de
         pts = geo.apply(T_base_cam, np.column_stack(((us - camera.cx) / camera.fx * z, (vs - camera.cy) / camera.fy * z, z)))
         h = pts @ normal + d
         top = float(np.percentile(h, 97))
+        if float(np.percentile(h, 5)) > 0.055:
+            continue  # floating in mid-air (e.g. gripper finger in upper FOV), not resting on the tray
         if floor_depth_step_m is None and top < MIN_CANDIDATE_HEIGHT_M:
             continue
         ys, xs = np.nonzero(component)

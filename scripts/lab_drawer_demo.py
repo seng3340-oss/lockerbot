@@ -26,10 +26,13 @@ lab.configure_imports()
 
 def _setup_environment(args):
     lab.configure_imports()
+    import numpy as np
     import lab_drawer_space as space
     from lab_entry_vision import LabVision
+    from lab_model_layout import cabinet_positions
+    from scripts.lab_unknown_scan import LAB_TRAY_SCAN_JOINTS
     from track_card import load_calibration
-    from track_card_v5 import load_views, prepare_handover
+    from track_card_v5 import load_views
 
     poses = load_views(args.poses)
     calibration = load_calibration(args.calibration)
@@ -46,19 +49,21 @@ def _setup_environment(args):
     )
     robot = lab.open_robot(args)
     try:
-        prepare_handover(robot, poses, opening=str(lab.RG2_IDLE_OPENING))
-        robot.require_path_start(poses["waiting"])
-        teaching = lab.model_teaching(
-            robot,
-            poses["card_view"],
-            calibration,
-            lab.MODEL_ANCHOR_LEVEL,
-            include_drawer_center=False,
-            include_card_drop=False,
-        )
+        # Never sweep to waiting pose; compute cabinet model directly from fixed 2F handle FK
+        # and move straight to the verified tray_scan pose.
+        robot.gripper(str(lab.RG2_IDLE_OPENING))
+        closed_handle = robot.request("view_fk", pos=lab.DRAWERS[lab.MODEL_ANCHOR_LEVEL][0], ref=0).conv_posx
+        teaching = cabinet_positions(closed_handle)
+        tray_joints = [float(v) for v in LAB_TRAY_SCAN_JOINTS]
+        tray_tcp = [float(v) for v in robot.request("view_fk", pos=tray_joints, ref=0).conv_posx]
+        teaching["tray_scan"] = {"tcp": tray_tcp, "joints": tray_joints}
         motion = lab.LabMotion(robot, teaching, args.drawer_io)
         motion.soft_grip = not args.no_soft_grip
         motion.wall_push = args.mode == "push-store"
+
+        current_q = np.asarray(robot.request("joints").pos, float)
+        if float(np.max(np.abs(current_q - np.asarray(tray_joints, float)))) > 2.0:
+            motion.taught("tray_scan")
         return robot, vision, poses, teaching, calibration, floors, motion
     except BaseException:
         vision.close()
@@ -67,12 +72,9 @@ def _setup_environment(args):
 
 
 def run_push_store(args):
-    from track_card_v5 import prepare_handover
-
     robot, vision, poses, teaching, calibration, floors, motion = _setup_environment(args)
     try:
         motion.wall_push = True
-        motion.taught("tray_scan")
         detections = lab.scan_with_retries(
             vision, robot, calibration, max_z_mm=lab.tray_ceiling(teaching),
         )
@@ -111,16 +113,15 @@ def run_push_store(args):
         raise
     finally:
         try:
-            prepare_handover(robot, poses, opening=str(lab.RG2_IDLE_OPENING))
+            motion.taught("tray_scan")
         except Exception as err:  # noqa: BLE001
-            print(f"[복귀 경고] 대기 자세 이동 실패: {err}", flush=True)
+            print(f"[복귀 경고] 스캔 자세 이동 실패: {err}", flush=True)
         vision.close()
         robot.close()
 
 
 def run_pull_retrieve(args):
     from lab_departure import Departure
-    from track_card_v5 import prepare_handover
 
     robot, vision, poses, teaching, calibration, floors, motion = _setup_environment(args)
     drawer_opened = False
@@ -139,9 +140,9 @@ def run_pull_retrieve(args):
                 print(f"[서랍 닫기 복구] {err}", flush=True)
                 motion.recover_open_drawer(floors)
         try:
-            prepare_handover(robot, poses, opening=str(lab.RG2_IDLE_OPENING))
+            motion.taught("tray_scan")
         except Exception as err:  # noqa: BLE001
-            print(f"[복귀 경고] 대기 자세 이동 실패: {err}", flush=True)
+            print(f"[복귀 경고] 스캔 자세 이동 실패: {err}", flush=True)
         vision.close()
         robot.close()
 

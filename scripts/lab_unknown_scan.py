@@ -326,7 +326,7 @@ def compute_unknown_bin_camera_view(arm, calibration, workcell=None, *,
     raise RuntimeError("미인증 물체 보관함 상공의 수직 RGB 카메라 관측 자세를 찾지 못했습니다.")
 
 
-def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_world, sim_mount):
+def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_world, sim_mount, *, view_dir_xy=None):
     """PCA narrow-axis top-down RG2 grasp fallback when strict pad-normal matching finds no candidate."""
     pts = np.asarray(cloud_pts, float)
     if len(pts) < 10:
@@ -336,43 +336,67 @@ def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_wor
     if normal[2] < 0:
         normal, offset = -normal, -offset
     heights = pts @ normal + float(offset)
-    above = pts[heights >= 0.005]
-    h_above = heights[heights >= 0.005]
+    above = pts[heights >= 0.006]
+    h_above = heights[heights >= 0.006]
     if len(above) < 10:
         return None
 
     h_max = float(np.percentile(h_above, 98))
     if h_max < 0.012:
         return None
-    band = (h_above >= min(h_max * 0.20, 0.010)) & (h_above <= max(h_max * 0.90, 0.020))
-    band_pts = above[band] if int(np.count_nonzero(band)) >= 8 else above
+    # Keep upper 70% all the way to the top surface so single-view clouds preserve the true top/back extent
+    # and reject low floor-shadow tails.
+    upper_cut = min(h_max * 0.30, 0.020)
+    band = h_above >= upper_cut
+    band_pts = above[band] if int(np.count_nonzero(band)) >= 10 else above
     xy_pts = band_pts[:, :2]
-    xy_mean = xy_pts.mean(axis=0)
-    centered = xy_pts - xy_mean
+
+    top_mask = h_above >= h_max * 0.70
+    top_xy = above[top_mask, :2] if int(np.count_nonzero(top_mask)) >= 15 else xy_pts
+    xy_center = 0.5 * (np.percentile(top_xy, 5.0, axis=0) + np.percentile(top_xy, 95.0, axis=0))
+
+    centered = xy_pts - xy_center
     _, _, vh = np.linalg.svd(centered, full_matrices=False)
     minor_axis = vh[-1]
     yaw_pca = float(math.atan2(minor_axis[1], minor_axis[0]))
 
-    floor_z = float((-offset - normal[0] * xy_mean[0] - normal[1] * xy_mean[1]) / max(normal[2], 1e-6))
+    floor_z = float((-offset - normal[0] * xy_center[0] - normal[1] * xy_center[1]) / max(normal[2], 1e-6))
     pad_bottom = floor_z + float(np.clip(h_max * 0.45, 0.008, max(0.008, h_max - 0.016)))
     max_rg2_w = 0.088
 
-    candidate_yaws = [
-        yaw_pca,
-        yaw_pca + math.pi / 2.0,
-        yaw_pca + math.pi / 4.0,
-        yaw_pca - math.pi / 4.0,
-        0.0,
-        math.pi / 2.0,
-    ]
+    if view_dir_xy is not None:
+        v = np.asarray(view_dir_xy, float)[:2]
+        v_norm = float(np.linalg.norm(v))
+        if v_norm > 1e-6:
+            v = v / v_norm
+            perp_yaw = float(math.atan2(v[0], -v[1]))  # perpendicular to camera view ray: both edges visible
+            candidate_yaws = [
+                perp_yaw,
+                perp_yaw + math.pi / 4.0,
+                perp_yaw - math.pi / 4.0,
+                math.pi / 2.0,
+                yaw_pca,
+                0.0,
+            ]
+        else:
+            candidate_yaws = [yaw_pca, yaw_pca + math.pi / 2.0, math.pi / 2.0, 0.0]
+    else:
+        candidate_yaws = [
+            yaw_pca,
+            yaw_pca + math.pi / 2.0,
+            yaw_pca + math.pi / 4.0,
+            yaw_pca - math.pi / 4.0,
+            math.pi / 2.0,
+            0.0,
+        ]
     seeds = ([np.asarray(q_seed, float)] if q_seed is not None else []) + list(robot.HOME_SEEDS_DEG)
     best = None
-    for yaw in candidate_yaws:
+    for idx, yaw in enumerate(candidate_yaws):
         axis_a = np.array([math.cos(yaw), math.sin(yaw)], float)
         axis_b = np.array([-math.sin(yaw), math.cos(yaw)], float)
-        sa = centered @ axis_a
-        sb = centered @ axis_b
-        a_lo, a_hi = np.percentile(sa, [3.0, 97.0])
+        sa = (xy_pts - xy_center) @ axis_a
+        sb = (top_xy - xy_center) @ axis_b
+        a_lo, a_hi = np.percentile(sa, [4.0, 96.0])
         b_lo, b_hi = np.percentile(sb, [5.0, 95.0])
         width = float(a_hi - a_lo)
         if width > max_rg2_w:
@@ -381,7 +405,7 @@ def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_wor
         open_width = min(0.104, width + 2.0 * grasp.APERTURE_MARGIN_M)
         a_mid = 0.5 * (a_lo + a_hi)
         b_mid = 0.5 * (b_lo + b_hi)
-        grasp_xy = xy_mean + axis_a * a_mid + axis_b * b_mid
+        grasp_xy = xy_center + axis_a * a_mid + axis_b * b_mid
         T_flange = grasp.flange_for_grasp(grasp_xy, yaw, pad_bottom, width)
         T_pre = T_flange.copy()
         T_pre[2, 3] += grasp.APPROACH_HEIGHT_M
@@ -430,6 +454,9 @@ def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_wor
             pad_patches=np.array(patches),
             fallback=True,
         )
+        if view_dir_xy is not None:
+            # In single-view mode, take the first feasible axis perpendicular to the camera ray so width is true.
+            return cand_plan
         if best is None or width < best.grip_width_m:
             best = cand_plan
     return best
@@ -1290,12 +1317,19 @@ class Bench:
         self.home = origin.target
         image, _, _, self.floor, self.floor_band_m, candidate = self.observe(show_candidate=True)
         self.candidate = candidate
-        self.center = self.focus_point(candidate)
-        self.object_box = self.measured_box(candidate.points_base)
+        normal, offset = self.floor
+        center_xy = candidate.centroid[:2]
+        floor_z = -(normal[:2] @ center_xy + offset) / normal[2]
+        self.center = np.array([*center_xy, floor_z + candidate.height_m / 2.])
+        lo, hi = candidate.points_base.min(0), candidate.points_base.max(0)
+        self.object_box = (lo + hi) / 2, hi - lo
         self.last_cloud = np.asarray(candidate.points_base, float).copy()
         self.last_classification = "미확인 물체 (단컷 스캔)"
+        cam_xy = np.asarray(self.home[:2], float) / 1000.0
+        view_dir_xy = self.center[:2] - cam_xy
         plan = plan_fallback_top_grasp(
             self.last_cloud, self.floor, origin.joints, self.geometry, self.world, self.sim_mount,
+            view_dir_xy=view_dir_xy,
         )
         if plan is None:
             raise RuntimeError("현재 트레이 물체에서 안전한 탑다운 파지 자세를 찾지 못했습니다.")

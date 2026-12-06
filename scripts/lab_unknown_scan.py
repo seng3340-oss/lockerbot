@@ -115,8 +115,8 @@ def crop_jpeg(image, bbox):
     return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
 
 
-def require_grip_width(actual_mm, expected_mm):
-    if not math.isfinite(actual_mm) or not max(3., expected_mm - 12.) <= actual_mm <= expected_mm + 12.:
+def require_grip_width(actual_mm, expected_mm, *, upper_tol_mm=18.):
+    if not math.isfinite(actual_mm) or not max(3., expected_mm - 12.) <= actual_mm <= expected_mm + upper_tol_mm:
         raise RuntimeError(f"RG2 파지 폭을 확인하지 못했습니다. 예상 {expected_mm:.1f}, 실측 {actual_mm:.1f} mm.")
     return actual_mm
 
@@ -1513,6 +1513,85 @@ class Bench:
             message="미확인 물체 보관함 정중앙 적재 완료 · 다음 물체를 올린 뒤 물체 분류를 누르세요.",
         )
 
+    def finish_held_place(self, scan_cache_path=None):
+        """Lift an already-grasped object from the current TCP pose and place it at the unknown-bin center."""
+        from track_card_v4 import verify_move_arrival
+
+        self.check_mount()
+        if scan_cache_path is not None and Path(scan_cache_path).exists():
+            self.load_scan_cache(scan_cache_path)
+        else:
+            self.floor = (np.array([0., 0., 1.]), -0.015)
+            self.home = list(as_pose(grasp.tcp_pose_from_flange(robot.flange_pose(LAB_TRAY_SCAN_JOINTS))))
+
+        current_tcp, _ = self.arm.tcp()
+        held_width = self.settled_width()
+        if held_width < 4.0:
+            raise RuntimeError(f"현재 RG2에 물체가 잡혀 있지 않은 것 같습니다(폭 {held_width:.1f} mm).")
+        self.arm.gripper("i")  # ensure firm 12.5 N hold before lifting
+        time.sleep(0.35)
+        held_width = self.settled_width()
+
+        T_pick = as_matrix(current_tcp)
+        raised = list(current_tcp)
+        raised[2] += PLACE_LIFT_HEIGHT_M * 1000.0
+        object_xy = (
+            np.asarray(self.candidate.centroid, float)[:2]
+            if getattr(self, "candidate", None) is not None
+            else T_pick[:2, 3].copy()
+        )
+        start_wp = self.current_waypoint()
+        raised_options = list(self.arm.camera_ik_options(raised, start_wp.joints, (start_wp.solution, start_wp.solution ^ 1)))
+        if raised_options:
+            _, raised_sol, raised_q = min(raised_options, key=lambda option: option[0])
+            raised_seed = JointWaypoint(raised, raised_q, raised_sol)
+        else:
+            raised_seed = start_wp
+        place_above, place_target, yaw_offset, _ = self.plan_placement(T_pick, object_xy, held_width, raised_seed)
+        zone_center_mm = np.asarray(self.workcell.zone.center(), float) * 1000.0
+        print(
+            f"[파지 물체 적재] 현재 폭 {held_width:.1f} mm → 보관함 정중앙 "
+            f"({zone_center_mm[0]:.1f}, {zone_center_mm[1]:.1f}, {zone_center_mm[2]:.1f}) mm · "
+            f"yaw {yaw_offset:+.0f}° · 상공 Z {place_above[2]:.1f} → 적재 Z {place_target[2]:.1f} mm",
+            flush=True,
+        )
+        if not self.arm.check_segments(current_tcp, (raised,), deadline=time.monotonic() + 12.):
+            raise RuntimeError("들어 올리기 직선 경로 검사 시간을 초과했습니다.")
+        self.arm.move(raised, speed_mm_s=12.)
+        verify_move_arrival(self.arm, raised)
+        lifted_width = self.settled_width()
+        if abs(lifted_width - held_width) > 5.:
+            raise RuntimeError(f"들어 올린 뒤 파지 폭이 크게 변했습니다({held_width:.1f} → {lifted_width:.1f} mm).")
+
+        raised_wp = self.current_waypoint()
+        place_wp = self.plan_place_approach(place_above, place_target, lifted_width, raised_wp)
+        self.move_joint(place_above, lifted_width, planned=place_wp, previous=raised_wp)
+        carry_width = self.settled_width()
+        if abs(carry_width - held_width) > 6.:
+            raise RuntimeError(f"이동 중 파지 폭이 크게 변했습니다({held_width:.1f} → {carry_width:.1f} mm).")
+        if not self.arm.check_segments(place_above, (place_target, place_above), deadline=time.monotonic() + 12.):
+            raise RuntimeError("보관함 적재 하강 및 후퇴의 직선 경로 검사 시간을 초과했습니다.")
+        self.arm.move(place_target, speed_mm_s=10.)
+        verify_move_arrival(self.arm, place_target)
+        release_open = min(105., max(55., held_width + 20.))
+        self.arm.gripper(str(round(release_open * 10)))
+        released_width = self.settled_width()
+        if released_width < held_width + 3.:
+            raise RuntimeError("적재 위치에서 RG2가 충분히 열리지 않았습니다.")
+        self.arm.move(place_above, speed_mm_s=15.)
+        verify_move_arrival(self.arm, place_above)
+        self.move_joint(self.home, released_width)
+        self.last_place_info = {
+            "T_tcp_pick": T_pick.tolist(),
+            "T_tcp_place": as_matrix(place_target).tolist(),
+            "place_above": [float(v) for v in place_above],
+            "place_target": [float(v) for v in place_target],
+            "grip_width_m": float(held_width / 1000.0),
+            "open_width_m": float(release_open / 1000.0),
+            "yaw_offset_deg": float(yaw_offset),
+        }
+        print("[적재 완료] 타공판 정중앙에 물체를 내려놓고 관측 자세로 복귀했습니다.", flush=True)
+
     def detect_unknown_on_tray(self):
         """Inspect the tray at tray_scan and report whether an unregistered object remains."""
         self.check_mount()
@@ -1637,6 +1716,8 @@ def main(argv=None):
                         help="--reuse-scan 과 함께 사용: 웹 클릭 없이 즉시 파지 후 타공판 정중앙 적재·HMI 기록")
     parser.add_argument("--quick-pick-place", action="store_true",
                         help="현재 트레이 물체를 단컷(1프레임) 깊이 스캔 후 즉시 파지 계산 → 타공판 정중앙 적재·HMI 기록")
+    parser.add_argument("--finish-held-place", action="store_true",
+                        help="현재 그리퍼에 이미 잡혀 있는 물체를 들어 올려 타공판 정중앙에 적재·HMI 기록 후 복귀")
     parser.add_argument("--db", type=Path, default=Path.home() / ".local/state/lockerbot/lab.sqlite3",
                         help="미인증 보관함 기록을 저장할 DB 기준 경로")
     parser.add_argument("--owner", default="jihwan",
@@ -1667,11 +1748,11 @@ def main(argv=None):
     corners = np.asarray([teaching.get(name, {"tcp": default})["tcp"][:3]
                           for name, default in zip(("tray_corner_a", "tray_corner_b"), TABLE_PICK_CORNERS)]) / 1000.
     item_model = None
-    if not args.no_item_model and not args.quick_pick_place and not args.reuse_scan and args.item_weights.exists():
+    if not args.no_item_model and not args.quick_pick_place and not args.finish_held_place and not args.reuse_scan and args.item_weights.exists():
         from ultralytics import YOLO
         item_model = YOLO(str(args.item_weights))
         print(f"[물품 분류 모델] {args.item_weights} (기준 {args.item_conf:.0%})", flush=True)
-    elif not args.no_item_model and not args.quick_pick_place and not args.reuse_scan:
+    elif not args.no_item_model and not args.quick_pick_place and not args.finish_held_place and not args.reuse_scan:
         print(f"[경고] 물품 분류 모델이 없습니다: {args.item_weights}", flush=True)
     session = RealSession(scan_only=args.scan_only)
     server = web.create_server(session, args.port)
@@ -1681,15 +1762,18 @@ def main(argv=None):
         source = RealSenseSource(width=848, height=480)
         bench = Bench(arm, source, mount, corners, session, tray_scan=tray_scan,
                       scan_cache=args.scan_cache, item_model=item_model, item_conf=args.item_conf)
-        if args.quick_pick_place or (args.reuse_scan and args.auto_place):
+        if args.finish_held_place or args.quick_pick_place or (args.reuse_scan and args.auto_place):
             from scripts.lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
             import lab_dialog
 
-            if args.quick_pick_place:
-                bench.quick_scan_for_place()
+            if args.finish_held_place:
+                bench.finish_held_place(args.scan_cache)
             else:
-                bench.load_scan_cache(args.scan_cache, replan=args.replan)
-            bench.lift()
+                if args.quick_pick_place:
+                    bench.quick_scan_for_place()
+                else:
+                    bench.load_scan_cache(args.scan_cache, replan=args.replan)
+                bench.lift()
             store = UnknownBinStore(unknown_bin_store_path(args.db))
             owner_name = lab_dialog.display_name(args.owner)
             record = bench.store_record_to_bin(

@@ -46,12 +46,9 @@ DRAWERS = {
     ),
 }
 WRIST_MARGIN_DEG = 8.  # v5와 같은 손목 여유
-CARD_FOLLOW_STAGE_MM = 80.  # 카드 따라가기 중 손목을 고정해 넓은 면을 계속 보고, 접근점 80 mm 앞에서 MoveJ로 손목 회전 후 진입
+CARD_FOLLOW_STAGE_MM = 100.  # 카드 따라가기에서 손목 특이점 때문에 경로가 거부되면 카드 앞 이만큼 물러난 점까지만 따라간다
 MAX_CARD_APPROACH_TURN_DEG = 140.  # 카드 접근 MoveJ에서 허용하는 최대 관절 회전
-CARD_APPROACH_ROTATE_SPEED_DEG_S = 35.  # 진입 전 손목 회전·정렬 MoveJ 속도(블라인드 구간 단축)
-CARD_APPROACH_ROTATE_ACCEL_DEG_S2 = 35.
-CARD_FINAL_JOINT_SPEED_DEG_S = 20.  # 카드 진입·인출 관절 이동 속도(기존 12 -> 20°/s)
-CARD_FINAL_JOINT_ACCEL_DEG_S2 = 40.
+CARD_FINAL_JOINT_SPEED_DEG_S = 12.  # 카드 진입·인출 관절 이동 속도
 # 서랍 중앙(교시점) 기준 칸 위치(BASE mm). X는 서랍이 열리는 방향, Y는 서랍 폭 방향. 물품 수에 따라 겹치지 않게 나눈다.
 DRAWER_SLOT_OFFSETS = {
     1: ((0., 0.),),
@@ -154,8 +151,6 @@ class CardRetry(RuntimeError):
 CARD_RETRY_MAX = 3  # 카드를 다시 보여 달라고 하는 최대 횟수
 CARD_RETRY_TEXT = {
     "NEAR_SINGULAR": "로봇 손목이 꺾이기 어려운 자세라 잠깐 돌아왔어요. 카드를 조금 다른 위치에 다시 보여 주세요.",
-    "JOINT_LIMIT": "로봇 관절 한계에 가까워 잠깐 돌아왔어요. 카드를 조금 더 가까운 위치에 다시 보여 주세요.",
-    "OUT_OF_RANGE": "카드가 로봇이 닿기 어려운 위치로 멀어져 잠깐 돌아왔어요. 카드를 다시 보여 주세요.",
 }
 CARD_RETRY_DEFAULT_TEXT = "카드를 놓쳤어요. 카드를 다시 보여 주세요."
 
@@ -1202,7 +1197,7 @@ class LabMotion:
         turn = float(np.max(np.abs(target - joints)))
         print(f"[MoveJ] {label}. 최대 관절 회전 {turn:.1f}°", flush=True)
         tracker.request("view_movej", timeout=max(15., turn / CARD_FINAL_JOINT_SPEED_DEG_S + 10.),
-                        pos=target.tolist(), vel=CARD_FINAL_JOINT_SPEED_DEG_S, acc=CARD_FINAL_JOINT_ACCEL_DEG_S2,
+                        pos=target.tolist(), vel=CARD_FINAL_JOINT_SPEED_DEG_S, acc=30.,
                         time=0., radius=0., mode=0, blend_type=0, sync_type=0)
         verify_move_arrival(tracker, pose)
 
@@ -1359,11 +1354,7 @@ class LabMotion:
             retreat = [*(float(v) for v in (retreat[:3] + axis * self.card_reach_mm)), *retreat[3:]]
             print(f"[집기] 손끝을 카드 쪽으로 {self.card_reach_mm:g} mm 더 깊이 넣습니다.", flush=True)
         self.robot.gripper(str(RG2_IDLE_OPENING))
-        tracker.move_camera_view(
-            start, approach,
-            speed_deg_s=CARD_APPROACH_ROTATE_SPEED_DEG_S,
-            accel_deg_s2=CARD_APPROACH_ROTATE_ACCEL_DEG_S2,
-        )
+        tracker.move_camera_view(start, approach)
         try:
             checked = tracker.check_segments(approach, (grasp, retreat, approach),
                                              deadline=time.monotonic() + 8., wrist_margin_deg=WRIST_MARGIN_DEG)
@@ -1409,9 +1400,6 @@ class LabMotion:
         try:
             preflight(params)
         except PathRejected as error:
-            if params.stage_mm > 0:
-                print(f"[카드 따라가기] 경로 거부({error}). 예전 방식으로 갑니다.", flush=True)
-                return None
             print(f"[카드 따라가기] 손목까지 돌리는 경로 거부({error}). 손목은 고정하고 앞까지만 따라갑니다.", flush=True)
             params = replace(params, stage_mm=CARD_FOLLOW_STAGE_MM)
             try:

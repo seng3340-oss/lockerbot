@@ -148,21 +148,19 @@ class HandoverRobot(GraspRobotV4):
             cost = (float(np.max(changes)), float(np.linalg.norm(changes)))
             yield cost, solution, angles
 
-    def move_camera_view(self, start, destination, *, speed_deg_s=None, accel_deg_s2=None):
+    def move_camera_view(self, start, destination):
         _, solution = self.require_path_start(start)
         current = view_joint_angles(self.request("joints").pos)
         self.validate_view_target(current, start)
         self.view_joints.setdefault(tuple(start), current.tolist())
         target = self.camera_target_joints(destination, current, solution)
         biggest_turn = float(np.max(np.abs(target - current)))
-        vel = VIEW_JOINT_SPEED_DEG_S if speed_deg_s is None else float(speed_deg_s)
-        acc = VIEW_JOINT_ACCEL_DEG_S2 if accel_deg_s2 is None else float(accel_deg_s2)
 
-        print(f"[MoveJ] 카메라 자세 이동. 최대 관절 회전 {biggest_turn:.1f}° (속도 {vel:g}°/s).", flush=True)
+        print(f"[MoveJ] 카메라 자세 이동. 최대 관절 회전 {biggest_turn:.1f}°.", flush=True)
         try:
             self.request(
-                "view_movej", timeout=max(15.0, biggest_turn / vel + 10.0),
-                pos=target.tolist(), vel=vel, acc=acc,
+                "view_movej", timeout=max(15.0, biggest_turn / VIEW_JOINT_SPEED_DEG_S + 10.0),
+                pos=target.tolist(), vel=VIEW_JOINT_SPEED_DEG_S, acc=VIEW_JOINT_ACCEL_DEG_S2,
                 time=0.0, radius=0.0, mode=0, blend_type=0, sync_type=0,
             )
             verify_move_arrival(self, destination)

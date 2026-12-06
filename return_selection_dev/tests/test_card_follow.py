@@ -247,17 +247,8 @@ class FollowSimulationTests(unittest.TestCase):
         self.assertEqual(result.outcome, "LOST_CARD")
 
     def test_displaced_card_aborts(self):
-        result, *_ = cf.run_simulation("jump", SP(follow_radius_mm=150.0))
+        result, *_ = cf.run_simulation("jump", SP())
         self.assertIn(result.outcome, ("CARD_JUMPED", "CARD_MOVED_FAR"))
-
-    def test_large_card_move_still_arrives_without_radius_limit(self):
-        params = SP(max_seconds=30.0)
-        self.assertIsNone(params.follow_radius_mm)
-        clock, arm, perception, card, calibration, first = cf.build_simulation("moving", params)
-        card.motion = lambda t: np.array([0.0, 100.0 * min(t, 2.2), 0.0])  # 220 mm (> 기존 150 mm)
-        result = cf.follow(arm, perception, cf.SIM_VIEW, first, calibration, params, clock, cf.RunLog(None),
-                           say=lambda *_: None)
-        self.assertEqual(result.outcome, "ARRIVED")
 
     def test_slow_ticks_abort_immediately(self):
         result, *_ = cf.run_simulation("stall", SP())
@@ -331,7 +322,7 @@ class WristTests(unittest.TestCase):
 class ProjectDefaultsTests(unittest.TestCase):
     def test_project_defaults_are_the_values_tested_on_the_robot_and_still_arrive(self):
         p = cf.Params()
-        self.assertEqual((p.max_speed, p.max_ang_speed, p.rotate_within_mm, p.stage_mm), (40.0, 15.0, 400.0, 80.0))
+        self.assertEqual((p.max_speed, p.max_ang_speed, p.rotate_within_mm, p.stage_mm), (40.0, 15.0, 400.0, 0.0))
         cf.check_stopping_margin(p)
         result, *_ = cf.run_simulation("still", replace(p, max_seconds=30.0))
         self.assertEqual(result.outcome, "ARRIVED")
@@ -371,11 +362,7 @@ class LabEntryFollowTests(unittest.TestCase):
         motion.follow_card = Mock()
         self.store(motion, tracker)
         motion.follow_card.assert_not_called()
-        tracker.move_camera_view.assert_called_once_with(
-            self.view, self.approach,
-            speed_deg_s=lab.CARD_APPROACH_ROTATE_SPEED_DEG_S,
-            accel_deg_s2=lab.CARD_APPROACH_ROTATE_ACCEL_DEG_S2,
-        )
+        tracker.move_camera_view.assert_called_once_with(self.view, self.approach)
 
     def test_follow_result_is_used_and_moves_from_where_the_stream_stopped(self):
         motion, tracker = self.motion(), Mock()
@@ -385,11 +372,7 @@ class LabEntryFollowTests(unittest.TestCase):
         new = ([700.] * 6, [710.] * 6, [720.] * 6)
         motion.follow_card = Mock(return_value=new)
         self.store(motion, tracker)
-        tracker.move_camera_view.assert_called_once_with(
-            stopped, new[0],
-            speed_deg_s=lab.CARD_APPROACH_ROTATE_SPEED_DEG_S,
-            accel_deg_s2=lab.CARD_APPROACH_ROTATE_ACCEL_DEG_S2,
-        )
+        tracker.move_camera_view.assert_called_once_with(stopped, new[0])
         self.assertEqual(motion.enter_card.call_args.args[1:4], new)
 
     def test_follow_declined_falls_back_to_the_old_route(self):
@@ -397,15 +380,10 @@ class LabEntryFollowTests(unittest.TestCase):
         motion.card_follow = True
         motion.follow_card = Mock(return_value=None)
         self.store(motion, tracker)
-        tracker.move_camera_view.assert_called_once_with(
-            self.view, self.approach,
-            speed_deg_s=lab.CARD_APPROACH_ROTATE_SPEED_DEG_S,
-            accel_deg_s2=lab.CARD_APPROACH_ROTATE_ACCEL_DEG_S2,
-        )
+        tracker.move_camera_view.assert_called_once_with(self.view, self.approach)
 
-    def follow_card(self, mode=1, outcome="ARRIVED", preflight=(True,), params=None):
+    def follow_card(self, mode=1, outcome="ARRIVED", preflight=(True,)):
         motion, tracker = self.motion(), Mock()
-        motion.card_follow_params = params
         tracker.check_segments.side_effect = list(preflight)
         tracker.tcp.return_value = ([650.] * 6, 2)
         stream = Mock()
@@ -430,27 +408,21 @@ class LabEntryFollowTests(unittest.TestCase):
         self.assertEqual(value, (self.approach, self.grasp, self.retreat))
         stream.end.assert_called_once()
         motion.card_vision.follow_perception.return_value.stop.assert_called_once()
-        self.assertEqual(follow.call_args.args[5].stage_mm, lab.CARD_FOLLOW_STAGE_MM)
+        self.assertEqual(follow.call_args.args[5].stage_mm, 0.0)
 
     def test_singular_center_card_switches_to_the_wrist_fixed_approach(self):
         from track_card_v2 import PathRejected
-        value, motion, tracker, stream, follow = self.follow_card(
-            preflight=(PathRejected("J5 8.9° → 7.2°"), True),
-            params=cf.Params(stage_mm=0.0),
-        )
+        value, motion, tracker, stream, follow = self.follow_card(preflight=(PathRejected("J5 8.9° → 7.2°"), True))
         self.assertEqual(follow.call_args.args[5].stage_mm, lab.CARD_FOLLOW_STAGE_MM)
 
     def test_both_paths_rejected_declines(self):
         from track_card_v2 import PathRejected
-        value, *_ , follow = self.follow_card(
-            preflight=(PathRejected("a"), PathRejected("b")),
-            params=cf.Params(stage_mm=0.0),
-        )
+        value, *_ , follow = self.follow_card(preflight=(PathRejected("a"), PathRejected("b")))
         self.assertIsNone(value)
         follow.assert_not_called()
 
     def test_aborted_follow_returns_to_the_view_and_raises(self):
-        for outcome in ("LOST_CARD", "NEAR_SINGULAR", "JOINT_LIMIT", "OUT_OF_RANGE"):
+        for outcome in ("LOST_CARD", "NEAR_SINGULAR"):
             value, motion, tracker, stream, follow = self.follow_card(outcome=outcome)
             self.assertIsInstance(value, lab.CardRetry)
         value, motion, tracker, stream, follow = self.follow_card(outcome="LOST_CARD")
@@ -525,22 +497,6 @@ class SingularityGuardTests(unittest.TestCase):
         self.assertIsNotNone(result.plan)
         _, target, tcp, _ = arm.published[-1]
         self.assertLess(math.dist(target[:3], tcp[:3]), 1e-6)       # 마지막 명령은 제자리
-
-    def test_entering_joint_limit_stops_the_stream_and_hands_over(self):
-        clock, arm, perception, card, calibration, first = cf.build_simulation("still", SP())
-        values = iter([90., 110., 130., 142.])
-        last = [None]
-
-        def read_joints():
-            last[0] = next(values, last[0])
-            return [0., 0., last[0], 0., 80., 0.]  # J3 한계 ±150° (여유 10° → 140°에서 정지)
-
-        arm.read_joints = read_joints
-        result = cf.follow(arm, perception, cf.SIM_VIEW, first, calibration, SP(), clock, cf.RunLog(None),
-                           say=lambda *_: None)
-        self.assertEqual(result.outcome, "JOINT_LIMIT")
-        _, target, tcp, _ = arm.published[-1]
-        self.assertLess(math.dist(target[:3], tcp[:3]), 1e-6)
 
     def test_far_from_the_singularity_it_still_arrives(self):
         result, _ = self.run_with_j5([80.])

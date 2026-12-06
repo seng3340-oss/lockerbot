@@ -12,7 +12,7 @@ fi
 
 for arg in "$@"; do
     case "$arg" in
-        --execute|--teach|--teach=*|--teach-floor|--teach-unknown-bin|--unknown-scan|--hand-teleop-test|--demo-push-store|--demo-pull-retrieve|--drawer-cycle|--drawer-cycle=*|--review-drawer-views)
+        --execute|--teach|--teach=*|--teach-floor|--teach-unknown-bin|--unknown-scan|--hand-teleop-test|--demo-push-store|--demo-pull-retrieve|--demo-card-follow|--drawer-cycle|--drawer-cycle=*|--review-drawer-views)
             [[ -f /opt/ros/jazzy/setup.bash ]] || { echo "오류: ROS 2 Jazzy(/opt/ros/jazzy)가 필요합니다. bash scripts/lockerbot.sh setup 안내를 따르세요." >&2; exit 1; }
             [[ -f "$dsr/install/local_setup.bash" ]] || { echo "오류: 로봇 메시지 빌드($dsr/install)가 없습니다. 먼저 실행하세요: bash scripts/lockerbot.sh setup" >&2; exit 1; }
             source /opt/ros/jazzy/setup.bash
@@ -64,5 +64,10 @@ if [[ "${1:-}" == --demo-pull-retrieve ]]; then
     shift
     cd "$root"
     exec "$python" -u -m scripts.lab_drawer_demo pull-retrieve "$@"
+fi
+if [[ "${1:-}" == --demo-card-follow ]]; then
+    shift
+    cd "$root"
+    exec "$python" -u -m scripts.lab_drawer_demo card-follow "$@"
 fi
 exec "$python" -u "$root/scripts/lab_entry.py" "$@"

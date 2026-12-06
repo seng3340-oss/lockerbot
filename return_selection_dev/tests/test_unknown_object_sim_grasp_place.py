@@ -71,6 +71,20 @@ class GraspPlanTests(unittest.TestCase):
         self.assertIsNone(grasp.plan_grasp(self.scanner, pts, nrm, stats))
         self.assertIn("WIDTH_OUT_OF_APERTURE", stats["rejections"])
 
+    def test_tall_noisy_cylinder_finds_upper_collision_free_grasp(self):
+        rng = np.random.default_rng(0)
+        theta = rng.uniform(0.0, 2.0 * np.pi, 1800)
+        floor_z = self.scanner.workcell.tray_top_z
+        z = floor_z + rng.uniform(0.005, 0.095, 1800)
+        radius = 0.017 + rng.normal(0.0, 0.0025, len(theta))
+        pts = np.column_stack((0.37 + radius * np.cos(theta), radius * np.sin(theta), z))
+        nrm = np.column_stack((np.cos(theta), np.sin(theta), np.zeros_like(theta)))
+        stats = {}
+        result = grasp.plan_grasp(self.scanner, pts, nrm, stats)
+        self.assertIsNotNone(result, stats)
+        self.assertGreaterEqual(result.pad_bottom_z - floor_z, 0.040)
+        self.assertTrue(0.028 <= result.grip_width_m <= 0.044)
+
 
 class ZoneGateTests(unittest.TestCase):
     def test_zone_is_on_the_support_and_clear_of_the_drawer_operations(self):

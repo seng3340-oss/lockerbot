@@ -326,6 +326,115 @@ def compute_unknown_bin_camera_view(arm, calibration, workcell=None, *,
     raise RuntimeError("미인증 물체 보관함 상공의 수직 RGB 카메라 관측 자세를 찾지 못했습니다.")
 
 
+def plan_fallback_top_grasp(cloud_pts, floor, q_seed, geometry_obj, workcell_world, sim_mount):
+    """PCA narrow-axis top-down RG2 grasp fallback when strict pad-normal matching finds no candidate."""
+    pts = np.asarray(cloud_pts, float)
+    if len(pts) < 10:
+        return None
+    normal, offset = floor
+    normal = np.asarray(normal, float)
+    if normal[2] < 0:
+        normal, offset = -normal, -offset
+    heights = pts @ normal + float(offset)
+    above = pts[heights >= 0.005]
+    h_above = heights[heights >= 0.005]
+    if len(above) < 10:
+        return None
+
+    h_max = float(np.percentile(h_above, 98))
+    if h_max < 0.012:
+        return None
+    band = (h_above >= min(h_max * 0.20, 0.010)) & (h_above <= max(h_max * 0.90, 0.020))
+    band_pts = above[band] if int(np.count_nonzero(band)) >= 8 else above
+    xy_pts = band_pts[:, :2]
+    xy_mean = xy_pts.mean(axis=0)
+    centered = xy_pts - xy_mean
+    _, _, vh = np.linalg.svd(centered, full_matrices=False)
+    minor_axis = vh[-1]
+    yaw_pca = float(math.atan2(minor_axis[1], minor_axis[0]))
+
+    floor_z = float((-offset - normal[0] * xy_mean[0] - normal[1] * xy_mean[1]) / max(normal[2], 1e-6))
+    pad_bottom = floor_z + float(np.clip(h_max * 0.45, 0.008, max(0.008, h_max - 0.016)))
+    max_rg2_w = 0.088
+
+    candidate_yaws = [
+        yaw_pca,
+        yaw_pca + math.pi / 2.0,
+        yaw_pca + math.pi / 4.0,
+        yaw_pca - math.pi / 4.0,
+        0.0,
+        math.pi / 2.0,
+    ]
+    seeds = ([np.asarray(q_seed, float)] if q_seed is not None else []) + list(robot.HOME_SEEDS_DEG)
+    best = None
+    for yaw in candidate_yaws:
+        axis_a = np.array([math.cos(yaw), math.sin(yaw)], float)
+        axis_b = np.array([-math.sin(yaw), math.cos(yaw)], float)
+        sa = centered @ axis_a
+        sb = centered @ axis_b
+        a_lo, a_hi = np.percentile(sa, [3.0, 97.0])
+        b_lo, b_hi = np.percentile(sb, [5.0, 95.0])
+        width = float(a_hi - a_lo)
+        if width > max_rg2_w:
+            continue
+        width = max(0.014, width)
+        open_width = min(0.104, width + 2.0 * grasp.APERTURE_MARGIN_M)
+        a_mid = 0.5 * (a_lo + a_hi)
+        b_mid = 0.5 * (b_lo + b_hi)
+        grasp_xy = xy_mean + axis_a * a_mid + axis_b * b_mid
+        T_flange = grasp.flange_for_grasp(grasp_xy, yaw, pad_bottom, width)
+        T_pre = T_flange.copy()
+        T_pre[2, 3] += grasp.APPROACH_HEIGHT_M
+
+        sol_grasp = robot.solve_ik(T_flange, seeds)
+        if sol_grasp is None or abs(sol_grasp[0][4]) > LAB_CONTROLLER_J5_MAX_DEG:
+            continue
+        sol_pre = robot.solve_ik(T_pre, [sol_grasp[0], *seeds])
+        if sol_pre is None or abs(sol_pre[0][4]) > LAB_CONTROLLER_J5_MAX_DEG:
+            continue
+        if workcell_world is not None and geometry_obj is not None and sim_mount is not None:
+            clr_g, _ = collision.configuration_clearance(workcell_world, geometry_obj, sol_grasp[0], open_width, sim_mount)
+            clr_p, _ = collision.configuration_clearance(workcell_world, geometry_obj, sol_pre[0], open_width, sim_mount)
+            if min(clr_g, clr_p) < 0.004:
+                continue
+            self_ok, _, _ = collision.self_collision_free(
+                geometry_obj, sol_pre[0], sol_grasp[0], open_width, sim_mount, margin_m=0.020,
+            )
+            if not self_ok:
+                continue
+
+        T_tcp = grasp.tcp_pose_from_flange(T_flange)
+        z_mid = pad_bottom + grasp.PAD_HEIGHT_M * 0.5
+        a3 = np.array([axis_a[0], axis_a[1], 0.0], float)
+        b3 = np.array([axis_b[0], axis_b[1], 0.0], float)
+        centre_3d = np.array([grasp_xy[0], grasp_xy[1], z_mid], float)
+        left = centre_3d - a3 * (width * 0.5)
+        right = centre_3d + a3 * (width * 0.5)
+        patches = []
+        for contact in (left, right):
+            hpw = grasp.PAD_WIDTH_M * 0.5
+            hph = grasp.PAD_HEIGHT_M * 0.5
+            patches.append(np.array([
+                contact - b3 * hpw + np.array([0., 0., -hph]),
+                contact + b3 * hpw + np.array([0., 0., -hph]),
+                contact + b3 * hpw + np.array([0., 0., +hph]),
+                contact - b3 * hpw + np.array([0., 0., +hph]),
+            ]))
+        cand_plan = SimpleNamespace(
+            T_flange=T_flange,
+            T_tcp=T_tcp,
+            yaw_deg=math.degrees(yaw),
+            grip_width_m=width,
+            open_width_m=open_width,
+            contact_centers=np.array([left, right]),
+            pad_patches=np.array(patches),
+            fallback=True,
+        )
+        if best is None or width < best.grip_width_m:
+            best = cand_plan
+    return best
+
+
 def compute_place_poses(pick_T_tcp, object_xy, floor_plane, zone, *,
                         release_gap_m=PLACE_RELEASE_GAP_M,
                         approach_height_m=PLACE_APPROACH_HEIGHT_M,
@@ -1035,7 +1144,7 @@ class Bench:
             plan, result = None, None
         else:
             plan, result = self.prepare_scan_grasp(cloud, normals, coverage, density, arc_result, origin.joints)
-            if plan is not None and getattr(self, "scan_cache", None) is not None:
+            if getattr(self, "scan_cache", None) is not None:
                 self.save_scan_cache(self.scan_cache, plan, result)
         self.session.update(phase="returning", coverage=coverage, can_lift=False,
                             message=f"{arc_result} · 최초 관측 자세로 복귀합니다.")
@@ -1062,6 +1171,11 @@ class Bench:
                                   cal=SimpleNamespace(T_flange_cam_cal=self.sim_mount))
         stats = {}
         plan = grasp.plan_grasp(context, cloud, normals, stats=stats)
+        used_fallback = False
+        if plan is None:
+            print(f"[파지 후보 없음 · PCA 폴백 시도] {stats}", flush=True)
+            plan = plan_fallback_top_grasp(cloud, self.floor, home_joints, self.geometry, self.world, self.sim_mount)
+            used_fallback = plan is not None
         if plan is None:
             print(f"[파지 후보 없음] {stats}", flush=True)
             return None, dict(status="failed", phase="grasp_planning", can_lift=False,
@@ -1074,7 +1188,7 @@ class Bench:
                              pads=[self.display(np.vstack((patch, patch[:1]))) for patch in plan.pad_patches],
                              approach=self.display(np.array([middle + [0., 0., .03], middle])),
                              grip_width_mm=round(plan.grip_width_m * 1000, 1))
-        label = "복원 기준 미달 · 계산된 파지 축" if not ready else "파지 축 표시"
+        label = "PCA 최소폭 폴백 파지 축" if used_fallback else ("복원 기준 미달 · 계산된 파지 축" if not ready else "파지 축 표시")
         self.session.update(grasp={**grasp_display, "review_only": True}, can_lift=False)
         result = dict(status="complete", phase="grasp_planning", grasp=grasp_display, can_lift=enabled,
                       message=f"{detail} · {label}" + (" · 확인 후 파지·적재" if enabled else ""))
@@ -1083,6 +1197,13 @@ class Bench:
     def save_scan_cache(self, path, plan, result):
         path = Path(path)
         snapshot = {**self.session.snapshot(), **result}
+        plan_payload = None
+        if plan is not None:
+            plan_payload = {
+                "T_tcp": np.asarray(plan.T_tcp, float).tolist(),
+                "grip_width_m": float(plan.grip_width_m),
+                "open_width_m": float(plan.open_width_m),
+            }
         payload = {
             "home": [float(v) for v in self.home],
             "center": np.asarray(self.center, float).tolist(),
@@ -1093,18 +1214,14 @@ class Bench:
             },
             "object_box": [np.asarray(self.object_box[0], float).tolist(),
                            np.asarray(self.object_box[1], float).tolist()],
-            "plan": {
-                "T_tcp": np.asarray(plan.T_tcp, float).tolist(),
-                "grip_width_m": float(plan.grip_width_m),
-                "open_width_m": float(plan.open_width_m),
-            },
+            "plan": plan_payload,
             "state": {k: snapshot.get(k) for k in ("frames", "cloud", "surface", "filled", "crop", "grasp", "coverage", "message")},
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         print(f"[스캔 저장] {path}", flush=True)
 
-    def load_scan_cache(self, path):
+    def load_scan_cache(self, path, *, replan=False):
         path = Path(path)
         if not path.exists():
             raise RuntimeError(f"저장된 스캔 결과가 없습니다: {path}")
@@ -1118,13 +1235,29 @@ class Bench:
         )
         self.object_box = (np.asarray(payload["object_box"][0], float),
                            np.asarray(payload["object_box"][1], float))
-        plan_data = payload["plan"]
-        self.plan = SimpleNamespace(
-            T_tcp=np.asarray(plan_data["T_tcp"], float),
-            grip_width_m=float(plan_data["grip_width_m"]),
-            open_width_m=float(plan_data["open_width_m"]),
-        )
         saved_state = payload.get("state") or {}
+        saved_cloud = saved_state.get("cloud") or []
+        if saved_cloud:
+            self.last_cloud = self.center + np.asarray(saved_cloud, float) / 1000.0
+        self.last_crop = saved_state.get("crop")
+        plan_data = payload.get("plan")
+        if plan_data is not None and not replan:
+            self.plan = SimpleNamespace(
+                T_tcp=np.asarray(plan_data["T_tcp"], float),
+                grip_width_m=float(plan_data["grip_width_m"]),
+                open_width_m=float(plan_data["open_width_m"]),
+            )
+        else:
+            if self.last_cloud is None or len(self.last_cloud) < 10:
+                raise RuntimeError("저장된 스캔에 재계산할 점군이 없습니다.")
+            self.check_mount()
+            origin = self.current_waypoint()
+            recomputed = plan_fallback_top_grasp(
+                self.last_cloud, self.floor, origin.joints, self.geometry, self.world, self.sim_mount,
+            )
+            if recomputed is None:
+                raise RuntimeError("저장된 스캔 점군으로 실행 가능한 파지 계획을 계산하지 못했습니다.")
+            self.plan = recomputed
         enabled = not self.session.scan_only
         grasp_display = saved_state.get("grasp")
         if isinstance(grasp_display, dict):
@@ -1133,7 +1266,7 @@ class Bench:
             status="complete",
             phase="grasp_planning",
             frames=saved_state.get("frames", 0),
-            cloud=saved_state.get("cloud", []),
+            cloud=saved_cloud,
             surface=saved_state.get("surface"),
             filled=saved_state.get("filled"),
             crop=saved_state.get("crop"),
@@ -1144,6 +1277,47 @@ class Bench:
             message="저장된 스캔·파지 결과를 불러왔습니다" + (" · 확인 후 파지·적재" if enabled else ""),
         )
         print(f"[스캔 불러오기] {path} · 재스캔 없이 파지·적재 가능", flush=True)
+
+    def quick_scan_for_place(self):
+        """Capture one live tray depth snapshot, compute a collision-checked top-down grasp, and save scan cache."""
+        self.check_mount()
+        width = self.settled_width()
+        if width > 65.0:
+            self.arm.gripper(str(lab.RG2_IDLE_OPENING))
+            width = self.settled_width()
+        self.move_to_tray_scan(width)
+        origin = self.current_waypoint()
+        self.home = origin.target
+        image, _, _, self.floor, self.floor_band_m, candidate = self.observe(show_candidate=True)
+        self.candidate = candidate
+        self.center = self.focus_point(candidate)
+        self.object_box = self.measured_box(candidate.points_base)
+        self.last_cloud = np.asarray(candidate.points_base, float).copy()
+        self.last_classification = "미확인 물체 (단컷 스캔)"
+        plan = plan_fallback_top_grasp(
+            self.last_cloud, self.floor, origin.joints, self.geometry, self.world, self.sim_mount,
+        )
+        if plan is None:
+            raise RuntimeError("현재 트레이 물체에서 안전한 탑다운 파지 자세를 찾지 못했습니다.")
+        self.plan = plan
+        result = dict(
+            status="complete",
+            phase="grasp_planning",
+            frames=1,
+            cloud=self.display(self.last_cloud),
+            can_lift=True,
+            message=f"단컷 깊이 스캔 완료 · 파지 폭 {plan.grip_width_m * 1000:.1f} mm · 파지·적재 준비",
+        )
+        self.session.update(**result)
+        if getattr(self, "scan_cache", None) is not None:
+            self.save_scan_cache(self.scan_cache, plan, result)
+        print(
+            f"[단컷 파지 계산 완료] 중심 {[round(v * 1000, 1) for v in self.center]} mm · "
+            f"파지 폭 {plan.grip_width_m * 1000:.1f} mm · 벌림 {plan.open_width_m * 1000:.1f} mm · "
+            f"yaw {plan.yaw_deg:.1f}°",
+            flush=True,
+        )
+        return plan
 
     def plan_place_approach(self, place_above, place_target, width_mm, previous):
         """Find a controller-verified MoveJ goal to place_above that also keeps vertical descent clear."""
@@ -1423,6 +1597,18 @@ def main(argv=None):
     parser.add_argument("--scan-only", action="store_true")
     parser.add_argument("--reuse-scan", action="store_true",
                         help="마지막으로 저장된 스캔·파지 결과를 불러와 재스캔 없이 바로 파지·적재 대기")
+    parser.add_argument("--replan", action="store_true",
+                        help="--reuse-scan 시 저장된 점군으로 파지 자세를 다시 계산")
+    parser.add_argument("--auto-place", action="store_true",
+                        help="--reuse-scan 과 함께 사용: 웹 클릭 없이 즉시 파지 후 타공판 정중앙 적재·HMI 기록")
+    parser.add_argument("--quick-pick-place", action="store_true",
+                        help="현재 트레이 물체를 단컷(1프레임) 깊이 스캔 후 즉시 파지 계산 → 타공판 정중앙 적재·HMI 기록")
+    parser.add_argument("--db", type=Path, default=Path.home() / ".local/state/lockerbot/lab.sqlite3",
+                        help="미인증 보관함 기록을 저장할 DB 기준 경로")
+    parser.add_argument("--owner", default="jihwan",
+                        help="미인증 보관함 기록 사용자 ID (jihwan/seungmuk/soeun/hojin)")
+    parser.add_argument("--task", default="CHECK_IN", choices=("CHECK_IN", "RETURN"),
+                        help="미인증 보관함 기록 업무 구분")
     parser.add_argument("--scan-cache", type=Path, default=DEFAULT_SCAN_CACHE)
     parser.add_argument("--item-weights", type=Path, default=lab.ITEM_WEIGHTS,
                         help="등록 물품 분류용 YOLO-seg 모델 경로")
@@ -1447,11 +1633,11 @@ def main(argv=None):
     corners = np.asarray([teaching.get(name, {"tcp": default})["tcp"][:3]
                           for name, default in zip(("tray_corner_a", "tray_corner_b"), TABLE_PICK_CORNERS)]) / 1000.
     item_model = None
-    if not args.no_item_model and args.item_weights.exists():
+    if not args.no_item_model and not args.quick_pick_place and not args.reuse_scan and args.item_weights.exists():
         from ultralytics import YOLO
         item_model = YOLO(str(args.item_weights))
         print(f"[물품 분류 모델] {args.item_weights} (기준 {args.item_conf:.0%})", flush=True)
-    elif not args.no_item_model:
+    elif not args.no_item_model and not args.quick_pick_place and not args.reuse_scan:
         print(f"[경고] 물품 분류 모델이 없습니다: {args.item_weights}", flush=True)
     session = RealSession(scan_only=args.scan_only)
     server = web.create_server(session, args.port)
@@ -1461,8 +1647,31 @@ def main(argv=None):
         source = RealSenseSource(width=848, height=480)
         bench = Bench(arm, source, mount, corners, session, tray_scan=tray_scan,
                       scan_cache=args.scan_cache, item_model=item_model, item_conf=args.item_conf)
+        if args.quick_pick_place or (args.reuse_scan and args.auto_place):
+            from scripts.lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
+            import lab_dialog
+
+            if args.quick_pick_place:
+                bench.quick_scan_for_place()
+            else:
+                bench.load_scan_cache(args.scan_cache, replan=args.replan)
+            bench.lift()
+            store = UnknownBinStore(unknown_bin_store_path(args.db))
+            owner_name = lab_dialog.display_name(args.owner)
+            record = bench.store_record_to_bin(
+                owner_id=args.owner,
+                owner_name=owner_name,
+                task=args.task,
+                store=store,
+            )
+            print(
+                f"[적재·기록 완료] {record['item_id']} · {owner_name} ({args.task}) · "
+                f"점군 {len(record['cloud_mm'])}점 · 외곽선 {len(record['outline_mm'])}점",
+                flush=True,
+            )
+            return
         if args.reuse_scan:
-            bench.load_scan_cache(args.scan_cache)
+            bench.load_scan_cache(args.scan_cache, replan=args.replan)
         http = Thread(target=server.serve_forever, daemon=True)
         http.start()
         url = f"http://127.0.0.1:{server.server_port}/"

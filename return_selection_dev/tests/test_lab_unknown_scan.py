@@ -960,3 +960,25 @@ def test_detect_unknown_tucks_wide_gripper_and_join_first_fragments():
     assert not is_unk
     assert grip_cmds == ["550"]
     assert moved_widths == [55.0]
+
+
+def test_plan_fallback_top_grasp_computes_feasible_narrow_axis_grasp():
+    wc = scan.scene.Workcell()
+    geo = scan.robot.RobotGeometry()
+    world = scan.build_scan_world(wc)
+    mount = scan.robot.load_hand_eye()
+    floor = (np.array([0.0, 0.0, 1.0]), -0.015)
+
+    rng = np.random.default_rng(7)
+    # 28 mm x 60 mm x 85 mm upright block on tray
+    pts = np.column_stack((
+        0.37 + rng.uniform(-0.014, 0.014, 400),
+        0.00 + rng.uniform(-0.030, 0.030, 400),
+        0.015 + rng.uniform(0.006, 0.085, 400),
+    ))
+    plan = scan.plan_fallback_top_grasp(pts, floor, scan.LAB_TRAY_SCAN_JOINTS, geo, world, mount)
+    assert plan is not None
+    assert 0.018 <= plan.grip_width_m <= 0.036
+    assert plan.open_width_m > plan.grip_width_m
+    assert plan.T_tcp[2, 2] == pytest.approx(-1.0, abs=1e-5)
+    assert plan.contact_centers.shape == (2, 3)

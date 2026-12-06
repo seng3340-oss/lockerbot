@@ -12,7 +12,7 @@ fi
 
 for arg in "$@"; do
     case "$arg" in
-        --execute|--teach|--teach=*|--teach-floor|--drawer-cycle|--drawer-cycle=*|--review-drawer-views)
+        --execute|--teach|--teach=*|--teach-floor|--teach-unknown-bin|--unknown-scan|--hand-teleop-test|--drawer-cycle|--drawer-cycle=*|--review-drawer-views)
             [[ -f /opt/ros/jazzy/setup.bash ]] || { echo "오류: ROS 2 Jazzy(/opt/ros/jazzy)가 필요합니다. bash scripts/lockerbot.sh setup 안내를 따르세요." >&2; exit 1; }
             [[ -f "$dsr/install/local_setup.bash" ]] || { echo "오류: 로봇 메시지 빌드($dsr/install)가 없습니다. 먼저 실행하세요: bash scripts/lockerbot.sh setup" >&2; exit 1; }
             source /opt/ros/jazzy/setup.bash
@@ -30,4 +30,16 @@ for arg in "$@"; do
 done
 
 export PYTHONDONTWRITEBYTECODE=1
+if [[ "${1:-}" == --unknown-scan ]]; then
+    shift
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+    cd "$root"
+    exec "$python" -u -m scripts.lab_unknown_scan "$@"
+fi
+if [[ "${1:-}" == --hand-teleop-test ]]; then
+    shift
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+    cd "$root"
+    exec "$python" -u -m scripts.lab_unknown_inspect "$@"
+fi
 exec "$python" -u "$root/scripts/lab_entry.py" "$@"

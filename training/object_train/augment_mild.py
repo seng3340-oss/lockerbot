@@ -59,7 +59,7 @@ IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 # =============================================================================
 # 1. 증강 목록 (여기 숫자만 바꾸면 강도를 조절할 수 있어요)
 # =============================================================================
-def build_augmentation(img_w: int, img_h: int, seed: int) -> A.Compose:
+def build_augmentation(img_w: int, img_h: int, seed: int, gray_prob: float = 0.0) -> A.Compose:
     """
     사진 1장에 적용할 변환들을 순서대로 적어 둔 "레시피"입니다.
 
@@ -115,6 +115,8 @@ def build_augmentation(img_w: int, img_h: int, seed: int) -> A.Compose:
             p=0.1,
         ),
     ]
+    if gray_prob > 0.0:
+        transforms.append(A.ToGray(p=gray_prob))
 
     return A.Compose(
         transforms,
@@ -410,9 +412,65 @@ def load_backgrounds(bg_dirs):
     return files
 
 
-def synthetic_background(w, h, rng: np.random.Generator):
-    """배경 사진이 없을 때 쓰는 가짜 배경: 단색/그라데이션/질감 + 아무 도형(방해물)"""
-    kind = rng.integers(3)
+def _draw_distractors(img: np.ndarray, rng: np.random.Generator, min_n: int = 1, max_n: int = 6):
+    """레고형 블록/그림자/다각형 등 등록 물품과 헷갈리기 쉬운 방해물(라벨 없음)을 그림."""
+    h, w = img.shape[:2]
+    palette = [
+        (30, 210, 240),   # 노랑 (듀플로/레고)
+        (35, 35, 200),    # 빨강 (이클립스/레고 유사)
+        (185, 70, 25),    # 파랑 (립밤 유사)
+        (28, 28, 32),     # 검정 (차키/이어폰 유사)
+        (120, 120, 125),  # 회색
+        (60, 175, 60),    # 초록
+        (35, 130, 235),   # 주황
+    ]
+    for _ in range(int(rng.integers(min_n, max_n + 1))):
+        if rng.random() < 0.7:
+            base = np.array(palette[int(rng.integers(len(palette)))], dtype=np.int32)
+            jitter = rng.integers(-25, 26, 3)
+            color = tuple(int(c) for c in np.clip(base + jitter, 0, 255))
+        else:
+            color = tuple(int(c) for c in rng.integers(0, 256, 3))
+        cx, cy = int(rng.integers(w // 8, w - w // 8)), int(rng.integers(h // 8, h - h // 8))
+        a, b = int(rng.integers(14, max(18, w // 6))), int(rng.integers(14, max(18, h // 6)))
+        angle = float(rng.uniform(0, 180))
+        shape_kind = int(rng.integers(4))
+        shadow_dx, shadow_dy = int(rng.integers(-10, 11)), int(rng.integers(4, 14))
+        shadow_layer = img.copy()
+        if shape_kind in (0, 1):
+            box = cv2.boxPoints(((cx + shadow_dx, cy + shadow_dy), (2 * a, 2 * b), angle)).astype(np.int32)
+            cv2.fillConvexPoly(shadow_layer, box, (30, 30, 30))
+            cv2.addWeighted(shadow_layer, 0.25, img, 0.75, 0, img)
+            box = cv2.boxPoints(((cx, cy), (2 * a, 2 * b), angle)).astype(np.int32)
+            cv2.fillConvexPoly(img, box, color)
+            border_c = tuple(max(0, c - 40) for c in color)
+            cv2.polylines(img, [box], True, border_c, 2)
+            if shape_kind == 1:
+                stud_c = tuple(min(255, c + 25) for c in color)
+                for sx in (-a // 2, a // 2):
+                    for sy in (-b // 3, b // 3):
+                        rad = max(4, min(a, b) // 4)
+                        px = int(cx + sx * np.cos(np.radians(angle)) - sy * np.sin(np.radians(angle)))
+                        py = int(cy + sx * np.sin(np.radians(angle)) + sy * np.cos(np.radians(angle)))
+                        cv2.circle(img, (px, py), rad, stud_c, -1)
+                        cv2.circle(img, (px, py), rad, border_c, 1)
+        elif shape_kind == 2:
+            cv2.ellipse(shadow_layer, (cx + shadow_dx, cy + shadow_dy), (a, b), angle, 0, 360, (30, 30, 30), -1)
+            cv2.addWeighted(shadow_layer, 0.25, img, 0.75, 0, img)
+            cv2.ellipse(img, (cx, cy), (a, b), angle, 0, 360, color, -1)
+        else:
+            n_pts = int(rng.integers(5, 8))
+            ang = np.sort(rng.uniform(0, 2 * np.pi, n_pts))
+            rad = rng.uniform(0.6, 1.1, n_pts)
+            pts = np.stack([cx + a * rad * np.cos(ang), cy + b * rad * np.sin(ang)], axis=-1).astype(np.int32)
+            cv2.fillPoly(shadow_layer, [pts + [shadow_dx, shadow_dy]], (30, 30, 30))
+            cv2.addWeighted(shadow_layer, 0.25, img, 0.75, 0, img)
+            cv2.fillPoly(img, [pts], color)
+
+
+def synthetic_background(w, h, rng: np.random.Generator, force_distractors: bool = False):
+    """가짜 배경: 단색/그라데이션/질감/체크/흰 트레이/나무 책상 + 레고형·다색 방해 블록"""
+    kind = int(rng.integers(6))
     base = rng.integers(0, 256, 3).astype(np.float32)
     if kind == 0:
         img = np.ones((h, w, 3), np.float32) * base
@@ -421,21 +479,33 @@ def synthetic_background(w, h, rng: np.random.Generator):
         t = np.linspace(0, 1, w if rng.random() < 0.5 else h, dtype=np.float32)
         t = t[None, :, None] if len(t) == w else t[:, None, None]
         img = np.broadcast_to(base * (1 - t) + other * t, (h, w, 3)).copy()
-    else:
+    elif kind == 2:
         small = rng.integers(0, 256, (h // 16 + 1, w // 16 + 1, 3)).astype(np.uint8)
         img = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
         img = img * 0.5 + base * 0.5
+    elif kind == 3:  # 흰 스티로폼 트레이 + 검은 테두리 선 모방
+        tone = float(rng.uniform(215, 248))
+        img = np.ones((h, w, 3), np.float32) * tone
+        img = img + rng.normal(0, 5, img.shape)
+        img = np.clip(img, 0, 255).astype(np.uint8)
+        m = int(rng.integers(w // 12, w // 4))
+        cv2.rectangle(img, (m, m), (w - m, h - m), (40, 40, 40), int(rng.integers(1, 4)))
+        img = img.astype(np.float32)
+    elif kind == 4:  # 나무 책상 톤
+        wood = np.array([rng.uniform(135, 165), rng.uniform(165, 195), rng.uniform(180, 215)], np.float32)
+        streaks = rng.normal(0, 8, (1, w, 1)).astype(np.float32)
+        img = np.ones((h, w, 3), np.float32) * wood + streaks
+    else:  # 체크/줄무늬 이상한 패턴
+        c1 = rng.integers(0, 256, 3).astype(np.float32)
+        c2 = rng.integers(0, 256, 3).astype(np.float32)
+        cell = int(rng.integers(24, 72))
+        yy, xx = np.mgrid[0:h, 0:w]
+        mask = ((xx // cell) + (yy // cell)) % 2 == 0
+        img = np.where(mask[:, :, None], c1, c2)
     img = img + rng.normal(0, 6, img.shape)
     img = np.clip(img, 0, 255).astype(np.uint8)
-    # 방해물: 사각형/원/타원 몇 개 (물체처럼 보이는 덩어리를 "물체 아님"으로 배우게)
-    for _ in range(rng.integers(0, 6)):
-        color = tuple(int(c) for c in rng.integers(0, 256, 3))
-        cx, cy = int(rng.integers(0, w)), int(rng.integers(0, h))
-        a, b = int(rng.integers(10, w // 6)), int(rng.integers(10, h // 6))
-        if rng.random() < 0.5:
-            cv2.rectangle(img, (cx - a, cy - b), (cx + a, cy + b), color, -1)
-        else:
-            cv2.ellipse(img, (cx, cy), (a, b), float(rng.integers(0, 180)), 0, 360, color, -1)
+    min_n = 1 if force_distractors else 0
+    _draw_distractors(img, rng, min_n=min_n, max_n=5)
     return img
 
 
@@ -500,10 +570,24 @@ def paste_objects(src_bgr, objects, bg_bgr, rng: np.random.Generator):
 # =============================================================================
 # 9. 메인
 # =============================================================================
-def copy_pair(img: Path, lbl: Path, out_dir: Path, split: str):
+def to_gray3(bgr: np.ndarray) -> np.ndarray:
+    """3채널 BGR 이미지를 3채널 Grayscale(BGR)로 변환합니다."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def copy_pair(img: Path, lbl: Path, out_dir: Path, split: str, gray: bool = False):
     (out_dir / split / "images").mkdir(parents=True, exist_ok=True)
     (out_dir / split / "labels").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(img, out_dir / split / "images" / img.name)
+    dst_img = out_dir / split / "images" / img.name
+    if gray:
+        bgr = cv2.imread(str(img))
+        if bgr is not None:
+            cv2.imwrite(str(dst_img), to_gray3(bgr))
+        else:
+            shutil.copy2(img, dst_img)
+    else:
+        shutil.copy2(img, dst_img)
     dst = out_dir / split / "labels" / f"{img.stem}.txt"
     if lbl.exists():
         shutil.copy2(lbl, dst)
@@ -533,6 +617,13 @@ def main():
     ap.add_argument("--min-visible", type=float, default=0.5,
                     help="원래 넓이의 이 비율보다 적게 보이면 버림 (기본 0.5 = 절반)")
     ap.add_argument("--preview", action="store_true", help="확인용 그림을 preview/ 폴더에 저장")
+    ap.add_argument("--gray", action="store_true", help="모든 이미지를 3채널 Grayscale(흑백)로 변환")
+    ap.add_argument("--gray-prob", type=float, default=0.0,
+                    help="증강 시 확률적으로 흑백(ToGray) 변환할 비율 (추천 0.2, --gray 미사용 시)")
+    ap.add_argument("--synth-neg", type=int, default=0,
+                    help="합성 Hard Negative(이상한 배경 + 레고형/다색 방해 블록, 빈 라벨) 생성 장수 (추천 250)")
+    ap.add_argument("--collage", type=int, default=0,
+                    help="서로 다른 사진의 물체 2~4개를 한 장의 배경(+방해물) 위에 합친 멀티-오브젝트 이미지 장수 (추천 300)")
     ap.add_argument("--seed", type=int, default=42, help="랜덤 시드 (같으면 같은 결과)")
     args = ap.parse_args()
 
@@ -552,7 +643,7 @@ def main():
     splits = keep_split(pairs) if args.keep_split else resplit(pairs, args.split, args.seed)
     for split, items in splits.items():
         for img, lbl in items:
-            copy_pair(img, lbl, out_dir, split)
+            copy_pair(img, lbl, out_dir, split, gray=args.gray)
     if not args.keep_split:
         tr = {scene_key(i.stem) for i, _ in splits["train"]}
         leak = sum(scene_key(i.stem) in tr for s in ("valid", "test") for i, _ in splits[s])
@@ -567,13 +658,34 @@ def main():
         split = "valid" if k < n_bg_val else "train"
         p = backgrounds[i]
         stem = f"bg{k:04d}_{p.stem}"      # 다른 폴더의 같은 이름과 안 겹치게
-        shutil.copy2(p, out_dir / split / "images" / f"{stem}{p.suffix}")
+        dst_bg = out_dir / split / "images" / f"{stem}{p.suffix}"
+        if args.gray:
+            bg_img = cv2.imread(str(p))
+            if bg_img is not None:
+                cv2.imwrite(str(dst_bg), to_gray3(bg_img))
+            else:
+                shutil.copy2(p, dst_bg)
+        else:
+            shutil.copy2(p, dst_bg)
         (out_dir / split / "labels" / f"{stem}.txt").write_text("")   # 빈 라벨 = 물체 없음
     if backgrounds:
         print(f"배경 사진 {len(backgrounds)}장 추가 (train {len(bg_train)} / valid {n_bg_val})")
     elif args.paste:
         print("[알림] --bg-dir 이 없어서 붙여넣기는 가짜 배경(단색/질감+도형)으로 합니다.\n"
               "       실제 RealSense 배경 사진을 넣으면 '쓸데없는 물건 인식'이 훨씬 줄어요.")
+
+    # --- (2-2) 합성 Hard Negative (이상한 배경 + 레고형/다색 방해 블록, 빈 라벨) ---
+    if args.synth_neg > 0:
+        n_sn_val = int(args.synth_neg * args.bg_val_ratio)
+        for k in range(args.synth_neg):
+            split = "valid" if k < n_sn_val else "train"
+            neg_img = synthetic_background(640, 640, rng, force_distractors=True)
+            if args.gray or (args.gray_prob > 0 and rng.random() < args.gray_prob):
+                neg_img = to_gray3(neg_img)
+            stem = f"synthneg_{k:04d}"
+            cv2.imwrite(str(out_dir / split / "images" / f"{stem}.jpg"), neg_img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            (out_dir / split / "labels" / f"{stem}.txt").write_text("")
+        print(f"합성 Hard Negative {args.synth_neg}장 생성 (train {args.synth_neg - n_sn_val} / valid {n_sn_val})")
 
     # --- (3) train 원본마다 증강 + 붙여넣기 ---
     img_dir = out_dir / "train" / "images"
@@ -589,6 +701,8 @@ def main():
     made = pasted = removed_total = 0
 
     def save(stem, bgr, objs, src_bgr, src_objs):
+        if args.gray:
+            bgr = to_gray3(bgr)
         nh, nw = bgr.shape[:2]
         cv2.imwrite(str(img_dir / f"{stem}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
         write_labels(lbl_dir / f"{stem}.txt", objs, nw, nh)
@@ -606,7 +720,7 @@ def main():
         h, w = img_bgr.shape[:2]
         objects = read_labels(lbl_dir / f"{img_path.stem}.txt", w, h)
         if (w, h) not in augs:
-            augs[(w, h)] = build_augmentation(w, h, args.seed + len(augs))
+            augs[(w, h)] = build_augmentation(w, h, args.seed + len(augs), gray_prob=0.0 if args.gray else args.gray_prob)
         aug = augs[(w, h)]
 
         def augment(bgr, objs):
@@ -628,13 +742,15 @@ def main():
         # (3-2) 다른 배경에 붙이기 → 그 위에 살짝 변형까지
         if objects:
             for k in range(1, args.paste + 1):
-                if bg_train and rng.random() < 0.8:
+                if bg_train and rng.random() < 0.55:
                     bg = cv2.imread(str(bg_train[int(rng.integers(len(bg_train)))]))
                     bg = fit_background(bg, w, h, rng) if bg is not None else None
+                    if bg is not None and rng.random() < 0.4:
+                        _draw_distractors(bg, rng, min_n=1, max_n=3)
                 else:
                     bg = None
                 if bg is None:
-                    bg = synthetic_background(w, h, rng)
+                    bg = synthetic_background(w, h, rng, force_distractors=(rng.random() < 0.7))
                 res = paste_objects(img_bgr, objects, bg, rng)
                 if res is None:
                     continue
@@ -645,6 +761,103 @@ def main():
 
         if i % 50 == 0 or i == len(originals):
             print(f"  진행 {i}/{len(originals)}")
+
+    # --- (4) 여러 사진에서 물체 2~4개를 뽑아 한 장의 배경(+방해물)에 합치기 (멀티-오브젝트 콜라주) ---
+    collaged = 0
+    if args.collage > 0:
+        pool = []
+        for img_path in originals:
+            im = cv2.imread(str(img_path))
+            if im is None:
+                continue
+            ih, iw = im.shape[:2]
+            objs = read_labels(lbl_dir / f"{img_path.stem}.txt", iw, ih)
+            for cls, pts in objs:
+                pool.append((img_path, cls, pts, iw, ih))
+        if pool:
+            print(f"멀티-오브젝트 콜라주 {args.collage}장을 생성합니다 (후보 인스턴스 {len(pool)}개).")
+            cw, ch = 640, 640
+            aug_c = build_augmentation(cw, ch, args.seed + 999, gray_prob=0.0 if args.gray else args.gray_prob)
+            img_cache = {}
+
+            def get_img(p):
+                if p not in img_cache:
+                    if len(img_cache) > 64:
+                        img_cache.clear()
+                    img_cache[p] = cv2.imread(str(p))
+                return img_cache[p]
+
+            for k in range(args.collage):
+                if bg_train and rng.random() < 0.5:
+                    bg = cv2.imread(str(bg_train[int(rng.integers(len(bg_train)))]))
+                    bg = fit_background(bg, cw, ch, rng) if bg is not None else None
+                    if bg is not None and rng.random() < 0.45:
+                        _draw_distractors(bg, rng, min_n=1, max_n=3)
+                else:
+                    bg = None
+                if bg is None:
+                    bg = synthetic_background(cw, ch, rng, force_distractors=(rng.random() < 0.7))
+                canvas = bg.copy()
+                occupied = np.zeros((ch, cw), np.uint8)
+                placed_objs = []
+                n_pick = int(rng.integers(2, 5))
+                for _ in range(n_pick):
+                    src_p, cls, pts, sw, sh = pool[int(rng.integers(len(pool)))]
+                    src_im = get_img(src_p)
+                    if src_im is None:
+                        continue
+                    xs, ys = pts[:, 0], pts[:, 1]
+                    x0, y0 = max(0, int(xs.min()) - 2), max(0, int(ys.min()) - 2)
+                    x1, y1 = min(sw, int(xs.max()) + 3), min(sh, int(ys.max()) + 3)
+                    bw, bh = x1 - x0, y1 - y0
+                    if bw < 12 or bh < 12:
+                        continue
+                    crop = src_im[y0:y1, x0:x1]
+                    local = pts - np.array([x0, y0], dtype=np.float32)
+                    mask = np.zeros((bh, bw), np.uint8)
+                    cv2.fillPoly(mask, [np.round(local).astype(np.int32)], 255)
+                    # 크기·각도 랜덤 변환
+                    sc = float(rng.uniform(0.55, 1.15))
+                    max_sc = min((cw * 0.42) / max(1, bw), (ch * 0.42) / max(1, bh))
+                    sc = min(sc, max_sc)
+                    nw, nh = max(12, int(round(bw * sc))), max(12, int(round(bh * sc)))
+                    if nw >= cw - 10 or nh >= ch - 10:
+                        continue
+                    crop_r = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
+                    mask_r = cv2.resize(mask, (nw, nh), interpolation=cv2.INTER_NEAREST)
+                    local_r = local * np.array([nw / bw, nh / bh], dtype=np.float32)
+                    # 겹치지 않는 위치 최대 15회 시도
+                    placed = False
+                    for _try in range(15):
+                        px = int(rng.integers(4, cw - nw - 4))
+                        py = int(rng.integers(4, ch - nh - 4))
+                        if np.any((occupied[py:py + nh, px:px + nw] > 0) & (mask_r > 0)):
+                            continue
+                        alpha = cv2.GaussianBlur(mask_r, (3, 3), 0).astype(np.float32)[..., None] / 255.0
+                        roi = canvas[py:py + nh, px:px + nw].astype(np.float32)
+                        canvas[py:py + nh, px:px + nw] = (crop_r * alpha + roi * (1 - alpha)).astype(np.uint8)
+                        occupied[py:py + nh, px:px + nw] = np.maximum(occupied[py:py + nh, px:px + nw], mask_r)
+                        q = local_r + np.array([px, py], dtype=np.float32)
+                        placed_objs.append((cls, q))
+                        placed = True
+                        break
+                    if not placed:
+                        continue
+                if not placed_objs:
+                    continue
+                rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+                new_rgb, new_objs, removed = augment_one(rgb, placed_objs, aug_c, args.min_area, args.min_visible)
+                if not new_objs:
+                    continue
+                removed_total += removed
+                new_bgr = cv2.cvtColor(new_rgb, cv2.COLOR_RGB2BGR)
+                if args.gray:
+                    new_bgr = to_gray3(new_bgr)
+                stem = f"collage_{k:04d}"
+                cv2.imwrite(str(img_dir / f"{stem}.jpg"), new_bgr, [cv2.IMWRITE_JPEG_QUALITY, 94])
+                write_labels(lbl_dir / f"{stem}.txt", new_objs, cw, ch)
+                collaged += 1
+            print(f"  콜라주 완료: {collaged}장")
 
     write_data_yaml(out_dir, names)
 

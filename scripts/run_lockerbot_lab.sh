@@ -18,9 +18,22 @@ for arg in "$@"; do
             source /opt/ros/jazzy/setup.bash
             source "$dsr/install/local_setup.bash"
             export ROS_DOMAIN_ID="${LOCKERBOT_LAB_DOMAIN_ID:-${ROS_DOMAIN_ID:-0}}"
-            export RMW_IMPLEMENTATION="${LOCKERBOT_LAB_RMW:-rmw_fastrtps_cpp}"
+            driver_container="${LOCKERBOT_DRIVER_CONTAINER:-lockerbot_lab_driver}"
+            if [[ -n "${LOCKERBOT_LAB_RMW:-}" ]]; then
+                export RMW_IMPLEMENTATION="$LOCKERBOT_LAB_RMW"
+            elif [[ "${LOCKERBOT_CONTAINER:-}" != "1" ]] \
+                 && ! docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq "$driver_container" \
+                 && pgrep -f "m0609_rg2_bringup.*bringup\.launch\.py" >/dev/null 2>&1 \
+                 && [[ -n "${RMW_IMPLEMENTATION:-}" ]]; then
+                # Host manual bringup (e.g. sodreal) uses the caller shell's RMW (such as rmw_cyclonedds_cpp).
+                export RMW_IMPLEMENTATION
+            else
+                export RMW_IMPLEMENTATION="rmw_fastrtps_cpp"
+            fi
             export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}"
-            unset ROS_LOCALHOST_ONLY ROS_STATIC_PEERS ROS_SUPER_CLIENT ROS_DISCOVERY_SERVER
+            if [[ "$RMW_IMPLEMENTATION" == "rmw_fastrtps_cpp" ]]; then
+                unset ROS_LOCALHOST_ONLY ROS_STATIC_PEERS ROS_SUPER_CLIENT ROS_DISCOVERY_SERVER
+            fi
             if [[ -n "${LOCKERBOT_LAB_DISCOVERY_SERVER:-}" ]]; then
                 export ROS_DISCOVERY_SERVER="$LOCKERBOT_LAB_DISCOVERY_SERVER"
             fi

@@ -144,15 +144,15 @@ def _make_servo_params(teleop_cfg):
     return SimpleNamespace(
         max_speed=float(teleop_cfg.max_lin_speed_mm_s),
         max_ang_speed=float(teleop_cfg.max_ang_speed_deg_s),
-        accel=max(500.0, float(teleop_cfg.max_lin_speed_mm_s) * 4.5),
-        ang_accel=max(360.0, float(teleop_cfg.max_ang_speed_deg_s) * 6.0),
+        accel=max(180.0, float(teleop_cfg.max_lin_speed_mm_s) * 2.6),
+        ang_accel=max(120.0, float(teleop_cfg.max_ang_speed_deg_s) * 4.0),
     )
 
 
 def _halt_servol_and_sync(arm, teleop):
-    """Stop ongoing servol motion right away when clutch releases and align teleop to actual TCP pose."""
+    """Stop ongoing servol smoothly (DR_SSTO) when clutch releases and align teleop to actual TCP pose."""
     try:
-        arm.request("move_stop", timeout=0.5, stop_mode=1)
+        arm.request("move_stop", timeout=0.5, stop_mode=2)
     except RuntimeError:
         pass
     try:
@@ -160,6 +160,16 @@ def _halt_servol_and_sync(arm, teleop):
         teleop.sync_to_tcp(as_matrix(curr_pose))
     except Exception:  # noqa: BLE001
         pass
+
+
+def _target_changed(prev_T, next_T, *, pos_mm=0.25, ang_deg=0.20):
+    if prev_T is None:
+        return True
+    pos_delta_mm = float(np.linalg.norm(next_T[:3, 3] - prev_T[:3, 3])) * 1000.0
+    if pos_delta_mm >= pos_mm:
+        return True
+    rot_deg = math.degrees(float(np.linalg.norm(Rotation.from_matrix(next_T[:3, :3] @ prev_T[:3, :3].T).as_rotvec())))
+    return rot_deg >= ang_deg
 
 
 class UnknownInspectController:
@@ -412,6 +422,7 @@ class UnknownInspectController:
                 "Check --hand-camera device index",
             )
             was_moving = False
+            last_sent_T = None
 
             # 4. Real-time teleop loop until admin clicks Finish.
             while not self.panel.inspect_stop_event.is_set():
@@ -426,6 +437,7 @@ class UnknownInspectController:
                     teleop.reset(T_tcp_0, pivot)
                     q_live = np.asarray(self.arm.request("joints").pos, float)
                     was_moving = False
+                    last_sent_T = None
 
                 # Inspect camera frame
                 if inspect_cap is not None:
@@ -461,27 +473,32 @@ class UnknownInspectController:
                     if servol is not None and was_moving:
                         _halt_servol_and_sync(self.arm, teleop)
                         was_moving = False
+                        last_sent_T = None
                 elif out.should_move and out.target_T_tcp is not None:
-                    q_live = np.asarray(self.arm.request("joints").pos, float)
-                    safe, q_next, reason = validate_teleop_target(
-                        out.target_T_tcp, q_live, self.world, self.geometry,
-                        sim_mount, flange_to_grip, held_width / 1000.0,
-                    )
-                    if not safe:
-                        limit_hit = True
-                        status_msg = f"안전 한계 도달 · {reason}"
-                        if servol is not None and was_moving:
-                            _halt_servol_and_sync(self.arm, teleop)
-                            was_moving = False
-                    elif servol is not None:
-                        servol.publish_servol(as_pose(out.target_T_tcp), servo_params, scale=1.0)
-                        q_live = q_next
-                        was_moving = True
-                    else:
-                        status_msg = f"{out.status_text} (자율 모드에서 로봇 추종)"
+                    if _target_changed(last_sent_T, out.target_T_tcp):
+                        q_live = np.asarray(self.arm.request("joints").pos, float)
+                        safe, q_next, reason = validate_teleop_target(
+                            out.target_T_tcp, q_live, self.world, self.geometry,
+                            sim_mount, flange_to_grip, held_width / 1000.0,
+                        )
+                        if not safe:
+                            limit_hit = True
+                            status_msg = f"안전 한계 도달 · {reason}"
+                            if servol is not None and was_moving:
+                                _halt_servol_and_sync(self.arm, teleop)
+                                was_moving = False
+                                last_sent_T = None
+                        elif servol is not None:
+                            servol.publish_servol(as_pose(out.target_T_tcp), servo_params, scale=1.0)
+                            q_live = q_next
+                            last_sent_T = out.target_T_tcp.copy()
+                            was_moving = True
+                        else:
+                            status_msg = f"{out.status_text} (자율 모드에서 로봇 추종)"
                 elif servol is not None and was_moving:
                     _halt_servol_and_sync(self.arm, teleop)
                     was_moving = False
+                    last_sent_T = None
 
                 self._update_status(
                     item,
@@ -579,6 +596,7 @@ def run_in_place_hand_teleop_test(argv=None):
         servo_params = _make_servo_params(cfg.teleop)
         period = 1.0 / max(5.0, float(cfg.teleop.rate_hz))
         was_moving = False
+        last_sent_T = None
         print(
             f"[제자리 손 제스처 테스트 시작] 현재 TCP {[round(v, 1) for v in tcp_0[:3]]} mm 기준 제자리 회전\n"
             "  · 엄지-검지를 오므린 상태로 회전 → 로봇 추종 | 벌리면 즉시 정지\n"
@@ -595,23 +613,27 @@ def run_in_place_hand_teleop_test(argv=None):
             limit_hit = bool(out.limit_hit)
 
             if out.should_move and out.target_T_tcp is not None:
-                q_live = np.asarray(arm.request("joints").pos, float)
-                safe, _, reason = validate_teleop_target(
-                    out.target_T_tcp, q_live, world, geo, sim_mount, flange_to_grip, 0.04,
-                )
-                if not safe:
-                    limit_hit = True
-                    out.limit_hit = True
-                    out.status_text = f"LIMIT: {reason}"
-                    if was_moving:
-                        _halt_servol_and_sync(arm, teleop)
-                        was_moving = False
-                else:
-                    servol.publish_servol(as_pose(out.target_T_tcp), servo_params, scale=1.0)
-                    was_moving = True
+                if _target_changed(last_sent_T, out.target_T_tcp):
+                    q_live = np.asarray(arm.request("joints").pos, float)
+                    safe, _, reason = validate_teleop_target(
+                        out.target_T_tcp, q_live, world, geo, sim_mount, flange_to_grip, 0.04,
+                    )
+                    if not safe:
+                        limit_hit = True
+                        out.limit_hit = True
+                        out.status_text = f"LIMIT: {reason}"
+                        if was_moving:
+                            _halt_servol_and_sync(arm, teleop)
+                            was_moving = False
+                            last_sent_T = None
+                    else:
+                        servol.publish_servol(as_pose(out.target_T_tcp), servo_params, scale=1.0)
+                        last_sent_T = out.target_T_tcp.copy()
+                        was_moving = True
             elif was_moving:
                 _halt_servol_and_sync(arm, teleop)
                 was_moving = False
+                last_sent_T = None
 
             if not args.no_window:
                 vis = draw_hand_overlay(frame, obs, out)
@@ -625,6 +647,7 @@ def run_in_place_hand_teleop_test(argv=None):
                                 radius=0.0, mode=0, sync_type=0)
                     teleop.reset(T_tcp_0, pivot)
                     was_moving = False
+                    last_sent_T = None
             elapsed = time.monotonic() - t0
             if elapsed < period:
                 time.sleep(period - elapsed)

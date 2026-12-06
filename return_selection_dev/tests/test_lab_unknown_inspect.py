@@ -312,9 +312,9 @@ def test_panel_inspect_http_api_and_controller_lifecycle(tmp_path, monkeypatch):
 
 def test_snappy_teleop_defaults_halt_stop_and_sync_to_tcp():
     cfg = ht.InspectCameraConfig.load()
-    assert cfg.teleop.max_ang_speed_deg_s >= 60.0
-    assert cfg.teleop.filter_alpha >= 0.65
-    assert cfg.teleop.pinch_release_ratio <= 0.50
+    assert 35.0 <= cfg.teleop.max_ang_speed_deg_s <= 55.0
+    assert 0.20 <= cfg.teleop.filter_alpha <= 0.45
+    assert cfg.teleop.pinch_release_ratio <= 0.52
 
     R_base_cam = cfg.camera_rotation_base()
     teleop = ht.PinchClutchTeleop(R_base_cam, cfg.teleop)
@@ -341,7 +341,7 @@ def test_snappy_teleop_defaults_halt_stop_and_sync_to_tcp():
             return scan.as_pose(T_stopped), 2
 
     ui_ctrl._halt_servol_and_sync(FakeStopArm(), teleop)
-    assert calls == [("move_stop", {"timeout": 0.5, "stop_mode": 1})]
+    assert calls == [("move_stop", {"timeout": 0.5, "stop_mode": 2})]
     _, yrp, _ = ht._clamp_camera_euler_yxz(
         teleop.R_cam_current, cfg.teleop.max_yaw_deg, cfg.teleop.max_pitch_deg, cfg.teleop.max_roll_deg,
     )

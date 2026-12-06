@@ -47,19 +47,19 @@ HAND_CONNECTIONS = (
 @dataclass
 class TeleopParams:
     pinch_engage_ratio: float = 0.44
-    pinch_release_ratio: float = 0.49
-    pinch_debounce_s: float = 0.04
-    hand_loss_timeout_s: float = 0.12
-    deadzone_deg: float = 1.0
-    gain: float = 1.35
-    filter_alpha: float = 0.72
+    pinch_release_ratio: float = 0.50
+    pinch_debounce_s: float = 0.05
+    hand_loss_timeout_s: float = 0.15
+    deadzone_deg: float = 1.8
+    gain: float = 1.05
+    filter_alpha: float = 0.28
     max_yaw_deg: float = 110.0
     max_pitch_deg: float = 55.0
     max_roll_deg: float = 55.0
-    max_step_deg: float = 14.0
-    max_ang_speed_deg_s: float = 70.0
-    max_lin_speed_mm_s: float = 160.0
-    rate_hz: float = 28.0
+    max_step_deg: float = 4.5
+    max_ang_speed_deg_s: float = 42.0
+    max_lin_speed_mm_s: float = 90.0
+    rate_hz: float = 22.0
 
 
 @dataclass
@@ -354,13 +354,15 @@ class PinchClutchTeleop:
             R_desired, p.max_yaw_deg, p.max_pitch_deg, p.max_roll_deg,
         )
 
-        # SLERP smoothing + per-tick step cap for smooth robot motion
+        # Smooth MediaPipe jitter deadband: ignore sub-0.35° tremor once already settled.
         slerp = Slerp([0.0, 1.0], Rotation.from_matrix([self.R_cam_filtered, R_clamped]))
         R_smooth = slerp(float(np.clip(p.filter_alpha, 0.05, 1.0))).as_matrix()
 
         step_vec = Rotation.from_matrix(R_smooth @ self.R_cam_current.T).as_rotvec()
         step_deg = math.degrees(float(np.linalg.norm(step_vec)))
-        if step_deg > p.max_step_deg and step_deg > 1e-6:
+        if step_deg < 0.35:
+            R_next = self.R_cam_current
+        elif step_deg > p.max_step_deg and step_deg > 1e-6:
             R_next = Rotation.from_rotvec(step_vec * (p.max_step_deg / step_deg)).as_matrix() @ self.R_cam_current
         else:
             R_next = R_smooth
@@ -486,6 +488,7 @@ class LatestFrameCapture:
         self._stop = Event()
         self._frame = None
         self._seq = 0
+        self._last_read_seq = 0
         self._thread = Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -503,11 +506,13 @@ class LatestFrameCapture:
         deadline = time.monotonic() + wait_s
         while True:
             with self._lock:
-                if self._frame is not None:
+                if self._frame is not None and self._seq != self._last_read_seq:
+                    self._last_read_seq = self._seq
                     return True, self._frame.copy()
+                fallback = None if self._frame is None else self._frame.copy()
             if self._stop.is_set() or time.monotonic() >= deadline:
-                return False, None
-            time.sleep(0.005)
+                return (fallback is not None), fallback
+            time.sleep(0.004)
 
     def isOpened(self):
         return bool(not self._stop.is_set() and self._cap.isOpened())

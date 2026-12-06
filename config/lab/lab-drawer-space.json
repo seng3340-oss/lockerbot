@@ -89,7 +89,7 @@
         848,
         480
       ],
-      "calibration_file": "/home/dbwlghks321/card_tcp_tracking_test/hand_eye.json"
+      "calibration_file": "ws_cobot2/src/lockerbot_perception/config/handover_hand_eye.json"
     },
     "2": {
       "level": 2,
@@ -170,7 +170,7 @@
         848,
         480
       ],
-      "calibration_file": "/home/dbwlghks321/card_tcp_tracking_test/hand_eye.json"
+      "calibration_file": "ws_cobot2/src/lockerbot_perception/config/handover_hand_eye.json"
     }
   }
 }

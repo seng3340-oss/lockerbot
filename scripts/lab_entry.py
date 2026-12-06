@@ -16,6 +16,12 @@ from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+if __name__ == "__main__":
+    sys.modules.setdefault("lab_entry", sys.modules[__name__])
+    sys.modules.setdefault("scripts.lab_entry", sys.modules[__name__])
 # Everything the demo needs lives in this repository (set up once with `bash scripts/lockerbot.sh setup`).
 TRACKER = ROOT / "scripts/card_tracker"  # track_card*.py: robot services, hand-eye, card pose
 VOICE = ROOT / "scripts/voice"  # wake word, Korean STT, GPT intent
@@ -23,7 +29,7 @@ LAB_CONFIG = ROOT / "config/lab"  # taught poses and drawer floors of the lab ce
 PERCEPTION_CONFIG = ROOT / "ws_cobot2/src/lockerbot_perception/config"
 FACE_MODELS = ROOT / "training/face_recognition_test/models"
 CARD_WEIGHTS = ROOT / "training/card_model_release/models/EXP03_YOLO26n.pt"  # PR #15 final model (YOLO26n-seg)
-ITEM_WEIGHTS = ROOT / "training/object_train/runs/segment/dummy_object/weights/best.pt"
+ITEM_WEIGHTS = ROOT / "training/object_train/runs/segment/dummy_object_v2/weights/best.pt"
 DIALOG = None  # lab_dialog.Dialog while a voice conversation is active (main() sets it)
 ITEMS = ("candy_can", "car_key", "ear_phone_case", "lip_balm")
 SAFE = [-50.75, 5.41, 75.59, -2.23, 97.93, -48.84]
@@ -127,8 +133,15 @@ DRAWER_OBSERVE_SETTLE_SECONDS = 1.5
 
 
 def configure_imports():
-    sys.path[:0] = [str(TRACKER), str(ROOT / "return_selection_dev"),
-                    str(ROOT / "ws_cobot2/src/lockerbot_storage")]
+    for path in reversed((
+        str(ROOT),
+        str(ROOT / "scripts"),
+        str(TRACKER),
+        str(ROOT / "return_selection_dev"),
+        str(ROOT / "ws_cobot2/src/lockerbot_storage"),
+    )):
+        if path not in sys.path:
+            sys.path.insert(0, path)
 
 
 class CardRetry(RuntimeError):
@@ -138,6 +151,8 @@ class CardRetry(RuntimeError):
 CARD_RETRY_MAX = 3  # 카드를 다시 보여 달라고 하는 최대 횟수
 CARD_RETRY_TEXT = {
     "NEAR_SINGULAR": "로봇 손목이 꺾이기 어려운 자세라 잠깐 돌아왔어요. 카드를 조금 다른 위치에 다시 보여 주세요.",
+    "JOINT_LIMIT": "로봇 관절 한계에 가까워 잠깐 돌아왔어요. 카드를 조금 더 가까운 위치에 다시 보여 주세요.",
+    "OUT_OF_RANGE": "카드가 로봇이 닿기 어려운 위치로 멀어져 잠깐 돌아왔어요. 카드를 다시 보여 주세요.",
 }
 CARD_RETRY_DEFAULT_TEXT = "카드를 놓쳤어요. 카드를 다시 보여 주세요."
 
@@ -260,7 +275,7 @@ def new_dialog(args):
 # UNSUPPORTED_TASK_TEXT = {
 #     "RETURN": "물품 반환", "NEED": "물품 반환",
 # }
-# 물품 반환(RETURN/NEED)은 외출·퇴근 반환 흐름으로 처리한다(run: ask_departure 로 외출/퇴근을 되묻는다).
+# 물품 반환(RETURN/NEED)은 출입 상태 변경 없이 RETRIEVE_ITEMS(단독 물품 반환) 흐름으로 처리한다.
 UNSUPPORTED_TASK_TEXT = {}
 ITEM_REQUEST_INTENTS = ("RETURN", "NEED")
 
@@ -269,8 +284,9 @@ def ready_local_mic(device, level):
     """Find the laptop microphone and set its capture level; fall back to the tablet mic when it is missing."""
     import sounddevice
 
+    query = None if device == "default" else (int(device) if device.isdecimal() else device)
     try:
-        name = sounddevice.query_devices(int(device) if device.isdecimal() else device, "input")["name"]
+        name = sounddevice.query_devices(query, "input")["name"]
     except (ValueError, sounddevice.PortAudioError):
         print("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
               f"[UI] 노트북 마이크 '{device}'를 찾지 못했어요. USB 연결을 확인하세요.\n"
@@ -278,7 +294,7 @@ def ready_local_mic(device, level):
               "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n", file=sys.stderr, flush=True)
         return None
     card = re.search(r"\(hw:(\d+),", name)
-    if level >= 0 and card:
+    if device != "default" and level >= 0 and card:
         done = subprocess.run(["amixer", "-q", "-c", card[1], "sset", "Mic", str(level)], check=False,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"[UI] 마이크 감도 {level}/16" + ("" if done.returncode == 0 else " 설정 실패(현재 값 유지)"), flush=True)
@@ -386,14 +402,17 @@ def tray_ceiling(teaching):
     return min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b")) + TRAY_ITEM_MAX_HEIGHT_MM
 
 
-def scan_with_retries(vision, robot, calibration, attempts=4, *, max_z_mm=None):
+def scan_with_retries(vision, robot, calibration, attempts=4, *, max_z_mm=None, require_axis=True):
     """이동 직후에는 깊이 영상이 불안정할 수 있어, 잠시 안정시킨 뒤 일시적 실패만 다시 시도한다."""
     from lab_entry_vision import LabVisionError, LabVisionTimeout
 
     time.sleep(1.5)  # 도착 직후 자동 노출·깊이 안정화
     for attempt in range(1, attempts + 1):
         try:
-            return vision.scan_items(robot, calibration, finger_opening_mm=RG2_IDLE_OPENING / 10., max_base_z_mm=max_z_mm)
+            kwargs = {"finger_opening_mm": RG2_IDLE_OPENING / 10., "max_base_z_mm": max_z_mm}
+            if not require_axis:
+                kwargs["require_axis"] = False
+            return vision.scan_items(robot, calibration, **kwargs)
         except (LabVisionError, LabVisionTimeout) as error:
             if attempt == attempts:
                 raise
@@ -524,6 +543,249 @@ def teach_floor(args):
         vision.close()
         if robot is not None:
             robot.close()
+
+
+UNKNOWN_BIN_FILE = LAB_CONFIG / "unknown-object-bin.json"
+UNKNOWN_BIN_MAX_TILT_DEG = 5.0       # the gripper must hang straight down at each corner
+UNKNOWN_BIN_MAX_HEIGHT_SPREAD_MM = 10.0
+UNKNOWN_BIN_MIN_EDGE_MM = 60.0
+ALIGN_SPEED_MM_S = 20.0
+ALIGN_MAX_TILT_DEG = 45.0            # larger corrections are left to the operator (big wrist motions)
+
+
+def _read_key(prompt):
+    """One key without Enter (Enter itself returns "\\n")."""
+    import termios
+    import tty
+
+    print(prompt, end="", flush=True)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        key = sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    print(flush=True)
+    return "\n" if key in ("\r", "\n") else key.lower()
+
+
+def tool_tilt_deg(pose):
+    """Angle between the TCP z axis and straight down (BASE -Z)."""
+    from scipy.spatial.transform import Rotation
+
+    tool_z = Rotation.from_euler("ZYZ", pose[3:], degrees=True).apply([0., 0., 1.])
+    return math.degrees(math.acos(max(-1., min(1., -float(tool_z[2])))))
+
+
+def vertical_pose(pose):
+    """Same TCP position, tool z straight down, tool x kept as close as possible to its current heading."""
+    import warnings
+
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    rotation = Rotation.from_euler("ZYZ", pose[3:], degrees=True).as_matrix()
+    x = rotation[:, 0].copy()
+    x[2] = 0.
+    if np.linalg.norm(x) < 1e-3:
+        x = np.cross(rotation[:, 1], [0., 0., -1.])
+        x[2] = 0.
+    x /= np.linalg.norm(x)
+    z = np.array([0., 0., -1.])
+    y = np.cross(z, x)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        angles = Rotation.from_matrix(np.column_stack((x, y, z))).as_euler("ZYZ", degrees=True)
+    return [*map(float, pose[:3]), *map(float, angles)]
+
+
+def wait_for_standby(robot, seconds=5.0):
+    """The controller needs a moment after a mode change before it reports STANDBY (1)."""
+    deadline = time.monotonic() + seconds
+    while robot.request("state").robot_state != 1:
+        if time.monotonic() > deadline:
+            raise RuntimeError("로봇이 5초 안에 대기 상태가 되지 않았습니다. 직접교시 버튼에서 손을 뗐는지 확인하세요.")
+        time.sleep(0.2)
+
+
+def align_tool_vertical(robot):
+    """Turn the grip TCP straight down without translating it."""
+    if robot.request("tcp_name").info != "grip":
+        print("  펜던트에서 grip TCP를 선택한 뒤 다시 v를 누르세요.", flush=True)
+        return
+    robot.request("manual", robot_mode=1)
+    wait_for_standby(robot)
+    current, _ = robot.tcp()
+    tilt = tool_tilt_deg(current)
+    if tilt < 0.5:
+        print(f"  이미 수직입니다(기울기 {tilt:.1f}°).", flush=True)
+        return
+    if tilt > ALIGN_MAX_TILT_DEG:
+        print(f"  기울기 {tilt:.0f}°는 자동 정렬 범위({ALIGN_MAX_TILT_DEG:.0f}°)를 넘습니다. 직접교시로 대략 세운 뒤 다시 v를 누르세요.",
+              flush=True)
+        return
+    target = vertical_pose(current)
+    print("  제자리 수직 회전 경로를 검사합니다.", flush=True)
+    try:
+        if not robot.check_path(current, target, deadline=time.monotonic() + 10.):
+            print("  경로 검사 시간이 초과됐습니다. 직접교시로 조정하세요.", flush=True)
+            return
+    except RuntimeError as error:
+        print(f"  수직 정렬 경로를 사용할 수 없습니다. {error} 직접교시로 조정하세요.", flush=True)
+        return
+    print(f"  현재 위치에서 수직으로 맞춥니다(기울기 {tilt:.1f}° → 0°).", flush=True)
+    robot.move(target, speed_mm_s=ALIGN_SPEED_MM_S)
+    after, _ = robot.tcp()
+    print(f"  정렬 완료: 기울기 {tool_tilt_deg(after):.2f}°. 다시 직접교시로 손끝을 모서리에 내려 주세요.", flush=True)
+
+
+def unknown_bin_geometry(corners_mm):
+    """Plane fit and rectangle check of four taught corners (BASE mm, in walking order around the plate)."""
+    import numpy as np
+
+    pts = np.asarray(corners_mm, dtype=float)
+    centre = pts.mean(axis=0)
+    _, _, vt = np.linalg.svd(pts - centre)
+    normal = vt[2] if vt[2][2] > 0 else -vt[2]
+    rms = float(np.sqrt(np.mean(((pts - centre) @ normal) ** 2)))
+    edges = [float(np.linalg.norm(pts[(i + 1) % 4] - pts[i])) for i in range(4)]
+    angles = []
+    for i in range(4):
+        a, b = pts[i - 1] - pts[i], pts[(i + 1) % 4] - pts[i]
+        angles.append(math.degrees(math.acos(max(-1., min(1., float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b))))))))
+    xy = pts[:, :2]
+    cross = [float(np.cross(xy[(i + 1) % 4] - xy[i], xy[(i + 2) % 4] - xy[(i + 1) % 4])) for i in range(4)]
+    convex = all(c > 0 for c in cross) or all(c < 0 for c in cross)
+    long_edge = pts[1] - pts[0] if edges[0] >= edges[1] else pts[2] - pts[1]
+    return {
+        "centre_mm": [round(float(v), 2) for v in centre],
+        "plane_normal": [round(float(v), 5) for v in normal],
+        "plane_rms_mm": round(rms, 2),
+        "height_spread_mm": round(float(pts[:, 2].max() - pts[:, 2].min()), 2),
+        "edges_mm": [round(e, 1) for e in edges],
+        "corner_angles_deg": [round(a, 1) for a in angles],
+        "size_mm": [round((edges[0] + edges[2]) / 2, 1), round((edges[1] + edges[3]) / 2, 1)],
+        "long_axis_yaw_deg": round(math.degrees(math.atan2(long_edge[1], long_edge[0])) % 180., 1),
+        "convex_in_order": convex,
+    }
+
+
+def teach_unknown_bin(args):
+    """Record the four corners of the unknown-object bin (perforated plate on the drawer table) by direct teaching."""
+    from dsr_msgs2.srv import GetRobotMode
+
+    if not sys.stdin.isatty():
+        raise RuntimeError("엔터를 입력할 수 있는 터미널에서 실행하세요.")
+    from track_card_v5 import HandoverRobot
+
+    robot = HandoverRobot(args.prefix)
+    previous_mode = None
+    switched = False
+    corners = []
+    try:
+        path_prefix = robot.client["manual"][0].srv_name.rsplit("/", 1)[0]
+        client = robot.node.create_client(GetRobotMode, f"{path_prefix}/get_robot_mode")
+        if not client.wait_for_service(timeout_sec=3):
+            raise RuntimeError("현재 로봇 모드를 조회할 수 없습니다.")
+        robot.client["view_mode"] = client, GetRobotMode
+        previous_mode = robot.request("view_mode").robot_mode
+        if previous_mode not in (0, 1):
+            raise RuntimeError(f"직접교시로 바꿀 수 없는 로봇 모드입니다: {previous_mode}")
+        robot.require_standby()
+        active_tcp = robot.request("tcp_name").info
+        if active_tcp != "grip":
+            raise RuntimeError(f"활성 TCP가 '{active_tcp or '(없음)'}'입니다. 티칭 펜던트에서 TCP를 grip으로 선택한 뒤 다시 실행하세요. "
+                               "(TCP 선택은 명령으로 바꾸지 않습니다)")
+        robot.request("manual", robot_mode=0)
+        switched = True
+        print("[미확인 물체 보관함 교시] 수동 모드로 바꿨습니다. 팔은 이 명령이 움직이지 않습니다.\n"
+              "  · 그리퍼를 닫고 수직(손끝이 바로 아래)으로 세운 채, 콕핏/펜던트의 직접교시 버튼으로 옮기세요.\n"
+              "  · 손끝을 타공판 모서리 윗면에 살짝 닿게 두고, 버튼을 놓고 손을 뺀 뒤 엔터를 누르세요.\n"
+              "  · 네 모서리를 둘레를 따라 한 방향(시계 또는 반시계) 순서로 기록합니다.\n"
+              "  · 키: 엔터=기록 · v=제자리 수직 정렬(판에 닿기 전에 사용) · r=직전 점 지우기 · q=취소", flush=True)
+        while len(corners) < 4:
+            answer = _read_key(f"[모서리 {len(corners) + 1}/4] 엔터=기록 · v=수직 정렬 · r=지우기 · q=취소 > ")
+            if answer == "q":
+                raise RuntimeError("보관함 교시를 취소했습니다. 저장하지 않았습니다.")
+            if answer == "r":
+                if corners:
+                    corners.pop()
+                    print(f"[다시] 모서리 {len(corners) + 1}부터 다시 기록합니다.", flush=True)
+                continue
+            if answer == "v":
+                if robot.request("state").robot_state == 4:
+                    print("  직접교시 버튼을 놓은 뒤 v를 누르세요.", flush=True)
+                    continue
+                try:
+                    align_tool_vertical(robot)
+                except Exception as error:
+                    print(f"  [수직 정렬 실패] {error}\n  → 움직이지 않았습니다. 직접교시로 대략 세운 뒤 다시 v, 또는 직접 맞춰 엔터.", flush=True)
+                finally:
+                    try:
+                        robot.request("manual", robot_mode=0)
+                    except Exception as error:
+                        print(f"  [주의] 직접교시 모드로 돌리지 못했습니다: {error}. 펜던트에서 모드를 확인하세요.", flush=True)
+                continue
+            if answer != "\n":
+                continue
+            if robot.request("state").robot_state == 4:
+                print("  직접교시 버튼이 눌린 상태입니다. 버튼을 놓고 로봇이 멈춘 뒤 다시 엔터를 누르세요.", flush=True)
+                continue
+            if robot.request("tcp_name").info != "grip":
+                raise RuntimeError("활성 TCP가 grip이 아닙니다. 펜던트에서 grip을 선택한 뒤 다시 실행하세요.")
+            pose, _ = robot.tcp()
+            tilt = tool_tilt_deg(pose)
+            if tilt > UNKNOWN_BIN_MAX_TILT_DEG:
+                print(f"  그리퍼가 수직에서 {tilt:.1f}° 기울어져 있습니다({UNKNOWN_BIN_MAX_TILT_DEG:.0f}° 이내로). "
+                      "v를 눌러 수직으로 맞추거나 직접교시로 세운 뒤 다시 엔터를 누르세요.", flush=True)
+                continue
+            corners.append({"tcp": [round(float(v), 3) for v in pose], "joints": [round(float(v), 3) for v in robot.request("joints").pos],
+                            "tilt_deg": round(tilt, 2)})
+            print(f"  모서리 {len(corners)} 저장: X {pose[0]:.1f}, Y {pose[1]:.1f}, Z {pose[2]:.1f} mm "
+                  f"(기울기 {tilt:.1f}°). 잘못 찍었으면 r 입력 후 엔터로 이 점을 지우고 다시 기록.", flush=True)
+    finally:
+        if switched and previous_mode == 1:
+            try:
+                robot.request("manual", robot_mode=1)
+                print("[미확인 물체 보관함 교시] 자동 모드로 되돌렸습니다.", flush=True)
+            except Exception as error:
+                print(f"[주의] 자동 모드로 되돌리지 못했습니다: {error}. 펜던트에서 모드를 확인하세요.", flush=True)
+        robot.close()
+
+    geometry = unknown_bin_geometry([c["tcp"][:3] for c in corners])
+    problems = []
+    if not geometry["convex_in_order"]:
+        problems.append("네 점이 둘레 순서가 아닙니다(대각선으로 건너뛰었는지 확인)")
+    if geometry["height_spread_mm"] > UNKNOWN_BIN_MAX_HEIGHT_SPREAD_MM:
+        problems.append(f"모서리 높이 차가 {geometry['height_spread_mm']} mm로 큽니다(손끝이 판에서 떴는지 확인)")
+    if min(geometry["edges_mm"]) < UNKNOWN_BIN_MIN_EDGE_MM:
+        problems.append(f"가장 짧은 변이 {min(geometry['edges_mm'])} mm로 너무 짧습니다")
+    if any(abs(a - 90.) > 15. for a in geometry["corner_angles_deg"]):
+        problems.append(f"모서리 각도 {geometry['corner_angles_deg']}가 직사각형과 많이 다릅니다")
+    record = {
+        "schema_version": 1,
+        "name": "unknown_object_bin",
+        "description": "Perforated plate on the drawer table that receives unknown objects. Corners are the active "
+                       "grip TCP (BASE, mm / ZYZ deg) with the closed finger tips touching the plate top.",
+        "taught_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "tcp_name": "grip",
+        "corners": corners,
+        "corners_base_mm": [c["tcp"][:3] for c in corners],
+        "geometry": geometry,
+        "warnings": problems,
+    }
+    path = args.unknown_bin_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+    temporary.replace(path)
+    print(f"[미확인 물체 보관함 저장] {path}\n"
+          f"  크기 {geometry['size_mm'][0]} x {geometry['size_mm'][1]} mm · 중심 {geometry['centre_mm']} mm · "
+          f"긴 변 방향 {geometry['long_axis_yaw_deg']}° · 평면 오차 {geometry['plane_rms_mm']} mm · "
+          f"높이 차 {geometry['height_spread_mm']} mm", flush=True)
+    for problem in problems:
+        print(f"[확인 필요] {problem}. 다시 교시하려면 같은 명령을 실행하세요.", flush=True)
 
 
 def drawer_cycle(args):
@@ -1960,10 +2222,49 @@ def record_store(storage, user_id, label, kind, location):
                                expected_updated_at=rows[item_id]["updated_at"])
 
 
-def inspect_drawer(panel, motion, args, restore_waiting, level, action):
+def inspect_drawer(panel, motion, args, restore_waiting, level, action, item_id=None):
     from track_card_v4 import stop_if_needed
 
     try:
+        if level == "unknown":
+            if action == "inspect":
+                from scripts.lab_hand_teleop import InspectCameraConfig
+                from scripts.lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
+                from scripts.lab_unknown_inspect import UnknownInspectController
+
+                calibration = getattr(motion, "card_calibration", None)
+                if calibration is None:
+                    configure_imports()
+                    from track_card import load_calibration
+
+                    calibration = load_calibration(args.calibration)
+                cfg = InspectCameraConfig.load(
+                    getattr(args, "inspect_config", None),
+                    device_override=getattr(args, "inspect_camera", None),
+                    hand_camera_override=getattr(args, "hand_camera", None),
+                )
+                store = UnknownBinStore(unknown_bin_store_path(getattr(args, "db", None)))
+                controller = UnknownInspectController(
+                    motion.robot, calibration, cfg, store, panel, restore_waiting=restore_waiting,
+                )
+                controller.run(item_id)
+                return
+            if action == "open":
+                from scripts.lab_unknown_scan import compute_unknown_bin_camera_view
+
+                calibration = getattr(motion, "card_calibration", None)
+                if calibration is None:
+                    configure_imports()
+                    from track_card import load_calibration
+
+                    calibration = load_calibration(args.calibration)
+                _, goal_joints = compute_unknown_bin_camera_view(motion.robot, calibration)
+                motion.joint("미인증 물체 보관함 상공 카메라 관측 자세", goal_joints)
+                panel.update(drawer="viewing")
+            else:
+                restore_waiting()
+                panel.update(drawer="idle", level=None)
+            return
         if action == "open":
             view = drawer_view_pose(load_teaching(args.teaching), level)
             motion.drawer(level, True)
@@ -2017,13 +2318,13 @@ def _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel, *, sp
         except Exception as final_err:  # noqa: BLE001
             print(f"[사이클 복구] 대기 자세 이동 실패: {final_err}", flush=True)
     if panel:
-        panel.update(phase="done", step=None, active_level=None)
+        panel.update(phase="done", step=None, active_level=None, return_after=5)
 
 
 def run_session(args, robot, vision, dialog, poses, motion, teaching, calibration, holder, floors, panel, tell):
     from lockerbot_return_selection.entry import EntryRequest, validate_entry
     from lockerbot_return_selection.selection import AuthenticatedSession
-    from lab_departure import ITEM_NAMES, run_departure, with_object_particle
+    from lab_departure import ITEM_NAMES, resolve_item_request, run_departure, with_object_particle
     import lab_card_holder
     import lab_dialog
     import lab_world
@@ -2036,8 +2337,8 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
             prepare_handover(robot, poses, opening=str(RG2_IDLE_OPENING))
             robot.require_path_start(poses["waiting"])
 
-        def inspect(level, action):
-            inspect_drawer(panel, motion, args, restore_waiting, level, action)
+        def inspect(*command):
+            inspect_drawer(panel, motion, args, restore_waiting, *command)
 
         user = wait_for_registered_face(robot, vision, dialog, poses, args, inspect)
     else:
@@ -2056,13 +2357,14 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
         _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel,
                                   speech="용건을 확인하지 못했어요. 처음 자세로 돌아가 기다릴게요. 다시 불러 주세요.")
         return
-    if intent in ITEM_REQUEST_INTENTS:  # '립밤 줘': 물품은 외출·퇴근 때 꺼내 준다 -> 어느 쪽인지 되묻는다
-        intent = dialog.ask_departure(display)
+    if intent in ITEM_REQUEST_INTENTS:  # '립밤 줘', '입술이 건조해': 출입 상태 변경 없이 물품만 반환(RETRIEVE_ITEMS)
+        storage = open_storage(args.db, user, display)
+        intent = resolve_item_request(intent, storage, user, display, dialog)
         if intent is None:
             _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel,
-                                      speech="외출인지 퇴근인지 확인하지 못했어요. 처음 자세로 돌아가 기다릴게요. 다시 불러 주세요.")
+                                      speech="처음 자세로 돌아가 기다릴게요. 다시 불러 주세요.")
             return
-    if intent in ("GO_OUT", "CHECK_OUT"):
+    if intent in ("GO_OUT", "CHECK_OUT", "RETRIEVE_ITEMS"):
         if floors is None:  # 반환은 서랍 바닥 교시로 물품 위치를 다시 잡아야 한다
             import lab_drawer_space as space
 
@@ -2078,7 +2380,11 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
         closing_speech = (
             "처음 자세로 돌아가 기다릴게요. 다시 불러 주세요."
             if getattr(motion, "last_failures", ())
-            else (f"{display}님, 다녀오세요." if intent == "GO_OUT" else f"{display}님, 오늘도 수고하셨어요.")
+            else (
+                f"{display}님, 다녀오세요." if intent == "GO_OUT"
+                else f"{display}님, 오늘도 수고하셨어요." if intent == "CHECK_OUT"
+                else f"{display}님, 물품 반환을 마쳤어요."
+            )
         )
         _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel, speech=closing_speech)
         return
@@ -2197,6 +2503,22 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
         session_failures.extend(getattr(motion, "last_failures", ()) or ["물품"])
         motion.recover_open_drawer(floors)
 
+    if not getattr(args, "no_unknown_scan", False) and getattr(vision, "_source", None) is not None:
+        try:
+            from scripts.lab_unknown_scan import run_integrated_unknown_storage
+
+            run_integrated_unknown_storage(
+                robot, vision, calibration, teaching,
+                db_path=args.db, owner_id=user, owner_name=display, task=task,
+                panel=panel, tell=tell,
+            )
+        except Exception as error:  # noqa: BLE001
+            import traceback
+
+            print(f"[미인증 물체 보관 실패] {error}", flush=True)
+            traceback.print_exc()
+            session_failures.append("미인증 물체")
+
     unique_failures = list(dict.fromkeys(session_failures))
     if "출입증" not in unique_failures:
         storage.record_attendance(user, task, event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc))
@@ -2279,14 +2601,17 @@ def run(args):
             try:
                 run_session(args, robot, vision, dialog, poses, motion, teaching, calibration, holder, floors, panel, tell)
             except Exception as error:  # noqa: BLE001
+                import traceback
+
                 print(f"[사이클 복구] 예외 발생 — 상태를 원복하고 호출어 대기로 돌아갑니다: {error}", file=sys.stderr, flush=True)
+                traceback.print_exc()
                 _restore_cycle_to_waiting(
                     robot, motion, poses, floors, dialog, panel,
                     speech="작업 중 문제가 생겨 상태를 정리하고 처음 자세로 돌아갈게요. 다시 불러 주세요.",
                 )
             if getattr(args, "once", False):
                 break
-            time.sleep(2)
+            time.sleep(5)
             if panel:
                 panel.update(phase="starting", user=None, task=None, message="", speech="", step=None, active_level=None)
             prepare_handover(robot, poses, opening=str(RG2_IDLE_OPENING))
@@ -2315,6 +2640,8 @@ def main():
     mode.add_argument("--teach", choices=(*TEACH_POINTS, *DRAWER_VIEW_POINTS))
     mode.add_argument("--teach-floor", action="store_true",
                       help="1층→2층 서랍을 열고 교시한 관측 자세에서 바닥 모서리 네 점을 영상 클릭으로 저장")
+    mode.add_argument("--teach-unknown-bin", action="store_true",
+                      help="직접교시로 서랍 테이블 위 미확인 물체 보관함(타공판) 네 모서리를 저장")
     mode.add_argument("--drawer-cycle", choices=("open", "close"),
                       help="--level 서랍을 기존 루틴으로 열기/닫기(관측 자세 교시 준비용)")
     mode.add_argument("--review-drawer-views", action="store_true",
@@ -2376,6 +2703,16 @@ def main():
     parser.add_argument("--floor-level", choices=(1, 2), type=int, default=None,
                         help="--teach-floor 또는 --review-drawer-views 를 지정한 한 층에만 실행")
     parser.add_argument("--space-file", type=Path, default=SPACE_FILE, help="클릭으로 저장한 서랍 바닥 파일")
+    parser.add_argument("--unknown-bin-file", type=Path, default=UNKNOWN_BIN_FILE,
+                        help="직접교시로 저장한 미확인 물체 보관함 파일")
+    parser.add_argument("--no-unknown-scan", action="store_true",
+                        help="출근·복귀 시 기존 물품 보관 후 미확인 물체 3D 스캔·별도 보관을 실행하지 않음")
+    parser.add_argument("--inspect-config", type=Path, default=LAB_CONFIG / "inspect-camera.json",
+                        help="바닥 검사 카메라 및 손 제스처 살펴보기 설정 파일")
+    parser.add_argument("--inspect-camera", default=None, metavar="DEVICE",
+                        help="미인증 물체 살펴보기용 바닥 USB 카메라(번호, /dev/videoN, 또는 V4L2 장치 이름 일부)")
+    parser.add_argument("--hand-camera", default=None, metavar="DEVICE",
+                        help="관리자 손 관절 추적용 노트북 웹캠(기본 inspect-camera.json 의 hand_camera=0)")
     parser.add_argument("--model-layout", action="store_true", help="테이블 중앙과 가상 치수 기반 적치점 사용")
     parser.add_argument("--card-view-dx", type=float, default=60., metavar="MM",
                         help="카드 관측 카메라를 BASE +X로 옮기는 거리(기본 60)")
@@ -2414,6 +2751,9 @@ def main():
         DIALOG = new_dialog(args)
     if args.teach:
         teach_point(args)
+        return
+    if args.teach_unknown_bin:
+        teach_unknown_bin(args)
         return
     if args.teach_floor or args.drawer_cycle or args.review_drawer_views:
         if args.drawer_io is None:

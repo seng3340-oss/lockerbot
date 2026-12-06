@@ -302,6 +302,49 @@ class DrawerRulesTest(unittest.TestCase):
             fake.stop_if_needed.assert_called_once()
             self.assertFalse(panel.enqueue(1, "open"), "a fault blocks new drawer work until a restart")
 
+    def test_unknown_bin_admin_inspection_exposes_metadata_outline_and_cloud_without_drawer_motion(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "lab.sqlite3"
+            make_records(db)
+            from scripts.lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
+
+            store = UnknownBinStore(unknown_bin_store_path(db))
+            store.add_item(
+                owner_id="jihwan", owner_name="유지환", task="CHECK_IN",
+                outline_mm=[[-20.0, -10.0], [20.0, -10.0], [20.0, 10.0], [-20.0, 10.0]],
+                cloud_mm=[[0.0, 0.0, 10.0], [10.0, 5.0, 35.0]],
+                dimensions_mm=[40.0, 20.0, 35.0],
+                grasp_plan={"grip_width_m": 0.025, "open_width_m": 0.045},
+            )
+            panel = lab_web.Panel(db, admin=True)
+            panel.update(phase="idle", drawer="idle")
+            self.assertEqual(panel.snapshot(admin=True)["unknown_count"], 1)
+            self.assertTrue(panel.enqueue("unknown", "open"))
+            self.assertEqual(panel.next_input(0)[0], ("unknown", "open"))
+
+            motion, calls = Mock(), []
+            motion.card_calibration = np.eye(4)
+            motion.joint.side_effect = lambda name, joints: calls.append(("joint", name))
+            restore, fake = Mock(), Mock()
+            with patch("scripts.lab_unknown_scan.compute_unknown_bin_camera_view", return_value=([0.] * 6, [1.] * 6)), \
+                    patch.dict(sys.modules, {"track_card_v4": fake}):
+                lab.inspect_drawer(panel, motion, Mock(calibration="c"), restore, "unknown", "open")
+                self.assertEqual(panel.state["drawer"], "viewing")
+                self.assertFalse(panel.wants_items())  # unknown bin shows clean top-down RGB
+                self.assertEqual(calls, [("joint", "미인증 물체 보관함 상공 카메라 관측 자세")])
+                motion.drawer.assert_not_called()
+                snap = panel.snapshot(admin=True)
+                self.assertEqual(snap["unknown_inventory"]["count"], 1)
+                item = snap["unknown_inventory"]["items"][0]
+                self.assertEqual(item["owner_name"], "유지환")
+                self.assertEqual(len(item["outline_mm"]), 4)
+                self.assertEqual(len(item["cloud_mm"]), 2)
+                self.assertTrue(panel.enqueue("unknown", "close"))
+                lab.inspect_drawer(panel, motion, Mock(calibration="c"), restore, "unknown", "close")
+                self.assertEqual((panel.state["drawer"], panel.state["level"]), ("idle", None))
+                restore.assert_called_once()
+                motion.drawer.assert_not_called()
+
 
 def request(server, method, path, *, host=None, origin=None, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)

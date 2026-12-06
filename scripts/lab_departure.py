@@ -19,7 +19,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 import math
+from pathlib import Path
 import re
 import time
 from uuid import uuid4
@@ -85,6 +87,66 @@ ITEM_NAMES = {"candy_can": "사탕 통", "car_key": "차 키", "ear_phone_case":
               "access_card": "출입증", "출입증": "출입증"}
 KEYWORDS = {"lip_balm": ("립밤", "입술"), "ear_phone_case": ("이어폰",), "candy_can": ("사탕",),
             "car_key": ("차키", "차 키", "자동차 키", "자동차키", "차 열쇠", "자동차 열쇠")}
+_ONTOLOGY_PATH = Path(__file__).resolve().parents[1] / "ws_cobot2" / "src" / "lockerbot_voice" / "config" / "ontology.json"
+_ONTOLOGY_CACHE = None
+
+
+def _items_for_need(need):
+    """Map an ontology purpose key (e.g. 'lip_care') to voice item keys (e.g. ['lip'])."""
+    global _ONTOLOGY_CACHE
+    if not need:
+        return []
+    if _ONTOLOGY_CACHE is None:
+        try:
+            _ONTOLOGY_CACHE = json.loads(_ONTOLOGY_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _ONTOLOGY_CACHE = {"items": {}}
+    return [key for key, item in _ONTOLOGY_CACHE.get("items", {}).items() if item.get("purpose") == need]
+
+
+def resolve_item_request(intent, storage, user, display, dialog):
+    """Resolve RETURN / NEED into RETRIEVE_ITEMS (or GO_OUT/CHECK_OUT if the user says so) without forcing departure.
+
+    Returns 'RETRIEVE_ITEMS' / 'GO_OUT' / 'CHECK_OUT', or None when cancelled/unavailable/unclear.
+    """
+    task = getattr(dialog, "last_task", None) or {}
+    parsed = task.get("parsed") or {}
+    text = task.get("text") or ""
+
+    if intent == "NEED":
+        candidates = _items_for_need(parsed.get("need"))
+        for key in parsed.get("include") or ():
+            if key not in candidates:
+                candidates.append(key)
+        if not candidates:
+            return dialog.ask_item(display) if hasattr(dialog, "ask_item") else None
+        records = storage.list_items(user)
+        stored = {r["name"] for r in records if r["kind"] == "BELONGING" and r["status"] == "STORED"}
+        stored |= {r["item_id"] for r in records if r["kind"] == "BELONGING" and r["status"] == "STORED"}
+        offer = next((key for key in candidates if VOICE_IDS.get(key, key) in stored), None)
+        if offer is None:
+            dialog.say("요청하신 물품 중 현재 보관 중이지 않은 물품이 있어요.")
+            return None
+        label = ITEM_NAMES.get(VOICE_IDS.get(offer, offer), offer)
+        if dialog.ask_yes_no(f"맡겨 두신 {label}, 꺼내 드릴까요?", display) is True:
+            dialog.last_task = {
+                "text": text,
+                "parsed": {**parsed, "intent": "RETURN", "scope": "ONLY", "include": [offer], "exclude": []},
+            }
+            return "RETRIEVE_ITEMS"
+        dialog.say("알겠어요. 물품은 그대로 보관할게요.")
+        return None
+
+    has_target = (
+        bool(parsed.get("include"))
+        or bool(parsed.get("exclude"))
+        or parsed.get("scope") == "ALL"
+        or any(word in text for words in KEYWORDS.values() for word in words)
+        or "출입증" in text
+    )
+    if has_target:
+        return "RETRIEVE_ITEMS"
+    return dialog.ask_item(display) if hasattr(dialog, "ask_item") else "RETRIEVE_ITEMS"
 
 
 def with_object_particle(text: str) -> str:
@@ -668,10 +730,18 @@ class Departure:
         """
         import lab_drawer_space as space
         import lab_entry as lab
+        from lab_entry_vision import LabVisionError
 
         m, floor, obj = self.motion, self.floors[level], occupancy.objects[index]
         robot = m.robot
-        seen = [d for d in lab.scan_with_retries(self.vision, robot, self.calibration)
+        try:
+            raw_seen = lab.scan_with_retries(self.vision, robot, self.calibration, require_axis=False)
+        except LabVisionError as error:
+            if "안정되지 않았습니다" in str(error):
+                print(f"[반환 정밀 위치 생략] {obj.label}: {error} → 서랍 관측 결과로 바로 집습니다.", flush=True)
+                return plan, None
+            raise
+        seen = [d for d in raw_seen
                 if d.label == obj.label and math.dist(d.xyz[:2], plan["center"]) <= REFINE_MATCH_MM and len(d.footprint) >= 3]
         if len(seen) != 1:
             raise ItemMotionError(f"{obj.label}: 물품 스캔에서 물품을 {len(seen)}개 찾았습니다(1개여야 함).",
@@ -815,8 +885,8 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
     from lockerbot_return_selection.storage_adapter import select_from_storage
     import lab_entry as lab
 
-    if intent not in ("GO_OUT", "CHECK_OUT"):
-        raise ValueError("외출 또는 퇴근만 처리합니다.")
+    if intent not in ("GO_OUT", "CHECK_OUT", "RETRIEVE_ITEMS"):
+        raise ValueError("외출, 퇴근, 또는 물품 반환만 처리합니다.")
     motion.last_failures = ()
     storage.initialize_departure()
     _clear_stale_pending(storage)
@@ -839,17 +909,25 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
         for u_label in unknown_by_label:
             if u_label not in parsed_exc and u_label not in pre_failures:
                 pre_failures.append(u_label)
+    task_info = getattr(dialog, "last_task", None) or {}
+    parsed_inc = (task_info.get("parsed") or {}).get("include") or []
+    badge_requested = "badge" in parsed_inc
+    if badge_requested and intent in ("GO_OUT", "RETRIEVE_ITEMS"):
+        dialog.say("출입증은 퇴근할 때 돌려드릴게요.")
     if still_missing:
         dialog.say(f"{', '.join(ITEM_NAMES.get(m, m) for m in still_missing)}은 보관 중이 아니에요.")
     selected = [by_label[label] for label in chosen]
-    if intent == "GO_OUT" and not selected:
+    if intent in ("GO_OUT", "RETRIEVE_ITEMS") and not selected:
         if pre_failures:
             failed_spoken = ", ".join(ITEM_NAMES.get(f, f) for f in pre_failures)
             dialog.say(f"{with_object_particle(failed_spoken)} 가져오지 못했어요.")
             motion.last_failures = tuple(pre_failures)
             return None
-        dialog.say("출입증은 계속 보관할게요. 다녀오세요.")
-        storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
+        if intent == "GO_OUT":
+            dialog.say("출입증은 계속 보관할게요. 다녀오세요.")
+            storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
+        elif not still_missing and not badge_requested:
+            dialog.say("현재 반환할 수 있는 물품이 없어요.")
         return None
 
     card_rows = [r for r in records if r["kind"] == "ACCESS_CARD"]
@@ -1007,6 +1085,7 @@ def run_departure(storage, session, intent, dialog, motion, vision, calibration,
         prefix = "완료된 물품은 트레이에 꺼내 두었어요. " if succeeded > 0 else ""
         dialog.say(f"{prefix}{with_object_particle(failed_spoken)} 가져오지 못했어요.")
         return plan
-    storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
+    if intent != "RETRIEVE_ITEMS":
+        storage.record_attendance(session.user_id, intent, event_id=str(uuid4()), occurred_at=now())
     dialog.say("트레이에 꺼내 두었어요. 가져가 주세요.")
     return plan

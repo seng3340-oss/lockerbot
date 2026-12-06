@@ -5,12 +5,13 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import socket
 import sqlite3
 import ssl
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
 import time
 from urllib.parse import urlsplit
 
@@ -27,6 +28,7 @@ LOG_ROWS = 6
 ITEM_NAMES = {"candy_can": "사탕캔", "car_key": "차키", "ear_phone_case": "이어폰 케이스", "lip_balm": "립밤"}
 # Same rule as lockerbot_return_selection.locations.drawer_details: only an explicit level maps to a floor.
 DRAWER_LEVEL = re.compile(r"drawer:[A-Za-z0-9_-]+:level:([12])")
+UNKNOWN_BIN_LEVEL = "unknown"
 PUBLIC = {"/": ("index.html", "text/html"), "/admin": ("index.html", "text/html"),
           "/ui.css": ("ui.css", "text/css"), "/ui.js": ("ui.js", "text/javascript"),
           "/mic.js": ("mic.js", "text/javascript")}
@@ -53,27 +55,65 @@ class Panel:
         self.state = dict(phase="starting", message="", user=None, task=None,
                           drawer="unavailable", level=None, active_level=None,
                           listening=None, notice=0, speech="", step=None,
-                          mic="local" if local_mic else "tablet", scan=None)
+                          mic="local" if local_mic else "tablet", scan=None,
+                          return_in=None, inspect=None)
         self.frames = deque(maxlen=25)
         self.command = None
         self.image = None
         self.images = deque(maxlen=12)
+        self.inspect_images = {"inspect": None, "hand": None}
+        self.inspect_stop_event = Event()
+        self.inspect_reset_event = Event()
         self.spoken = 0
         self.speech_audio = b""
         self.voice = None
         self.cache = {}
         self.scan_until = None  # scan_view 가 끝난 뒤 인식 화면을 내릴 시각(monotonic). None = 아직 스캔 중
+        self.return_deadline = None  # done 상태에서 idle 로 자동 복귀할 시각(monotonic)
 
     def update(self, **values):
         with self.condition:
             if "drawer" in values and (values["drawer"] == "viewing") != (self.state["drawer"] == "viewing"):
                 self.drop_images()  # a drawer picture never outlives its viewing session
+            return_after = values.pop("return_after", None)
+            if "return_in" in values:
+                self.return_deadline = None
             self.state.update(values)
+            if self.state.get("phase") != "done":
+                self.return_deadline = None
+                self.state["return_in"] = None
+            elif return_after is not None:
+                self.return_deadline = time.monotonic() + max(0., float(return_after))
+                self.state["return_in"] = max(0, math.ceil(self.return_deadline - time.monotonic()))
             self.condition.notify_all()
 
     def drop_images(self):
         self.image = None
         self.images.clear()
+
+    def clear_inspect_events(self):
+        self.inspect_stop_event.clear()
+        self.inspect_reset_event.clear()
+
+    def drop_inspect_images(self):
+        with self.condition:
+            self.inspect_images = {"inspect": None, "hand": None}
+
+    def publish_inspect_frame(self, kind, frame):
+        """Publish a live JPEG for the Phase-2 inspection camera ('inspect') or hand webcam ('hand')."""
+        import cv2
+
+        if kind not in ("inspect", "hand") or frame is None:
+            return
+        h, w = frame.shape[:2]
+        if w > 640:
+            frame = cv2.resize(frame, (640, round(h * 640 / w)))
+        ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+        if ok:
+            with self.condition:
+                if self.state["drawer"] != "inspecting":
+                    return
+                self.inspect_images[kind] = (jpeg.tobytes(), time.monotonic_ns() // 1000, time.monotonic())
 
     def say(self, message):
         with self.condition:
@@ -102,9 +142,9 @@ class Panel:
             return self.state["phase"] in CAMERA_PHASES or self.state["drawer"] == "viewing"
 
     def wants_items(self):
-        """관리자 서랍 점검 중에만 물품 인식 박스를 그린다(그동안 로봇은 서 있고 인식 모델도 비어 있다)."""
+        """관리자 1·2층 서랍 점검 중에만 등록 물품 인식 박스를 그린다(미인증 보관함은 원본 수직 RGB 화면 유지)."""
         with self.condition:
-            return self.state["drawer"] == "viewing"
+            return self.state["drawer"] == "viewing" and self.state["level"] in (1, 2)
 
     def scan_live(self):
         """외출·퇴근 등 작업(working) 중 로봇이 관측·스캔하는 화면을 보여 줄 때인가. condition 을 잡은 채로 부른다."""
@@ -216,10 +256,32 @@ class Panel:
                 other += 1  # a drawer record without an explicit floor is never guessed onto one
         return dict(state="ok", level=level, items=items, other=other)
 
+    def unknown_inventory(self):
+        """Stored unknown-object bin metadata (count, date/time, owner, 2D outline, 3D point cloud)."""
+        return self.cached("unknown_inventory", self.load_unknown_inventory)
+
+    def load_unknown_inventory(self):
+        if self.db is None:
+            return dict(state="ok", count=0, items=[])
+        try:
+            from lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
+        except ModuleNotFoundError:
+            from scripts.lab_unknown_bin_store import UnknownBinStore, unknown_bin_store_path
+        path = unknown_bin_store_path(self.db)
+        if not path.is_file():
+            return dict(state="ok", count=0, items=[])
+        try:
+            items = UnknownBinStore(path).list_items(status="STORED", include_crop=False)
+        except RuntimeError:
+            return dict(state="error", count=0, items=[])
+        return dict(state="ok", count=len(items), items=items)
+
     def snapshot(self, admin=False):
         with self.condition:
             scanning = not admin and self.scan_live()
             data = dict(self.state)
+            if data.get("phase") == "done" and self.return_deadline is not None:
+                data["return_in"] = max(0, math.ceil(self.return_deadline - time.monotonic()))
             image = self.image
         # relevant = data["drawer"] == "viewing" if admin else data["phase"] in CAMERA_PHASES
         # data["camera"] = relevant and image is not None and time.monotonic() - image[3] < 2
@@ -232,8 +294,19 @@ class Panel:
         data["boxes"] = image[1] if data["camera"] and (admin or image[4] == data["phase"]) else []
         data["frame"] = image[2] if data["camera"] else None
         if admin:
+            unk = self.unknown_inventory()
+            data["unknown_count"] = unk["count"]
             if data["drawer"] == "viewing" and data["level"] in (1, 2):
                 data["inventory"] = self.inventory(data["level"])
+            elif data["drawer"] == "viewing" and data["level"] == UNKNOWN_BIN_LEVEL:
+                data["unknown_inventory"] = unk
+            elif data["drawer"] == "inspecting":
+                now_mono = time.monotonic()
+                with self.condition:
+                    ins_img = self.inspect_images.get("inspect")
+                    hand_img = self.inspect_images.get("hand")
+                data["inspect_frame"] = ins_img[1] if ins_img and now_mono - ins_img[2] < 3.0 else None
+                data["hand_frame"] = hand_img[1] if hand_img and now_mono - hand_img[2] < 3.0 else None
         else:
             record = self.attendance()
             data["records"] = record["state"]
@@ -301,9 +374,10 @@ class Panel:
     def enqueue(self, level, action):
         with self.condition:
             drawer = self.state["drawer"]
+            valid_level = (type(level) is int and level in (1, 2)) or level == UNKNOWN_BIN_LEVEL
             permitted = (action == "open" and drawer == "idle" and self.state["phase"] == "idle"
                          or action == "close" and drawer == "viewing" and self.state["level"] == level)
-            if not self.admin or type(level) is not int or level not in (1, 2) or not permitted:
+            if not self.admin or not valid_level or not permitted:
                 return False
             if action == "close":
                 self.drop_images()
@@ -312,6 +386,51 @@ class Panel:
             self.frames.clear()
             self.condition.notify_all()
             return True
+
+    def enqueue_inspect(self, action, item_id=None):
+        """Admin control for Phase-2 unknown-object pick-present-hand-teleop inspection."""
+        with self.condition:
+            if not self.admin:
+                return False
+            drawer = self.state["drawer"]
+            if action == "start":
+                permitted = (self.state["phase"] == "idle"
+                             and drawer in ("idle", "viewing")
+                             and (drawer == "idle" or self.state["level"] == UNKNOWN_BIN_LEVEL))
+                if not permitted or not isinstance(item_id, str) or not item_id.strip():
+                    return False
+                self.drop_images()
+                self.inspect_images = {"inspect": None, "hand": None}
+                self.inspect_stop_event.clear()
+                self.inspect_reset_event.clear()
+                self.state.update(
+                    drawer="inspecting",
+                    level=UNKNOWN_BIN_LEVEL,
+                    inspect={
+                        "item_id": item_id,
+                        "phase": "starting",
+                        "engaged": False,
+                        "hand_detected": False,
+                        "pinch_ratio": 1.0,
+                        "yrp_deg": [0.0, 0.0, 0.0],
+                        "limit_hit": False,
+                        "inspect_cam_ready": False,
+                        "hand_cam_ready": False,
+                        "servol_ready": False,
+                        "message": "선택한 미인증 물체 살펴보기를 준비하는 중입니다.",
+                    },
+                )
+                self.command = (UNKNOWN_BIN_LEVEL, "inspect", item_id)
+                self.frames.clear()
+                self.condition.notify_all()
+                return True
+            if action == "reset" and drawer == "inspecting":
+                self.inspect_reset_event.set()
+                return True
+            if action == "finish" and drawer == "inspecting":
+                self.inspect_stop_event.set()
+                return True
+            return False
 
     def next_input(self, timeout):
         with self.condition:
@@ -340,7 +459,9 @@ class Panel:
         import sounddevice
         from scipy.signal import firwin, lfilter, lfilter_zi
 
-        if isinstance(device, str) and device.isdecimal():
+        if device == "default":
+            device = None
+        elif isinstance(device, str) and device.isdecimal():
             device = int(device)
         info = sounddevice.query_devices(device, "input")
         rate = int(info["default_samplerate"])
@@ -456,6 +577,23 @@ def handler_for(panel):
                 if permitted and image and image[2] == key and time.monotonic() - image[3] < 2 + (SCAN_HOLD_SECONDS if scanning else 0):
                     return self.send(200, image[0], "image/jpeg")
                 return self.send(404)
+            if route == "/api/inspect-frame":
+                if not self.local_admin():
+                    return self.send(403)
+                try:
+                    params = dict(pair.split("=", 1) for pair in uri.query.split("&") if "=" in pair)
+                    kind = params["kind"]
+                    key = int(params["frame"])
+                except (ValueError, KeyError):
+                    return self.send(404)
+                if kind not in ("inspect", "hand"):
+                    return self.send(404)
+                with panel.condition:
+                    entry = panel.inspect_images.get(kind)
+                    active = panel.state["drawer"] == "inspecting"
+                if active and entry and entry[1] == key and time.monotonic() - entry[2] < 3.0:
+                    return self.send(200, entry[0], "image/jpeg")
+                return self.send(404)
             if route in PUBLIC:
                 item, mime = PUBLIC[route]
                 return self.send(200, (ROOT / "static" / item).read_bytes(), mime + "; charset=utf-8")
@@ -492,12 +630,26 @@ def handler_for(panel):
                         panel.spoken = notice
                         panel.condition.notify_all()
                 return self.send(204)
+            if self.path == "/api/unknown/inspect":
+                if not self.local_admin() or not 0 < size <= 1024:
+                    return self.send(403)
+                try:
+                    data = json.loads(self.rfile.read(size))
+                    action = data["action"]
+                    item_id = data.get("item_id")
+                except (ValueError, TypeError, KeyError):
+                    return self.send(400)
+                if action not in ("start", "reset", "finish"):
+                    return self.send(400)
+                if not panel.enqueue_inspect(action, item_id):
+                    return self.reply(409, {"error": "현재 상태에서는 살펴보기를 실행할 수 없어요."})
+                return self.send(204)
             if self.path != "/api/drawer" or not self.local_admin() or not 0 < size <= 1024:
                 return self.send(403)
             try:
                 data = json.loads(self.rfile.read(size))
                 level, action = data["level"], data["action"]
-                if type(level) is not int:
+                if not (type(level) is int or level == UNKNOWN_BIN_LEVEL):
                     return self.send(400)
             except (ValueError, TypeError, KeyError):
                 return self.send(400)

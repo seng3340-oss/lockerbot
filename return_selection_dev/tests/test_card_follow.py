@@ -247,8 +247,13 @@ class FollowSimulationTests(unittest.TestCase):
         self.assertEqual(result.outcome, "LOST_CARD")
 
     def test_displaced_card_aborts(self):
-        result, *_ = cf.run_simulation("jump", SP())
+        result, *_ = cf.run_simulation("jump", SP(follow_radius_mm=150.0))
         self.assertIn(result.outcome, ("CARD_JUMPED", "CARD_MOVED_FAR"))
+
+    def test_large_card_move_still_arrives_without_radius_limit(self):
+        self.assertIsNone(cf.Params().follow_radius_mm)
+        result, *_ = cf.run_simulation("jump", SP())
+        self.assertEqual(result.outcome, "ARRIVED")
 
     def test_slow_ticks_abort_immediately(self):
         result, *_ = cf.run_simulation("stall", SP())
@@ -422,7 +427,7 @@ class LabEntryFollowTests(unittest.TestCase):
         follow.assert_not_called()
 
     def test_aborted_follow_returns_to_the_view_and_raises(self):
-        for outcome in ("LOST_CARD", "NEAR_SINGULAR"):
+        for outcome in ("LOST_CARD", "NEAR_SINGULAR", "JOINT_LIMIT", "OUT_OF_RANGE"):
             value, motion, tracker, stream, follow = self.follow_card(outcome=outcome)
             self.assertIsInstance(value, lab.CardRetry)
         value, motion, tracker, stream, follow = self.follow_card(outcome="LOST_CARD")
@@ -501,6 +506,23 @@ class SingularityGuardTests(unittest.TestCase):
     def test_far_from_the_singularity_it_still_arrives(self):
         result, _ = self.run_with_j5([80.])
         self.assertEqual(result.outcome, "ARRIVED")
+
+    def test_entering_joint_limit_stops_the_stream_and_hands_over(self):
+        clock, arm, perception, card, calibration, first = cf.build_simulation("still", SP())
+        j3_values = iter([110., 120., 130., 142.])
+        last = [110.]
+
+        def read_joints():
+            last[0] = next(j3_values, last[0])
+            return [0., 0., last[0], 0., 80., 0.]
+
+        arm.read_joints = read_joints
+        result = cf.follow(arm, perception, cf.SIM_VIEW, first, calibration, SP(), clock, cf.RunLog(None),
+                           say=lambda *_: None)
+        self.assertEqual(result.outcome, "JOINT_LIMIT")
+        self.assertIsNotNone(result.plan)
+        _, target, tcp, _ = arm.published[-1]
+        self.assertLess(math.dist(target[:3], tcp[:3]), 1e-6)       # 마지막 명령은 제자리
 
     def test_store_badge_goes_back_says_so_and_retries_with_a_new_observation(self):
         motion = object.__new__(lab.LabMotion)

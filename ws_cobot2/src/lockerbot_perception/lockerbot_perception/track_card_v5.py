@@ -71,7 +71,7 @@ def find_in_project(suffix):
 
 
 def default_weights():
-    return find_in_project("training/card_train/runs/segment/team_card/weights/best.pt")
+    return find_in_project("training/card_model_release/models/EXP03_YOLO26n.pt")
 
 
 def default_face_db(backend):

@@ -47,3 +47,4 @@ __pycache__/
 # Local lab UI portraits (people photos stay out of Git)
 /scripts/lab_web/portraits/*
 !/scripts/lab_web/portraits/.gitkeep
+/config/lab/last-unknown-scan.json

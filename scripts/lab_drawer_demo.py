@@ -21,6 +21,7 @@ for _p in (str(ROOT), str(ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 import lab_entry as lab  # noqa: E402
+lab.configure_imports()
 
 
 def _setup_environment(args):
@@ -118,13 +119,13 @@ def run_push_store(args):
 
 
 def run_pull_retrieve(args):
-    from lab_departure import DepartureMotion
+    from lab_departure import Departure
     from track_card_v5 import prepare_handover
 
     robot, vision, poses, teaching, calibration, floors, motion = _setup_environment(args)
     drawer_opened = False
     try:
-        dep = DepartureMotion(motion, vision, calibration, floors, correction=args.contact_z)
+        dep = Departure(motion, vision, calibration, floors, correction=args.contact_z)
         dep.prepare_tray()
         motion.drawer(args.level, True)
         drawer_opened = True

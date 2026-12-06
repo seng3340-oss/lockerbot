@@ -151,6 +151,8 @@ class CardRetry(RuntimeError):
 CARD_RETRY_MAX = 3  # 카드를 다시 보여 달라고 하는 최대 횟수
 CARD_RETRY_TEXT = {
     "NEAR_SINGULAR": "로봇 손목이 꺾이기 어려운 자세라 잠깐 돌아왔어요. 카드를 조금 다른 위치에 다시 보여 주세요.",
+    "JOINT_LIMIT": "로봇 관절 한계에 가까워 잠깐 돌아왔어요. 카드를 조금 더 가까운 위치에 다시 보여 주세요.",
+    "OUT_OF_RANGE": "카드가 로봇이 닿기 어려운 위치로 멀어져 잠깐 돌아왔어요. 카드를 다시 보여 주세요.",
 }
 CARD_RETRY_DEFAULT_TEXT = "카드를 놓쳤어요. 카드를 다시 보여 주세요."
 

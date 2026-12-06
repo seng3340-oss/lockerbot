@@ -308,3 +308,41 @@ def test_panel_inspect_http_api_and_controller_lifecycle(tmp_path, monkeypatch):
     assert store.get_item(rec["item_id"])["status"] == "STORED"
     assert panel.state["drawer"] == "idle"
     assert panel.state["inspect"] is None
+
+
+def test_snappy_teleop_defaults_halt_stop_and_sync_to_tcp():
+    cfg = ht.InspectCameraConfig.load()
+    assert cfg.teleop.max_ang_speed_deg_s >= 60.0
+    assert cfg.teleop.filter_alpha >= 0.65
+    assert cfg.teleop.pinch_release_ratio <= 0.50
+
+    R_base_cam = cfg.camera_rotation_base()
+    teleop = ht.PinchClutchTeleop(R_base_cam, cfg.teleop)
+    pivot = np.array([0.22, -0.33, 0.20])
+    T_tcp_0 = np.eye(4)
+    T_tcp_0[:3, :3] = np.diag([1., -1., -1.])
+    T_tcp_0[:3, 3] = pivot + np.array([0.0, 0.0, 0.025])
+    teleop.reset(T_tcp_0, pivot)
+
+    # Simulate controller stopped at +18 deg camera yaw (behind commanded target)
+    R_actual_delta = R_base_cam @ Rotation.from_euler("y", 18.0, degrees=True).as_matrix() @ R_base_cam.T
+    T_stopped = T_tcp_0.copy()
+    T_stopped[:3, :3] = R_actual_delta @ T_tcp_0[:3, :3]
+    T_stopped[:3, 3] = pivot + R_actual_delta @ (T_tcp_0[:3, 3] - pivot)
+
+    calls = []
+
+    class FakeStopArm:
+        def request(self, key, **kw):
+            calls.append((key, kw))
+            return SimpleNamespace(success=True)
+
+        def tcp(self):
+            return scan.as_pose(T_stopped), 2
+
+    ui_ctrl._halt_servol_and_sync(FakeStopArm(), teleop)
+    assert calls == [("move_stop", {"timeout": 0.5, "stop_mode": 1})]
+    _, yrp, _ = ht._clamp_camera_euler_yxz(
+        teleop.R_cam_current, cfg.teleop.max_yaw_deg, cfg.teleop.max_pitch_deg, cfg.teleop.max_roll_deg,
+    )
+    assert yrp[0] == pytest.approx(18.0, abs=0.3)

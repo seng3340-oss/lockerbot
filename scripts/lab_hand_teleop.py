@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+from threading import Event, Lock, Thread
 import time
 
 import cv2
@@ -46,19 +47,19 @@ HAND_CONNECTIONS = (
 @dataclass
 class TeleopParams:
     pinch_engage_ratio: float = 0.44
-    pinch_release_ratio: float = 0.58
-    pinch_debounce_s: float = 0.08
-    hand_loss_timeout_s: float = 0.40
-    deadzone_deg: float = 2.0
-    gain: float = 0.85
-    filter_alpha: float = 0.35
+    pinch_release_ratio: float = 0.49
+    pinch_debounce_s: float = 0.04
+    hand_loss_timeout_s: float = 0.12
+    deadzone_deg: float = 1.0
+    gain: float = 1.35
+    filter_alpha: float = 0.72
     max_yaw_deg: float = 110.0
     max_pitch_deg: float = 55.0
     max_roll_deg: float = 55.0
-    max_step_deg: float = 4.0
-    max_ang_speed_deg_s: float = 22.0
-    max_lin_speed_mm_s: float = 45.0
-    rate_hz: float = 18.0
+    max_step_deg: float = 14.0
+    max_ang_speed_deg_s: float = 70.0
+    max_lin_speed_mm_s: float = 160.0
+    rate_hz: float = 28.0
 
 
 @dataclass
@@ -265,6 +266,18 @@ class PinchClutchTeleop:
         self._R_hand_ref = None
         self._R_cam_ref = np.eye(3)
 
+    def sync_to_tcp(self, T_tcp_live):
+        """Realign internal orientation state to the actual robot TCP so re-pinching starts smoothly from stopped pose."""
+        R_tcp = np.asarray(T_tcp_live, float)[:3, :3]
+        R_delta_base = R_tcp @ self.T_tcp_0[:3, :3].T
+        R_cam = self.R_base_cam.T @ R_delta_base @ self.R_base_cam
+        R_clamped, _, _ = _clamp_camera_euler_yxz(
+            R_cam, self.params.max_yaw_deg, self.params.max_pitch_deg, self.params.max_roll_deg,
+        )
+        self.R_cam_current = R_clamped
+        self.R_cam_filtered = R_clamped.copy()
+        self._R_cam_ref = R_clamped.copy()
+
     def _target_from_cam_rot(self, R_cam_total):
         R_delta_base = self.R_base_cam @ R_cam_total @ self.R_base_cam.T
         T = np.eye(4)
@@ -462,6 +475,48 @@ def draw_hand_overlay(frame_bgr, obs, out, *, flip_preview=True):
         label = "HAND TRACKER READY"
     cv2.putText(vis, label, (12, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2, cv2.LINE_AA)
     return vis
+
+
+class LatestFrameCapture:
+    """Thread-safe wrapper draining a VideoCapture continuously so read() never delivers stale queued frames."""
+
+    def __init__(self, cap):
+        self._cap = cap
+        self._lock = Lock()
+        self._stop = Event()
+        self._frame = None
+        self._seq = 0
+        self._thread = Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            ok, frame = self._cap.read()
+            if ok and frame is not None:
+                with self._lock:
+                    self._frame = frame
+                    self._seq += 1
+            else:
+                self._stop.wait(0.01)
+
+    def read(self, wait_s=0.15):
+        deadline = time.monotonic() + wait_s
+        while True:
+            with self._lock:
+                if self._frame is not None:
+                    return True, self._frame.copy()
+            if self._stop.is_set() or time.monotonic() >= deadline:
+                return False, None
+            time.sleep(0.005)
+
+    def isOpened(self):
+        return bool(not self._stop.is_set() and self._cap.isOpened())
+
+    def release(self):
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._cap.release()
 
 
 def _main():

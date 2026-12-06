@@ -20,6 +20,7 @@ from scipy.spatial.transform import Rotation
 from return_selection_dev.unknown_object_sim import collision, geometry, robot, scene
 from scripts.lab_hand_teleop import (
     InspectCameraConfig,
+    LatestFrameCapture,
     MediaPipeHandTracker,
     PinchClutchTeleop,
     draw_hand_overlay,
@@ -124,7 +125,7 @@ def validate_teleop_target(T_tcp_target, q_seed, world, geo, sim_mount, flange_t
     return True, q_next, "OK"
 
 
-def _open_capture(device_spec, *, width=640, height=480):
+def _open_capture(device_spec, *, width=640, height=480, latest_only=False):
     source = resolve_camera_device(device_spec)
     if source is None:
         return None
@@ -136,7 +137,29 @@ def _open_capture(device_spec, *, width=640, height=480):
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    return cap
+    return LatestFrameCapture(cap) if latest_only else cap
+
+
+def _make_servo_params(teleop_cfg):
+    return SimpleNamespace(
+        max_speed=float(teleop_cfg.max_lin_speed_mm_s),
+        max_ang_speed=float(teleop_cfg.max_ang_speed_deg_s),
+        accel=max(500.0, float(teleop_cfg.max_lin_speed_mm_s) * 4.5),
+        ang_accel=max(360.0, float(teleop_cfg.max_ang_speed_deg_s) * 6.0),
+    )
+
+
+def _halt_servol_and_sync(arm, teleop):
+    """Stop ongoing servol motion right away when clutch releases and align teleop to actual TCP pose."""
+    try:
+        arm.request("move_stop", timeout=0.5, stop_mode=1)
+    except RuntimeError:
+        pass
+    try:
+        curr_pose, _ = arm.tcp()
+        teleop.sync_to_tcp(as_matrix(curr_pose))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class UnknownInspectController:
@@ -350,8 +373,11 @@ class UnknownInspectController:
             self._move_joint_checked(present_pose, held_width, goal_joints=present_joints, speed=14.0)
 
             # 3. Open laptop hand webcam, optional floor inspection camera, and Doosan servol stream.
-            hand_cap = _open_capture(self.config.hand_camera, width=640, height=480)
-            inspect_cap = _open_capture(self.config.device, width=640, height=480) if self.config.device is not None else None
+            hand_cap = _open_capture(self.config.hand_camera, width=640, height=480, latest_only=True)
+            inspect_cap = (
+                _open_capture(self.config.device, width=640, height=480, latest_only=True)
+                if self.config.device is not None else None
+            )
             if hand_cap is not None:
                 tracker = self.tracker_factory()
 
@@ -375,12 +401,7 @@ class UnknownInspectController:
             teleop = PinchClutchTeleop(self.config.camera_rotation_base(), self.config.teleop)
             pivot = self.config.pivot_base_m()
             teleop.reset(T_tcp_0, pivot)
-            servo_params = SimpleNamespace(
-                max_speed=self.config.teleop.max_lin_speed_mm_s,
-                max_ang_speed=self.config.teleop.max_ang_speed_deg_s,
-                accel=320.0,
-                ang_accel=160.0,
-            )
+            servo_params = _make_servo_params(self.config.teleop)
             period = 1.0 / max(5.0, float(self.config.teleop.rate_hz))
             inspect_placeholder = _make_placeholder_frame(
                 "Inspection Camera Not Connected",
@@ -438,8 +459,7 @@ class UnknownInspectController:
                 if slip_warning:
                     status_msg = f"파지 폭 변화 감지({live_w:.1f} mm) · 회전 일시 중단"
                     if servol is not None and was_moving:
-                        curr_pose, _ = self.arm.tcp()
-                        servol.publish_servol(curr_pose, servo_params, scale=0.4)
+                        _halt_servol_and_sync(self.arm, teleop)
                         was_moving = False
                 elif out.should_move and out.target_T_tcp is not None:
                     q_live = np.asarray(self.arm.request("joints").pos, float)
@@ -451,8 +471,7 @@ class UnknownInspectController:
                         limit_hit = True
                         status_msg = f"안전 한계 도달 · {reason}"
                         if servol is not None and was_moving:
-                            curr_pose, _ = self.arm.tcp()
-                            servol.publish_servol(curr_pose, servo_params, scale=0.4)
+                            _halt_servol_and_sync(self.arm, teleop)
                             was_moving = False
                     elif servol is not None:
                         servol.publish_servol(as_pose(out.target_T_tcp), servo_params, scale=1.0)
@@ -461,8 +480,7 @@ class UnknownInspectController:
                     else:
                         status_msg = f"{out.status_text} (자율 모드에서 로봇 추종)"
                 elif servol is not None and was_moving:
-                    curr_pose, _ = self.arm.tcp()
-                    servol.publish_servol(curr_pose, servo_params, scale=0.4)
+                    _halt_servol_and_sync(self.arm, teleop)
                     was_moving = False
 
                 self._update_status(
@@ -550,7 +568,7 @@ def run_in_place_hand_teleop_test(argv=None):
         sim_mount = geometry.invert(robot.flange_pose(q_0)) @ T_flange_0 @ mount
         pivot = T_tcp_0[:3, 3].copy()
 
-        cap = _open_capture(cfg.hand_camera, width=640, height=480)
+        cap = _open_capture(cfg.hand_camera, width=640, height=480, latest_only=True)
         if cap is None:
             raise RuntimeError(f"손 추적 웹캠을 열지 못했습니다: {cfg.hand_camera}")
         tracker = MediaPipeHandTracker()
@@ -558,12 +576,7 @@ def run_in_place_hand_teleop_test(argv=None):
 
         teleop = PinchClutchTeleop(cfg.camera_rotation_base(), cfg.teleop)
         teleop.reset(T_tcp_0, pivot)
-        servo_params = SimpleNamespace(
-            max_speed=cfg.teleop.max_lin_speed_mm_s,
-            max_ang_speed=cfg.teleop.max_ang_speed_deg_s,
-            accel=320.0,
-            ang_accel=160.0,
-        )
+        servo_params = _make_servo_params(cfg.teleop)
         period = 1.0 / max(5.0, float(cfg.teleop.rate_hz))
         was_moving = False
         print(
@@ -591,15 +604,13 @@ def run_in_place_hand_teleop_test(argv=None):
                     out.limit_hit = True
                     out.status_text = f"LIMIT: {reason}"
                     if was_moving:
-                        curr_pose, _ = arm.tcp()
-                        servol.publish_servol(curr_pose, servo_params, scale=0.4)
+                        _halt_servol_and_sync(arm, teleop)
                         was_moving = False
                 else:
                     servol.publish_servol(as_pose(out.target_T_tcp), servo_params, scale=1.0)
                     was_moving = True
             elif was_moving:
-                curr_pose, _ = arm.tcp()
-                servol.publish_servol(curr_pose, servo_params, scale=0.4)
+                _halt_servol_and_sync(arm, teleop)
                 was_moving = False
 
             if not args.no_window:

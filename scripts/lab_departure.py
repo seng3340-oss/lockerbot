@@ -730,10 +730,18 @@ class Departure:
         """
         import lab_drawer_space as space
         import lab_entry as lab
+        from lab_entry_vision import LabVisionError
 
         m, floor, obj = self.motion, self.floors[level], occupancy.objects[index]
         robot = m.robot
-        seen = [d for d in lab.scan_with_retries(self.vision, robot, self.calibration)
+        try:
+            raw_seen = lab.scan_with_retries(self.vision, robot, self.calibration, require_axis=False)
+        except LabVisionError as error:
+            if "안정되지 않았습니다" in str(error):
+                print(f"[반환 정밀 위치 생략] {obj.label}: {error} → 서랍 관측 결과로 바로 집습니다.", flush=True)
+                return plan, None
+            raise
+        seen = [d for d in raw_seen
                 if d.label == obj.label and math.dist(d.xyz[:2], plan["center"]) <= REFINE_MATCH_MM and len(d.footprint) >= 3]
         if len(seen) != 1:
             raise ItemMotionError(f"{obj.label}: 물품 스캔에서 물품을 {len(seen)}개 찾았습니다(1개여야 함).",

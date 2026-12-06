@@ -404,14 +404,17 @@ def tray_ceiling(teaching):
     return min(teaching[name]["tcp"][2] for name in ("tray_corner_a", "tray_corner_b")) + TRAY_ITEM_MAX_HEIGHT_MM
 
 
-def scan_with_retries(vision, robot, calibration, attempts=4, *, max_z_mm=None):
+def scan_with_retries(vision, robot, calibration, attempts=4, *, max_z_mm=None, require_axis=True):
     """이동 직후에는 깊이 영상이 불안정할 수 있어, 잠시 안정시킨 뒤 일시적 실패만 다시 시도한다."""
     from lab_entry_vision import LabVisionError, LabVisionTimeout
 
     time.sleep(1.5)  # 도착 직후 자동 노출·깊이 안정화
     for attempt in range(1, attempts + 1):
         try:
-            return vision.scan_items(robot, calibration, finger_opening_mm=RG2_IDLE_OPENING / 10., max_base_z_mm=max_z_mm)
+            kwargs = {"finger_opening_mm": RG2_IDLE_OPENING / 10., "max_base_z_mm": max_z_mm}
+            if not require_axis:
+                kwargs["require_axis"] = False
+            return vision.scan_items(robot, calibration, **kwargs)
         except (LabVisionError, LabVisionTimeout) as error:
             if attempt == attempts:
                 raise

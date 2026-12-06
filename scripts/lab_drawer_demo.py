@@ -1,0 +1,185 @@
+"""Standalone drawer demo commands for video recording (no face/voice/card cycle required).
+
+1. Space-clearing wall-push store (e.g. push candy_can + ear_phone_case in drawer 2, store car_key from tray):
+       bash scripts/run_lockerbot_lab.sh --demo-push-store
+       bash scripts/run_lockerbot_lab.sh --demo-push-store --level 2 --item car_key
+
+2. Wall-adjacent press-and-pull retrieval (e.g. pull candy_can away from wall in drawer 2 and place on tray):
+       bash scripts/run_lockerbot_lab.sh --demo-pull-retrieve
+       bash scripts/run_lockerbot_lab.sh --demo-pull-retrieve --level 2 --item candy_can
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import lab_entry as lab  # noqa: E402
+
+
+def _setup_environment(args):
+    lab.configure_imports()
+    import lab_drawer_space as space
+    from lab_entry_vision import LabVision
+    from track_card import load_calibration
+    from track_card_v5 import load_views, prepare_handover
+
+    poses = load_views(args.poses)
+    calibration = load_calibration(args.calibration)
+    floors = space.load_space(args.space_file)
+    if args.level not in floors:
+        raise RuntimeError(f"{args.level}층 서랍 바닥 교시가 {args.space_file}에 없습니다.")
+
+    vision = LabVision(
+        None,
+        args.card_weights,
+        args.item_weights,
+        preview=not args.no_preview,
+        load_face=False,
+    )
+    robot = lab.open_robot(args)
+    try:
+        prepare_handover(robot, poses, opening=str(lab.RG2_IDLE_OPENING))
+        robot.require_path_start(poses["waiting"])
+        teaching = lab.model_teaching(
+            robot,
+            poses["card_view"],
+            calibration,
+            lab.MODEL_ANCHOR_LEVEL,
+            include_drawer_center=False,
+            include_card_drop=False,
+        )
+        motion = lab.LabMotion(robot, teaching, args.drawer_io)
+        motion.soft_grip = not args.no_soft_grip
+        motion.wall_push = args.mode == "push-store"
+        return robot, vision, poses, teaching, calibration, floors, motion
+    except BaseException:
+        vision.close()
+        robot.close()
+        raise
+
+
+def run_push_store(args):
+    from track_card_v5 import prepare_handover
+
+    robot, vision, poses, teaching, calibration, floors, motion = _setup_environment(args)
+    try:
+        motion.wall_push = True
+        motion.taught("tray_scan")
+        detections = lab.scan_with_retries(
+            vision, robot, calibration, max_z_mm=lab.tray_ceiling(teaching),
+        )
+        print(f"[트레이 스캔] 감지 물품: {[d.label for d in detections]}", flush=True)
+        if args.item:
+            detections = [d for d in detections if d.label == args.item]
+        if not detections:
+            target_desc = f"'{args.item}'" if args.item else "등록 물품"
+            raise RuntimeError(f"트레이에서 {target_desc}을(를) 찾지 못했습니다.")
+
+        storage = None
+        if args.save_db:
+            import lab_dialog
+            storage = lab.open_storage(args.db, args.user, lab_dialog.display_name(args.user))
+
+        def save(label, kind, location):
+            print(f"[수납 완료] {label} → {location}", flush=True)
+            if storage is not None:
+                lab.record_store(storage, args.user, label, kind, location)
+
+        failures = motion.store_items_planned(
+            detections,
+            (args.level,),
+            floors,
+            vision,
+            calibration,
+            args.contact_z,
+            save,
+        ) or []
+        if failures:
+            print(f"[수납 미완료] {failures}", flush=True)
+        else:
+            print(f"[시연 완료] {args.level}층 공간 확보 수납을 마쳤습니다.", flush=True)
+    except Exception:
+        motion.recover_open_drawer(floors)
+        raise
+    finally:
+        try:
+            prepare_handover(robot, poses, opening=str(lab.RG2_IDLE_OPENING))
+        except Exception as err:  # noqa: BLE001
+            print(f"[복귀 경고] 대기 자세 이동 실패: {err}", flush=True)
+        vision.close()
+        robot.close()
+
+
+def run_pull_retrieve(args):
+    from lab_departure import DepartureMotion
+    from track_card_v5 import prepare_handover
+
+    robot, vision, poses, teaching, calibration, floors, motion = _setup_environment(args)
+    drawer_opened = False
+    try:
+        dep = DepartureMotion(motion, vision, calibration, floors, correction=args.contact_z)
+        dep.prepare_tray()
+        motion.drawer(args.level, True)
+        drawer_opened = True
+        dep.return_item(args.level, args.item)
+        print(f"[시연 완료] {args.level}층 '{args.item}' 벽면 당겨 꺼내기를 마쳤습니다.", flush=True)
+    finally:
+        if drawer_opened:
+            try:
+                motion.drawer(args.level, False)
+            except Exception as err:  # noqa: BLE001
+                print(f"[서랍 닫기 복구] {err}", flush=True)
+                motion.recover_open_drawer(floors)
+        try:
+            prepare_handover(robot, poses, opening=str(lab.RG2_IDLE_OPENING))
+        except Exception as err:  # noqa: BLE001
+            print(f"[복귀 경고] 대기 자세 이동 실패: {err}", flush=True)
+        vision.close()
+        robot.close()
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mode", choices=("push-store", "pull-retrieve"),
+                        help="push-store: 2층 공간 확보 밀기 후 트레이 물건 수납 | pull-retrieve: 2층 벽면 물건 눌러 당겨 꺼내기")
+    parser.add_argument("--level", type=int, choices=(1, 2), default=2, help="대상 서랍 층 (기본 2)")
+    parser.add_argument("--item", default=None,
+                        help="push-store: 특정 품목만 수납(생략 시 트레이 전체) | pull-retrieve: 꺼낼 품목(기본 candy_can)")
+    parser.add_argument("--user", default="jihwan", help="--save-db 사용 시 기록할 사용자 ID (기본 jihwan)")
+    parser.add_argument("--save-db", action="store_true", help="수납 결과를 SQLite DB에도 기록")
+    parser.add_argument("--db", type=Path, default=Path.home() / ".local/state/lockerbot/lab.sqlite3")
+    parser.add_argument("--prefix", default="/dsr01/dsr_controller2")
+    parser.add_argument("--drawer-io", choices=("controller", "tool"), default="controller")
+    parser.add_argument("--contact-z", type=float, default=-10.0)
+    parser.add_argument("--no-soft-grip", action="store_true")
+    parser.add_argument("--no-preview", action="store_true", default=True)
+    parser.add_argument("--space-file", type=Path, default=lab.SPACE_FILE)
+    parser.add_argument("--poses", type=Path, default=lab.PERCEPTION_CONFIG / "handover_poses_v5.json")
+    parser.add_argument("--calibration", type=Path, default=lab.PERCEPTION_CONFIG / "handover_hand_eye.json")
+    parser.add_argument("--face-models", type=Path, default=lab.FACE_MODELS)
+    parser.add_argument("--face-camera", default=None)
+    parser.add_argument("--card-weights", type=Path, default=lab.CARD_WEIGHTS)
+    parser.add_argument("--item-weights", type=Path, default=lab.ITEM_WEIGHTS)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.mode == "pull-retrieve" and not args.item:
+        args.item = "candy_can"
+    if args.mode == "push-store":
+        run_push_store(args)
+    else:
+        run_pull_retrieve(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -205,7 +205,7 @@ svg.mk{width:16px;height:16px;flex:none}
 .roster .foot{font-size:13px;color:var(--t3)}
 
 /* ---------- task ---------- */
-#v-task{flex-direction:column;gap:16px}
+#v-task{position:relative;flex-direction:column;gap:16px}
 .t-head{display:flex;align-items:center;gap:20px;height:96px;flex:none;padding:0 20px 0 12px;background:var(--g1);border:1px solid var(--hair);border-radius:var(--r-card)}
 .t-head .badge{width:56px;flex:none;box-shadow:none}
 .t-head .badge .nm{display:none}
@@ -394,10 +394,16 @@ svg.mk{width:16px;height:16px;flex:none}
 .grid li{align-items:flex-start}
 .grid .badge{flex:none;width:100%}
 
-/* 작업 화면: 관측·스캔 중 카메라(물품 인식 박스) */
-.t-cam{flex:1 1 auto;min-height:0;max-height:360px;border:1px solid var(--hair);border-radius:var(--r-card);background:var(--g1)}
+/* 작업 화면: 관측·스캔 중 카메라(16:9 고정 비율 플로팅 카드 — 컴포넌트 밀림 방지) */
+.t-cam{
+  position:absolute;left:50%;bottom:74px;transform:translateX(-50%);z-index:6;
+  width:min(448px,calc(100% - 24px));margin:0;padding:10px 12px 12px;gap:8px;
+  border:1px solid var(--hair2);border-radius:var(--r-card);
+  background:rgba(255,255,255,.97);box-shadow:0 16px 36px rgba(24,42,63,.22);
+  backdrop-filter:blur(8px);
+}
 .t-cam[hidden]{display:none}
-.t-cam .drawer-preview{min-height:200px}
+.t-cam .drawer-preview{aspect-ratio:16/9;min-height:0;width:100%}
 
 /* 관리자 HMI: 미인증 물체 보관함(수직 RGB + 외곽선 + 3D 점군) */
 .fl3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}

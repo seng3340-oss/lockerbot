@@ -109,3 +109,26 @@ def test_voice_ontology_kinds_and_purposes_match_ttl():
     ttl_aliases = {(r["kind"], r["alias"]) for r in lexicon}
     for key, item in voice["items"].items():
         assert {(key, a) for a in item["aliases"]} <= ttl_aliases, key
+
+
+def test_kind_of_and_stored_items_support_english_db_class_names():
+    w = WorldModel()
+    w.load_records([
+        ("jihwan", "유지환", "AT_WORK", [
+            {"item_id": "jihwan_lip_balm", "name": "lip_balm", "kind": "BELONGING",
+             "status": "STORED", "location": "drawer:main:level:1"},
+            {"item_id": "jihwan_ear_phone_case", "name": "ear_phone_case", "kind": "BELONGING",
+             "status": "STORED", "location": "drawer:main:level:2"},
+            {"item_id": "jihwan_candy_can", "name": "candy_can", "kind": "BELONGING",
+             "status": "STORED", "location": "drawer:main:level:2"},
+            {"item_id": "jihwan_car_key", "name": "car_key", "kind": "BELONGING",
+             "status": "STORED", "location": "drawer:main:level:1"},
+        ]),
+    ])
+    rows = {row["item"]: row["kind"] for row in w.rows("stored_items", user="jihwan")}
+    assert rows == {
+        "jihwan_lip_balm": "lip",
+        "jihwan_ear_phone_case": "earphone",
+        "jihwan_candy_can": "candy_can",
+        "jihwan_car_key": "car_key",
+    }

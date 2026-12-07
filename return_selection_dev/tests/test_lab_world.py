@@ -52,6 +52,51 @@ class ArrivalFromWorldTests(unittest.TestCase):
         self.assertEqual("차키는 현재 보관 중이 아니에요.",
                          self.lab_world.answer_query("hojin", self.db, "ITEM_LOCATION", ["car_key"]))
 
+    def test_answer_query_handles_real_db_item_names_badge_slot_and_tray_items(self):
+        from datetime import datetime, timedelta, timezone
+        from lockerbot_storage import Storage
+        db_real = Path(self.tmp.name) / "real.sqlite3"
+        storage = Storage(db_real)
+        storage.initialize()
+        storage.register_user("jihwan", "유지환")
+        now = datetime.now(timezone.utc)
+        storage.record_attendance("jihwan", "CHECK_IN", event_id="ev-in", occurred_at=now)
+        for item_id, name, kind in (
+            ("jihwan_card", "jihwan_card", "ACCESS_CARD"),
+            ("jihwan_lip_balm", "lip_balm", "BELONGING"),
+            ("jihwan_ear_phone_case", "ear_phone_case", "BELONGING"),
+            ("jihwan_candy_can", "candy_can", "BELONGING"),
+        ):
+            storage.register_item(item_id, "jihwan", name, kind)
+        rows = {r["item_id"]: r for r in storage.list_items("jihwan")}
+        later = datetime.now(timezone.utc) + timedelta(seconds=1)
+        storage.record_item_result("jihwan", "jihwan_card", "STORE", outcome="SUCCESS",
+                                   target_location="badge-slot:jihwan", event_id="e1", occurred_at=later,
+                                   expected_updated_at=rows["jihwan_card"]["updated_at"])
+        storage.record_item_result("jihwan", "jihwan_lip_balm", "STORE", outcome="SUCCESS",
+                                   target_location="drawer:main:level:1", event_id="e2", occurred_at=later,
+                                   expected_updated_at=rows["jihwan_lip_balm"]["updated_at"])
+        storage.record_item_result("jihwan", "jihwan_ear_phone_case", "STORE", outcome="SUCCESS",
+                                   target_location="drawer:main:level:2", event_id="e3", occurred_at=later,
+                                   expected_updated_at=rows["jihwan_ear_phone_case"]["updated_at"])
+        storage.record_item_result("jihwan", "jihwan_candy_can", "RETURN", outcome="SUCCESS",
+                                   target_location="tray:1", event_id="e4", occurred_at=later,
+                                   expected_updated_at=rows["jihwan_candy_can"]["updated_at"])
+
+        # Even if query_type defaults to STORED_LIST, explicit query_items is still honored.
+        self.assertEqual(
+            "립밤은 1층 서랍에 있고, 이어폰은 2층 서랍에 보관 중이에요.",
+            self.lab_world.answer_query("jihwan", db_real, "STORED_LIST", ["lip", "earphone"]),
+        )
+        self.assertEqual(
+            "사탕캔은 현재 반환 트레이에 놓여 있어요.",
+            self.lab_world.answer_query("jihwan", db_real, "ITEM_LOCATION", ["candy_can"]),
+        )
+        self.assertEqual(
+            "출입증은 출입증 수납함에 있고, 립밤은 1층 서랍에, 이어폰은 2층 서랍에 보관 중이에요.",
+            self.lab_world.answer_query("jihwan", db_real, "STORED_LIST"),
+        )
+
 
 class WorkerCascadeTests(unittest.TestCase):
     def setUp(self):

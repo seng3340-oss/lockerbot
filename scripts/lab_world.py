@@ -63,8 +63,13 @@ def answer_query(user, db_path, query_type="STORED_LIST", query_items=()):
             return f"현재 근무 상태는 '{STATE_LABELS.get(att, att)}'입니다."
         stored = world.rows("stored_items", user=user)
         from lockerbot_voice.answers import format_item_location_query, format_stored_locations
-        if query_items and query_type in ("ITEM_LOCATION", None, ""):
-            return format_item_location_query(stored, query_items, locations=locs)
+        if query_items and query_type in ("ITEM_LOCATION", "STORED_LIST", None, ""):
+            tray_kinds = [
+                r["kind"]
+                for r in world.rows("all_user_items", user=user)
+                if r.get("status") == "ON_TRAY" and r.get("kind")
+            ]
+            return format_item_location_query(stored, query_items, locations=locs, tray_kinds=tray_kinds)
         return format_stored_locations(stored, locs)
     except Exception:  # noqa: BLE001
         return "현재 보관 기록을 조회할 수 없어요."

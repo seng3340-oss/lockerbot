@@ -78,7 +78,7 @@ class Scenario:
             if parsed.get("query_type") == "ATTENDANCE":
                 return result("QUERY", f"현재 {STATES[data['attendance']]}입니다.")
             kinds = parsed.get("query_items") or parsed.get("include") or []
-            if kinds and parsed.get("query_type") in ("ITEM_LOCATION", None, ""):
+            if kinds and parsed.get("query_type") in ("ITEM_LOCATION", "STORED_LIST", None, ""):
                 return result("QUERY", format_item_location_query(context["stored_items"], kinds, ITEMS))
             return result("QUERY", format_stored_locations(context["stored_items"]))
         reply = decide("", World(data["attendance"], tuple(data["stored"])), pending,

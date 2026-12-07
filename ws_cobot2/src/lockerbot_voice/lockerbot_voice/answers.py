@@ -87,33 +87,64 @@ def _join_korean_items(names):
     return f"{', '.join(names[:-1])}{conj} {names[-1]}"
 
 
+_DEFAULT_LOCATION_LABELS = {
+    "cabinet-top:temporary": "출입증 수납함",
+    "drawer:main:level:1": "1층 서랍",
+    "drawer:main:level:2": "2층 서랍",
+    "temp:1": "임시 적치 공간",
+    "tray:1": "반환 트레이",
+}
+
+
+def _location_label(location_id, raw_label=None, locations=None):
+    loc = location_id or ""
+    if raw_label and raw_label != loc:
+        return raw_label
+    mapped = (locations or {}).get(loc)
+    if mapped and mapped != loc:
+        return mapped
+    if loc.startswith("badge-slot:"):
+        return "출입증 수납함"
+    if loc in _DEFAULT_LOCATION_LABELS:
+        return _DEFAULT_LOCATION_LABELS[loc]
+    return raw_label or loc or "보관함"
+
+
 def _location_rank(location_id, label):
     loc = location_id or ""
-    if loc == "cabinet-top:temporary" or label == "출입증 수납함":
+    if loc == "cabinet-top:temporary" or loc.startswith("badge-slot:") or label == "출입증 수납함":
         return 0
     if loc == "drawer:main:level:1" or "1층" in label:
         return 1
     if loc == "drawer:main:level:2" or "2층" in label:
         return 2
-    return 3
+    if loc == "tray:1" or "트레이" in label:
+        return 3
+    return 4
 
 
 _ITEM_ORDER = {k: idx for idx, k in enumerate(ITEMS)}
 
 
-def format_stored_locations(rows, locations=None):
+def _display_item_name(row, catalog_names=ITEMS):
+    kind = row.get("kind")
+    raw_name = row.get("name") or ""
+    is_raw_ascii_id = any(ch.isascii() and ch.isalpha() for ch in raw_name)
+    if kind in catalog_names and (not raw_name or is_raw_ascii_id):
+        return catalog_names[kind]
+    return raw_name or catalog_names.get(kind, kind or "물품")
+
+
+def format_stored_locations(rows, locations=None, catalog_names=ITEMS):
     """Describe stored items naturally grouped by location without parenthetical dumps."""
     if not rows:
         return "현재 보관 중인 물품이 없어요."
     grouped = {}
     for index, row in enumerate(rows):
         loc_id = row.get("location") or ""
-        label = (row.get("loc_label")
-                 or (locations or {}).get(loc_id)
-                 or loc_id
-                 or "보관함")
+        label = _location_label(loc_id, row.get("loc_label"), locations)
         kind = row.get("kind")
-        name = row.get("name") or ITEMS.get(kind, kind or "물품")
+        name = _display_item_name(row, catalog_names)
         entry = grouped.setdefault(label, {"rank": (_location_rank(loc_id, label), index), "items": {}})
         entry["items"].setdefault(name, (_ITEM_ORDER.get(kind, len(_ITEM_ORDER)), index))
     ordered = sorted(grouped.items(), key=lambda pair: pair[1]["rank"])
@@ -133,16 +164,22 @@ def format_stored_locations(rows, locations=None):
     return ", ".join(clauses)
 
 
-def format_item_location_query(rows, kinds, catalog_names=ITEMS, locations=None):
-    """Describe requested items' storage locations and note any items not currently stored."""
+def format_item_location_query(rows, kinds, catalog_names=ITEMS, locations=None, *, tray_kinds=()):
+    """Describe requested items' storage locations and note any items on tray or not currently stored."""
     by_kind = {row.get("kind"): row for row in rows if row.get("kind")}
+    tray_set = set(tray_kinds)
     ordered = list(dict.fromkeys(kinds))
     found_rows = [by_kind[k] for k in ordered if k in by_kind]
-    missing = [k for k in ordered if k not in by_kind]
+    on_tray = [k for k in ordered if k not in by_kind and k in tray_set]
+    missing = [k for k in ordered if k not in by_kind and k not in tray_set]
     parts = []
     if found_rows:
-        parts.append(format_stored_locations(found_rows, locations))
-    for kind in missing:
-        name = catalog_names.get(kind, kind)
-        parts.append(f"{_with_topic(name)} 현재 보관 중이 아니에요.")
+        parts.append(format_stored_locations(found_rows, locations, catalog_names))
+    if on_tray:
+        names = [catalog_names.get(k, k) for k in on_tray]
+        parts.append(f"{_with_topic(_join_korean_items(names))} 현재 반환 트레이에 놓여 있어요.")
+    if missing:
+        names = [catalog_names.get(k, k) for k in missing]
+        verb = "보관 중이 아니에요."
+        parts.append(f"{_with_topic(_join_korean_items(names))} 현재 {verb}")
     return " ".join(parts) if parts else "현재 보관 중인 물품이 없어요."

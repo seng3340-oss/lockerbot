@@ -90,3 +90,17 @@ def test_format_item_location_query_reports_found_and_missing():
     assert format_item_location_query(rows, ["car_key"]) == "차키는 1층 서랍에 보관 중이에요."
     assert (format_item_location_query(rows, ["car_key", "lip", "earphone"])
             == "차키는 1층 서랍에 있고, 립밤은 2층 서랍에 보관 중이에요. 이어폰은 현재 보관 중이 아니에요.")
+
+
+def test_format_location_query_normalizes_db_ids_badge_slots_and_tray_items():
+    rows = [
+        {"kind": "badge", "name": "jihwan_card", "location": "badge-slot:jihwan"},
+        {"kind": "lip", "name": "lip_balm", "location": "drawer:main:level:1"},
+        {"kind": "earphone", "name": "ear_phone_case", "location": "drawer:main:level:2"},
+    ]
+    assert (format_item_location_query(rows, ["lip", "earphone"])
+            == "립밤은 1층 서랍에 있고, 이어폰은 2층 서랍에 보관 중이에요.")
+    assert (format_stored_locations(rows)
+            == "출입증은 출입증 수납함에 있고, 립밤은 1층 서랍에, 이어폰은 2층 서랍에 보관 중이에요.")
+    assert (format_item_location_query(rows[:2], ["lip", "earphone"], tray_kinds=["earphone"])
+            == "립밤은 1층 서랍에 보관 중이에요. 이어폰은 현재 반환 트레이에 놓여 있어요.")

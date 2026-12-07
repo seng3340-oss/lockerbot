@@ -486,6 +486,9 @@ class Pipeline:
 def build_pipeline(name, router=None, env_file=None, model=None, laya_threshold=0.6,
                    confidence_threshold=0.85, confirm_on_asr_correction=True):
     """name: rules+neuro | neuro_symbolic | rules+formalizer | rules+gpt | rules+laya+gpt | laya-v1 | gpt-v1 | rules"""
+    if name == "rules+j":
+        from .final_j import FinalJPipeline
+        return FinalJPipeline(env_file=env_file, model=model)
     stages = []
     if name.startswith("rules") or name == "neuro_symbolic":
         stages.append(("rules", rules_stage))
@@ -570,4 +573,4 @@ def _gpt_v1(env_file):
     return call
 
 
-PIPELINES = ("rules+neuro", "neuro_symbolic", "rules+formalizer", "rules+gpt", "rules+laya+gpt", "gpt-v1", "laya-v1", "rules")
+PIPELINES = ("rules+j", "rules+neuro", "neuro_symbolic", "rules+formalizer", "rules+gpt", "rules+laya+gpt", "gpt-v1", "laya-v1", "rules")

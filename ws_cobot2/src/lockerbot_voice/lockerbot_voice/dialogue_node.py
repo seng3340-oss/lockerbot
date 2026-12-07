@@ -72,7 +72,7 @@ class DialogueNode(Node):
         self.audio_source = p("audio_source", "mic").value
         self.audio_file = p("audio_file", "").value
         self.mic_device = p("mic_device", "").value
-        self.interpreter_name = p("interpreter", "rules+neuro").value
+        self.interpreter_name = p("interpreter", "rules+j").value
         self.stt_backend = p("stt_backend", "whisper").value
         self.confidence_threshold = p("confidence_threshold", 0.85).value
         self.confirm_on_asr_correction = p("confirm_on_asr_correction", True).value
@@ -80,7 +80,8 @@ class DialogueNode(Node):
         if not self.openai_env:     # default: <lockerbot repo>/.env (same file the lab scripts use)
             candidate = model_dir(self.models).parents[1] / ".env"
             self.openai_env = str(candidate) if candidate.is_file() else ""
-        self.gpt_model = p("gpt_model", "gpt-4o").value
+        default_model = "gpt-4o-2024-08-06" if self.interpreter_name == "rules+j" else "gpt-4o"
+        self.gpt_model = p("gpt_model", default_model).value
         self.laya_threshold = p("laya_threshold", 0.6).value
         self.listen_timeout = p("listen_timeout_sec", 12.0).value
         self.answer_timeout = p("answer_timeout_sec", 15.0).value
@@ -226,6 +227,7 @@ class DialogueNode(Node):
                 stt_backend=self.stt_backend,
                 env_file=self.openai_env or None,
                 bias_prompt=self.build_stt_bias_prompt,
+                stt_model="whisper-1" if self.interpreter_name == "rules+j" else None,
             )
         except Exception as error:  # noqa: BLE001 - keep text input working without audio
             self.get_logger().error(f"음성 입력을 켜지 못했어요 ({error}). ~/text_input 으로만 동작합니다.")
@@ -524,7 +526,11 @@ class DialogueNode(Node):
         parsed = self.resolve_arrival(parsed)
         if arrival and parsed.get("intent") in ("CHECK_IN", "RESUME"):
             goal = {**goal, "macro": parsed["intent"]}
-        plan = plan_goal(goal, parsed, self.pending)
+        if self.interpreter_name == "rules+j":
+            from .final_j_plan import plan_goal as plan_j_goal
+            plan = plan_j_goal(goal, parsed, self.pending)
+        else:
+            plan = plan_goal(goal, parsed, self.pending)
         self.get_logger().info(f"의도 {parsed} 목표 {goals.format_goal(goal)} -> {plan.kind} {plan.task_type} "
                                f"({time.perf_counter() - started:.2f}s)")
         self.publish_status("plan", parsed=parsed, plan=plan.__dict__)

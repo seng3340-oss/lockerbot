@@ -1,4 +1,4 @@
-"""ros2 launch lockerbot_voice voice.launch.py [mock_task_manager:=true] [interpreter:=rules+formalizer|rules+gpt|laya|openai|keyword]
+"""ros2 launch lockerbot_voice voice.launch.py [mock_task_manager:=true] [interpreter:=rules+j|rules+neuro|rules+formalizer|rules+gpt|laya|openai|keyword]
      [audio_source:=mic|file|none] [audio_file:=x.wav] [params:=voice.yaml] [python:=/path/to/python]
 
 dialogue_node runs with the voice venv python (default: <lockerbot>/.venv/bin/python when it exists)
@@ -47,7 +47,7 @@ def _setup(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("params", default_value="", description="dialogue_node 파라미터 yaml"),
-        DeclareLaunchArgument("interpreter", default_value="", description="rules+formalizer | rules+gpt | rules+laya+gpt | laya | openai | keyword"),
+        DeclareLaunchArgument("interpreter", default_value="", description="rules+j | rules+neuro | rules+formalizer | rules+gpt | rules+laya+gpt | laya | openai | keyword"),
         DeclareLaunchArgument("audio_source", default_value="", description="mic | file | none"),
         DeclareLaunchArgument("audio_file", default_value="", description="audio_source=file 용 WAV"),
         DeclareLaunchArgument("python", default_value="", description="dialogue_node 를 실행할 python"),

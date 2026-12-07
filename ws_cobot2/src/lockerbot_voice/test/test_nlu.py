@@ -28,10 +28,24 @@ def test_a_request_phrased_as_a_question_is_not_a_status_query(text):
     assert parsed["intent"] != "QUERY" and confident is False
 
 
-@pytest.mark.parametrize("text", ["내 립밤 어디 있어?", "차키 보관돼 있어?"])
+@pytest.mark.parametrize("text", ["내 립밤 어디 있어?", "내 립밤 어디있어?", "차키 보관돼 있어?"])
 def test_a_plain_status_question_is_still_a_query(text):
     parsed, confident = rules_stage(text)
     assert confident and parsed["intent"] == "QUERY"
+    assert parsed["query_type"] == "ITEM_LOCATION"
+    assert parsed["query_items"] == parsed["include"]
+
+
+def test_multi_item_and_stored_list_queries_set_explicit_query_type():
+    parsed, confident = rules_stage("립밤이랑 이어폰 어디있어?")
+    assert confident and parsed["intent"] == "QUERY"
+    assert parsed["query_type"] == "ITEM_LOCATION"
+    assert parsed["query_items"] == ["lip", "earphone"]
+
+    list_parsed, list_ok = rules_stage("내가 뭐 맡겼지?")
+    assert list_ok and list_parsed["intent"] == "QUERY"
+    assert list_parsed["query_type"] == "STORED_LIST"
+    assert list_parsed["query_items"] == []
 
 
 def test_rules_short_yes_no_only_when_plain():

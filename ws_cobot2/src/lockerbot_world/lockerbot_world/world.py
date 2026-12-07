@@ -108,6 +108,16 @@ class TBoxRules:
                 g.add(t)
 
 
+_DB_KIND_ALIASES = {
+    "lip_balm": "lip",
+    "ear_phone_case": "earphone",
+    "earphone_case": "earphone",
+    "candy_can": "candy_can",
+    "car_key": "car_key",
+    "access_card": "badge",
+}
+
+
 class WorldModel:
     def __init__(self, ontology=None, reasoner=None):
         self.base = Graph()
@@ -116,6 +126,10 @@ class WorldModel:
         self.reasoner = reasoner or default_reasoner()
         self.rules = TBoxRules(self.base)
         self.kind_by_word = self._lexicon()
+        for alias, kind in _DB_KIND_ALIASES.items():
+            self.kind_by_word.setdefault(alias, kind)
+        for kind in set(self.kind_by_word.values()):
+            self.kind_by_word.setdefault(kind, kind)
         self.location_by_id = {str(o): s for s, o in self.base.subject_objects(LB.locationId)}
         self.db_facts = Graph()
         # moved: item -> (location, status) told by the robot; home: item -> drawer it was taken from
@@ -133,12 +147,13 @@ class WorldModel:
         return words
 
     def kind_of(self, name, item_kind="BELONGING"):
-        """SQLite items.name ('립밤', '차키 2') -> kind key; ACCESS_CARD -> badge."""
+        """SQLite items.name ('립밤', 'lip_balm', '차키 2') -> kind key; ACCESS_CARD -> badge."""
         if item_kind == "ACCESS_CARD":
             return "badge"
-        compact = name.replace(" ", "")
+        compact = (name or "").replace(" ", "")
+        lowered = compact.lower()
         for word in sorted(self.kind_by_word, key=len, reverse=True):
-            if word in compact:
+            if word in compact or word in lowered:
                 return self.kind_by_word[word]
         return None
 

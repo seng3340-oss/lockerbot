@@ -80,6 +80,7 @@ _STATUS_QUERY = re.compile(
     r"(?:어디(?:에)?\s*(?:있|뒀|두었|보관)|"
     r"(?:등록|기록|처리|확인|보관)(?:은|는|이|가)?\s*(?:됐|되었|되어|돼\s*있|되나)|"
     r"(?:^|\s)있(?:어(?:요)?|나요|습니까|는지|는가)|"
+    r"뭐\s*(?:맡겼|보관|들어)|몇\s*층|"
     r"(?:언제|몇\s*시|어떻게)\b)"
 )
 _ACTION_REQUEST = re.compile(
@@ -125,7 +126,15 @@ def _rules_stage(text, pending=None):
     yes/no. Everything else goes to the next stage."""
     speech_act = non_action(text)
     if speech_act:
-        return {"intent": speech_act, "include": mentioned_items(text)}, True
+        items = mentioned_items(text)
+        if speech_act == "QUERY":
+            return {
+                "intent": "QUERY",
+                "include": items,
+                "query_type": "ITEM_LOCATION" if items else "STORED_LIST",
+                "query_items": items,
+            }, True
+        return {"intent": speech_act, "include": items}, True
     parsed = keyword_interpreter({"transcript": text, "pending_offer": ITEMS.get(pending, pending)})
     answer = short_answer(text)
     if answer and (pending or len(re.sub(r"[^가-힣]", "", text)) <= 4):

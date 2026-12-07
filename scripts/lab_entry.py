@@ -2285,9 +2285,6 @@ def inspect_drawer(panel, motion, args, restore_waiting, level, action, item_id=
 
 def _restore_cycle_to_waiting(robot, motion, poses, floors, dialog, panel, *, speech=None):
     """Ensure any open drawer is closed and return the arm to poses['waiting'] for the next wake-word cycle."""
-    from lab_stage_observation.entry import recovery_blocked
-    if recovery_blocked(motion):
-        return getattr(motion, "tray_result", None)
     from track_card_v4 import stop_if_needed
     from track_card_v5 import prepare_handover
 
@@ -2332,9 +2329,6 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
     import lab_dialog
     import lab_world
 
-    from lab_stage_observation.entry import recovery_blocked
-    if recovery_blocked(motion):
-        return getattr(motion, "tray_result", None)
     motion.last_failures = ()
     if panel:
         from track_card_v5 import prepare_handover
@@ -2490,34 +2484,26 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
     tell(f"맡길 물품이 있다면 {surface}에 놓아 주세요.")
     operator(f"{surface}에 물품을 배치했고 작업 공간에서 손을 뺐습니다.")
     try:
+        motion.taught("tray_scan")
+        detections = scan_with_retries(vision, robot, calibration, max_z_mm=tray_ceiling(teaching))
+        print(f"[{surface} 스캔 · BASE mm] {detections}", flush=True)
         save = lambda item_label, kind, location: record_store(storage, user, item_label, kind, location)
-        if getattr(args, "active_stage_observation", False):
-            from lab_stage_observation.entry import run_storage
-            tray_result = run_storage(args, motion=motion, vision=vision, calibration=calibration,
-                                      teaching=teaching, floors=floors, record=save, dialog=dialog)
-            item_failures = tray_result.item_failures()
-        else:
-            motion.taught("tray_scan")
-            detections = scan_with_retries(vision, robot, calibration, max_z_mm=tray_ceiling(teaching))
-            print(f"[{surface} 스캔 · BASE mm] {detections}", flush=True)
-            if panel and detections:
-                panel.update(step="store")
-            if args.drawer_plan:
-                import lab_drawer_space as space
+        if panel and detections:
+            panel.update(step="store")
+        if args.drawer_plan:
+            import lab_drawer_space as space
 
-                level_order = (args.level, *(lv for lv in space.LEVELS if lv != args.level))
-                item_failures = motion.store_items_planned(detections, level_order, floors, vision, calibration, args.contact_z, save) or []
-            else:
-                item_failures = motion.store_items(detections, args.level, args.contact_z, save) or []
+            level_order = (args.level, *(lv for lv in space.LEVELS if lv != args.level))
+            item_failures = motion.store_items_planned(detections, level_order, floors, vision, calibration, args.contact_z, save) or []
+        else:
+            item_failures = motion.store_items(detections, args.level, args.contact_z, save) or []
         session_failures.extend(item_failures)
     except Exception as error:  # noqa: BLE001
-        if recovery_blocked(motion):
-            raise  # 능동 경로의 원예외를 보존하고 자동 서랍/복귀 동작을 추가하지 않는다.
         print(f"[물품 보관 실패] {error}", flush=True)
         session_failures.extend(getattr(motion, "last_failures", ()) or ["물품"])
         motion.recover_open_drawer(floors)
 
-    if not recovery_blocked(motion) and not getattr(args, "no_unknown_scan", False) and getattr(vision, "_source", None) is not None:
+    if not getattr(args, "no_unknown_scan", False) and getattr(vision, "_source", None) is not None:
         try:
             from scripts.lab_unknown_scan import run_integrated_unknown_storage
 
@@ -2536,25 +2522,20 @@ def run_session(args, robot, vision, dialog, poses, motion, teaching, calibratio
     unique_failures = list(dict.fromkeys(session_failures))
     if "출입증" not in unique_failures:
         storage.record_attendance(user, task, event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc))
-    if recovery_blocked(motion):
-        return getattr(motion, "tray_result", None)
     if unique_failures:
         failed_spoken = ", ".join(ITEM_NAMES.get(f, f) for f in unique_failures)
         _restore_cycle_to_waiting(
             robot, motion, poses, floors, dialog, panel,
             speech=f"{with_object_particle(failed_spoken)} 보관하지 못했어요. 처음 자세로 돌아가 기다릴게요.",
         )
-        return tray_result if getattr(args, "active_stage_observation", False) else None
+        return
     _restore_cycle_to_waiting(
         robot, motion, poses, floors, dialog, panel,
         speech=f"{display}님, 모두 마쳤어요. 오늘도 좋은 하루 보내세요!",
     )
-    return tray_result if getattr(args, "active_stage_observation", False) else None
 
 
 def run(args):
-    from lab_stage_observation.entry import prepare_entry, recovery_blocked, report_stopped
-    prepare_entry(args)  # 카메라/로봇 생성과 준비 동작 이전의 명시 설정 검사.
     from lab_entry_vision import LabVision
     from track_card import angular_error, load_calibration
     from track_card_v4 import stop_if_needed
@@ -2589,8 +2570,6 @@ def run(args):
         current, _ = robot.tcp()
         if angular_error(robot.flange(), current) > 2.:
             raise RuntimeError("활성 grip TCP의 회전축이 저장된 v5 조건과 다릅니다.")
-        from lab_stage_observation.entry import live_preflight
-        live_preflight(args, vision=vision, robot=robot, calibration=calibration, teaching=teaching)
         if args.card_view_dx or args.card_view_tilt:
             from lab_model_layout import shifted_card_view
             poses["card_view"] = shifted_card_view(poses["card_view"], current, robot.flange(), calibration,
@@ -2620,23 +2599,18 @@ def run(args):
         motion.card_vision, motion.card_calibration = vision, calibration
         while True:
             try:
-                session_result = run_session(args, robot, vision, dialog, poses, motion, teaching, calibration, holder, floors, panel, tell)
+                run_session(args, robot, vision, dialog, poses, motion, teaching, calibration, holder, floors, panel, tell)
             except Exception as error:  # noqa: BLE001
                 import traceback
 
-                if recovery_blocked(motion):
-                    raise
                 print(f"[사이클 복구] 예외 발생 — 상태를 원복하고 호출어 대기로 돌아갑니다: {error}", file=sys.stderr, flush=True)
                 traceback.print_exc()
                 _restore_cycle_to_waiting(
                     robot, motion, poses, floors, dialog, panel,
                     speech="작업 중 문제가 생겨 상태를 정리하고 처음 자세로 돌아갈게요. 다시 불러 주세요.",
                 )
-            if recovery_blocked(motion):
-                return report_stopped(motion, panel)  # 다음 사이클 준비 없이 상태/결과 전달.
             if getattr(args, "once", False):
-                # 정상 복귀가 가능해도 부분 수납 결과를 CLI 성공(None)으로 바꾸지 않는다.
-                return session_result if getattr(args, "active_stage_observation", False) else None
+                break
             time.sleep(5)
             if panel:
                 panel.update(phase="starting", user=None, task=None, message="", speech="", step=None, active_level=None)
@@ -2648,8 +2622,6 @@ def run(args):
                 stop_if_needed(robot)
             except RuntimeError as stop_error:
                 print(f"[로봇 상태] {stop_error}", file=sys.stderr)
-        if "motion" in locals() and recovery_blocked(motion):
-            report_stopped(motion, panel)
         raise
     finally:
         try:
@@ -2726,14 +2698,6 @@ def main():
     parser.add_argument("--prefix", default="/dsr01/dsr_controller2")
     parser.add_argument("--drawer-io", choices=("controller", "tool"))
     parser.add_argument("--level", choices=(1, 2), type=int, default=2)
-    parser.add_argument("--active-stage-observation", action="store_true",
-                        help="출근/복귀 물품 관측을 능동 다시점으로 교체(현장 설정·runtime 주입 및 --drawer-plan 필요)")
-    parser.add_argument("--tray-grasp-method", choices=("center_normal", "reflection"), default="center_normal",
-                        help="능동 관측 수납의 명시적 A/B 파지 방식(기본 A); 자동 전환 없음")
-    parser.add_argument("--stage-observation-config", type=Path,
-                        help="현장에서 확인한 후보·적응 한계·그리퍼 장착 설정 JSON")
-    parser.add_argument("--stage-observation-runtime", metavar="MODULE:FACTORY",
-                        help="기존 객체를 빌리는 ActiveEntryRuntime 생성 함수; native는 원본 이동/정지 검사 재사용")
     parser.add_argument("--drawer-plan", action="store_true",
                         help="교시한 서랍 바닥과 물품 윤곽으로 빈 자리를 검증해 배치(기본 중앙 슬롯 대신). 먼저 --teach-floor 필요")
     parser.add_argument("--floor-level", choices=(1, 2), type=int, default=None,
@@ -2766,18 +2730,6 @@ def main():
     parser.add_argument("--card-weights", type=Path, default=CARD_WEIGHTS)
     parser.add_argument("--item-weights", type=Path, default=ITEM_WEIGHTS)
     args = parser.parse_args()
-    if not any((args.execute, args.layout_preview, args.observe, args.teach, args.teach_floor,
-                args.drawer_cycle, args.review_drawer_views, args.voice_worker, args.teach_unknown_bin, args.active_stage_observation)):
-        parser.print_help()
-        return  # 기본 실행은 마이크/카메라/ROS/DB를 조회하거나 초기화하지 않는다.
-    if args.active_stage_observation:
-        if not args.execute:
-            parser.error("--active-stage-observation은 --execute의 출근/복귀 수납 경로에서만 선택합니다.")
-        try:
-            from lab_stage_observation.entry import prepare_entry
-            prepare_entry(args)
-        except (ValueError, TypeError, OSError, ImportError, AttributeError) as error:
-            parser.error(str(error))
     args.prefix = args.prefix.rstrip("/")
     args.ui = args.ui or args.ui_mic is not None
     if args.ui and args.ui_mic is None:
@@ -2937,31 +2889,20 @@ def main():
             print("[UI] 태블릿 마이크 사용: 태블릿에서 HTTPS로 접속해 '마이크 켜기'를 누르세요.", flush=True)
         with serve(args.web_panel, args.ui_host, args.ui_port, args.ui_cert, args.ui_key):
             try:
-                result = run(args)
-                if getattr(args, "active_stage_observation", False) and result is not None:
-                    return result
+                run(args)
             except (OSError, RuntimeError, ValueError) as error:
-                if getattr(args, "active_stage_observation", False):
-                    try:
-                        args.web_panel.update(phase="error", listening=None, message=str(error))
-                    except Exception:
-                        pass  # 표시 오류가 원래 장비/관측 예외를 대체하지 않는다.
-                    raise
                 args.web_panel.update(phase="error", listening=None)
                 args.web_panel.say("작업이 중단됐어요. 실행 노트북에서 상태를 확인해 주세요.")
                 print(f"[UI] {error}", file=sys.stderr)
             while True:
                 time.sleep(1)
     else:
-        return run(args)
+        run(args)
 
 
 if __name__ == "__main__":
-    # 직접 실행도 어댑터의 import lab_entry와 같은 본체/DIALOG를 공유한다.
-    sys.modules.setdefault("lab_entry", sys.modules[__name__])
     try:
-        from lab_stage_observation.entry import result_exit_code
-        sys.exit(result_exit_code(main()))
+        main()
     except EOFError:
         sys.exit("터미널 입력이 끊겨 시험을 종료합니다.")
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:

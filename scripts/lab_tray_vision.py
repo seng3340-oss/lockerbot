@@ -97,11 +97,6 @@ class _RobotCapture:
     def __getattr__(self, name):
         return getattr(self.robot, name)
 
-    def tcp(self):
-        value=self.robot.tcp()
-        self.latest_tcp=value[0]
-        return value
-
 
 class _ScanCapture:
     """원본 스캐너의 읽기/출력 인자를 관찰한다. 추론이나 프레임을 추가하지 않는다."""
@@ -112,80 +107,6 @@ class _ScanCapture:
             self._item_model = _ModelCapture(vision._item_model, diagnostics)
             self._tracker = _TrackerCapture(vision._tracker, diagnostics)
         self.depth = None
-        self.raw_found=None
-        self.active_detection=None
-        self.decisions={}
-        self.scan_options={}
-        self.finger_regions=None
-        self.gripper_pixels=None
-        self.native_clusters = None
-        self.grasp_checks = []
-
-    def _mask_point(self, mask, depth, intr, min_depth, max_depth):
-        point=self.vision._mask_point(mask,depth,intr,min_depth,max_depth)
-        if self.raw_found is not None and self.active_detection is not None:
-            raw=self.raw_found[self.active_detection]
-            removed=np.count_nonzero((raw["mask"]>0)&(mask==0))
-            mostly=2*removed>=max(1,cv2.countNonZero(raw["mask"]))
-            reason="depth_missing" if point is None else "grasp_unavailable"
-            if mostly and point is None:
-                reason="gripper_excluded"
-            if point is not None and self.scan_options.get("max_base_z_mm") is not None:
-                base=self.vision._tracker.transform_points(point,self.robot.latest,self.scan_calibration)
-                if base[2]>self.scan_options["max_base_z_mm"]:
-                    reason="height_excluded"
-            self.decisions[self.active_detection]={"mask":mask.copy(),"reason":reason,"mostly_gripper":mostly}
-        return point
-
-    def _nearest_cluster(self,*args):
-        self.native_clusters = args[0]  # 원본이 갱신하는 같은 list를 읽기 전용으로 보존한다.
-        if self.raw_found is not None and self.active_detection is not None:
-            self.decisions[self.active_detection]["reason"]="accepted"
-        return self.vision._nearest_cluster(*args)
-
-    def _stable_grasp(self, samples):
-        cluster = next((value for value in self.native_clusters or () if value["grasps"] is samples), None)
-        proof = dict(label=None if cluster is None else cluster["label"], grasps_id=id(samples),
-                     success=False, result=None, error=None, detection=None,
-                     source="original LabVision._stable_grasp; same cluster grasps list")
-        self.grasp_checks.append(proof)
-        try:
-            result = self.vision._stable_grasp(samples)
-        except BaseException as error:
-            proof["error"] = error
-            raise  # require_axis=False의 원래 fallback도 그대로 실행한다.
-        proof.update(success=cluster is not None, result=result)
-        return result
-
-    def bind_grasp_checks(self, detections):
-        # 기존 수납의 종류당 한 개 범위만 연결한다. 중복 종류는 임의 병합하지 않는다.
-        for proof in self.grasp_checks:
-            matches = [item for item in detections if item.label == proof["label"]]
-            same_label = [value for value in self.grasp_checks if value["label"] == proof["label"]]
-            if len(matches) == len(same_label) == 1:
-                proof["detection"] = matches[0]
-
-    def _structured_found(self):
-        result=[]
-        for index,raw in enumerate(self.raw_found):
-            decision=self.decisions.get(index,{"reason":"not_requested","mask":raw["mask"]})
-            self.decisions[index]=decision
-            # 폭/윤곽 계산에 실패한 손가락 오검출도 최신 본체의 제외 규칙을 따른다.
-            if decision.get("mostly_gripper") and decision["reason"]=="grasp_unavailable":
-                decision["reason"]="gripper_excluded"
-            if decision["reason"] not in ("gripper_excluded","height_excluded","not_requested"):
-                result.append({**raw,"local_id":str(index),"mask":decision["mask"]})
-        opening=self.scan_options.get("finger_opening_mm")
-        if opening is not None and getattr(self.robot,"latest_tcp",None) is not None:
-            if self.finger_regions is None:
-                from lab_entry_vision import tray_finger_regions
-                self.finger_regions=tray_finger_regions(self.depth.shape,self.vision._source.intr,
-                    self.robot.latest_tcp,self.robot.latest,self.scan_calibration,opening)
-            pixels=np.zeros(self.depth.shape,bool)
-            for region,far in self.finger_regions:
-                pixels |= region & (~np.isfinite(self.depth)|(self.depth<=far))
-            self.gripper_pixels=pixels
-        return result
 
     def __getattr__(self, name):
         return getattr(self.vision, name)
@@ -203,13 +124,6 @@ class _ScanCapture:
         return image, depth
 
     def _preview(self, image, lines, **kwargs):
-        if self.raw_found is not None:
-            if self.diagnostics is not None:
-                self.diagnostics.completed_frames+=1
-            self.observer(self.depth,self.robot.latest,self._structured_found(),time.monotonic())
-            if self.diagnostics is None:
-                return self.vision._preview(image,lines,**kwargs)
-            return self.diagnostics.call("preview_s",self.vision._preview,image,lines,**kwargs)
         # 원본 scan_items의 고정 ITEM SCAN 출력: '<class> <score> [w=.../(no depth)]'.
         # 모델명이 정확히 일치하는 토큰만 수집한다. 표시 문자열 변경을 임의 추측하지 않는다.
         if not lines or lines[0] != "ITEM SCAN":
@@ -259,8 +173,7 @@ class TrayVision(LabVision):
         captured_robot = _RobotCapture(robot, diagnostics)
         captured_vision = _ScanCapture(self, captured_robot, frame_observer, diagnostics)
         # 시그니처/바디가 Git과 동일한 원본 함수를 직접 실행한다. 새 일반 스캔 복사본은 없다.
-        from lab_tray_scan_contract import observed_scan
-        return observed_scan(captured_vision, captured_robot, calibration, *args, **kwargs)
+        return LabVision.scan_items(captured_vision, captured_robot, calibration, *args, **kwargs)
 
     def observe_tray(self, robot, calibration, teaching, *, timeout=15., samples=8,
                      min_fraction=.6, conf=.6, policy=None, diagnostics=True, method="center_normal"):
@@ -305,11 +218,9 @@ class TrayVision(LabVision):
             scan_detections = None
             scan_exception = None
             try:
-                from lab_tray_scan_contract import scan_options
-                options=scan_options(teaching,require_latest=False)
                 scan_detections = self.scan_items(
                     robot, calibration, timeout=timeout, samples=samples,
-                    min_fraction=min_fraction, conf=conf, frame_observer=collect, diagnostics=diagnostic,**options)
+                    min_fraction=min_fraction, conf=conf, frame_observer=collect, diagnostics=diagnostic)
             except LabVisionTimeout as error:
                 scan_exception = error
                 raise  # 카메라/정지 프레임 제한은 기존 스캔 오류 그대로 전달.

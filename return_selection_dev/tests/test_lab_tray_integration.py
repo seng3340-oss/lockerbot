@@ -24,11 +24,10 @@ from lab_tray_original import overlap_execution_poses
 from lab_tray_types import DIMENSIONS_MM, SurfaceSample, TrayObservation
 
 
-# 모든 좌표/관절은 이 파일 안의 합성 시험 자료다. 실제 teaching에는 저장하지 않는다.
+# PR에는 이 파일만 넣어도 검사가 실행된다. 다른 신규 시험/실행기에는 의존하지 않는다.
 TEACHING = {'tray_corner_a': {'tcp': [0., 0., 0.]},
             'tray_corner_b': {'tcp': [300., 300., 0.]},
-            'tray_pick_axis': {'tcp': [150., 150., 0., 0., 180., 0.]},
-            'tray_scan': {'tcp': [150., 150., 250., 0., 180., 0.], 'joints': [0.] * 6}}
+            'tray_pick_axis': {'tcp': [150., 150., 0., 0., 180., 0.]}}
 
 
 def session_fixture():
@@ -36,8 +35,6 @@ def session_fixture():
     motion.teaching = TEACHING
     motion.robot = Mock()
     motion.robot.tcp.return_value = ([150., 150., 250., 0., 180., 0.], 0)
-    # 최신 본체의 손목 이동 비용 계산에도 실제 관절 자료 대신 숫자 Mock만 제공한다.
-    motion.robot.camera_target_joints.side_effect = lambda *_: np.zeros(6)
     motion.wall_push, motion.place_gap_mm = False, 2.
     events = []
     for name in ('joint', 'taught', 'line', 'open_for_item', 'grip_item', 'lower_to_place',
@@ -97,8 +94,7 @@ class ModuleIntegrationTests(unittest.TestCase):
         found = [{'label': 'lip_balm', 'mask': mask, 'conf': .9}]
         plain._read = lambda: (image, depth)
         robot = Mock()
-        robot.flange.return_value = [150., 150., 500., 0., 180., 0.]
-        robot.tcp.return_value = ([150., 150., 250., 0., 180., 0.], 0)
+        robot.flange.return_value = [0.] * 6
         return plain, robot, found
 
     def run_scenes(self, observations, *, callback=None, configure=None, normal_store=None):
@@ -164,17 +160,16 @@ class ModuleIntegrationTests(unittest.TestCase):
         vision, robot, found = self.plain_camera()
         borrowed = api.borrow_vision(vision)
         results = []
-        import lab_tray_scan_contract
-        original = lab_tray_scan_contract.observed_scan
+        original = LabVision.scan_items
         def scan(*args, **kwargs):
             value = original(*args, **kwargs)
             results.append(value)
             return value
-        with patch.object(lab_tray_scan_contract, 'observed_scan', side_effect=scan) as scanner, \
+        with patch.object(LabVision, 'scan_items', autospec=True, side_effect=scan) as scanner, \
                 patch('lab_entry_vision._predict', return_value=found) as inference, \
                 patch.object(vision, '_read', wraps=vision._read) as read, \
                 redirect_stdout(io.StringIO()):
-            observation = borrowed.observe_tray(robot, np.eye(4), TEACHING)
+            observation = borrowed.observe_tray(robot, None, TEACHING)
         self.assertEqual((1, 8, 8), (scanner.call_count, read.call_count, inference.call_count))
         self.assertIs(results[0], observation.scan_detections)
         for actual, expected in zip(observation.scan_detections, results[0]):

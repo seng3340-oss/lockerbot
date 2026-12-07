@@ -114,18 +114,6 @@ class TrayResult:
     deferred: tuple[str, ...] = ()
     complete: bool = False
     reason: str = ""
-    failed: tuple[str, ...] = ()
-    # 기존 다섯 위치 인자의 의미를 유지한다. 관측 중단과 정상 부분 수납은 별개다.
-    stop_status: str | None = None
-    auto_recovery_allowed: bool = True
-    # 원 장면/시점 자료에 대한 참조다. 통합 자료를 단일 시점으로 바꾸거나 시각을 갱신하지 않는다.
-    observation_result: object | None = None
-    observation_history: tuple = ()
-
-    def item_failures(self):
-        """최신 run_session의 실패 목록으로 명시적으로 변환한다(성공 기록을 생성하지 않는다)."""
-        labels=tuple(dict.fromkeys((*self.failed,*self.deferred)))
-        return labels or (() if self.complete else ("물품",))
 
 
 class TrayUncertain(ValueError):
